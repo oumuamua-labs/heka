@@ -1,0 +1,568 @@
+// SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+// SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+mod analyze;
+mod builtins;
+mod data;
+mod expr;
+mod fault;
+mod machine;
+mod types;
+
+pub mod value;
+
+use std::collections::HashMap;
+
+use crate::diag::Diagnostic;
+use crate::source::{FileId, SourceMap, Span};
+use crate::syntax::forest::{Datum, Forest, Sym};
+use crate::syntax::header::{CORE, Header, header};
+use crate::syntax::reader::read;
+
+use expr::Code;
+use fault::{Error, Fault, Result};
+use machine::{Cont, Frame};
+use value::Value;
+
+/// The bounds of one load or one run, the same on every machine.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The most evaluation steps one load or run takes.
+    pub steps: u64,
+
+    /// The most items one collection holds.
+    pub items: usize,
+
+    /// The deepest evaluation nests, in steps that
+    /// unfinished forms leave pending at once.
+    pub depth: usize,
+
+    /// The most cells one load or run keeps alive at once.
+    pub cells: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            steps: 1 << 32,
+            items: 1 << 24,
+            depth: 1 << 16,
+            cells: 1 << 26,
+        }
+    }
+}
+
+/// What a circuit run produced.
+#[derive(Debug)]
+pub struct Run {
+    /// The value of the circuit's body.
+    pub value: Value,
+
+    /// The values `publish` recorded, in order.
+    pub published: Vec<Value>,
+}
+
+/// Why a circuit run stopped short.
+#[derive(Debug)]
+pub enum RunError {
+    /// An `assert` or `assert=` failed: the statement is false on these inputs.
+    Assertion(Diagnostic),
+
+    /// The program could not run: a type error, a bound or a limit.
+    Error(Diagnostic),
+}
+
+/// The names the analyzer and the
+/// macros compare against, interned once.
+#[derive(Clone, Copy)]
+struct Known {
+    quote: Sym,
+    syntax_quote: Sym,
+    unquote: Sym,
+    splice: Sym,
+    if_: Sym,
+    do_: Sym,
+    def: Sym,
+    let_: Sym,
+    loop_: Sym,
+    recur: Sym,
+    fn_: Sym,
+    for_: Sym,
+    defmacro: Sym,
+    defstruct: Sym,
+    defcircuit: Sym,
+    ns: Sym,
+    amp: Sym,
+    as_: Sym,
+    keys: Sym,
+    or: Sym,
+    when: Sym,
+    while_: Sym,
+    private: Sym,
+    core: Sym,
+    user: Sym,
+}
+
+impl Known {
+    fn new(forest: &mut Forest) -> Option<Self> {
+        Some(Self {
+            quote: forest.intern("quote")?,
+            syntax_quote: forest.intern("syntax-quote")?,
+            unquote: forest.intern("unquote")?,
+            splice: forest.intern("unquote-splicing")?,
+            if_: forest.intern("if")?,
+            do_: forest.intern("do")?,
+            def: forest.intern("def")?,
+            let_: forest.intern("let")?,
+            loop_: forest.intern("loop")?,
+            recur: forest.intern("recur")?,
+            fn_: forest.intern("fn")?,
+            for_: forest.intern("for")?,
+            defmacro: forest.intern("defmacro")?,
+            defstruct: forest.intern("defstruct")?,
+            defcircuit: forest.intern("defcircuit")?,
+            ns: forest.intern("ns")?,
+            amp: forest.intern("&")?,
+            as_: forest.intern("as")?,
+            keys: forest.intern("keys")?,
+            or: forest.intern("or")?,
+            when: forest.intern("when")?,
+            while_: forest.intern("while")?,
+            private: forest.intern("private")?,
+            core: forest.intern(CORE)?,
+            user: forest.intern("user")?,
+        })
+    }
+
+    fn special(&self, name: Sym) -> bool {
+        [
+            self.quote,
+            self.syntax_quote,
+            self.unquote,
+            self.splice,
+            self.if_,
+            self.do_,
+            self.def,
+            self.let_,
+            self.loop_,
+            self.recur,
+            self.fn_,
+            self.for_,
+            self.defmacro,
+            self.defstruct,
+            self.defcircuit,
+            self.ns,
+        ]
+        .contains(&name)
+    }
+}
+
+struct Namespace {
+    name: Sym,
+    vars: HashMap<Sym, VarId>,
+    aliases: Vec<(Sym, usize)>,
+    visible: Vec<usize>,
+    loaded: bool,
+}
+
+impl Namespace {
+    fn new(name: Sym, loaded: bool) -> Self {
+        Self {
+            name,
+            vars: HashMap::new(),
+            aliases: Vec::new(),
+            visible: Vec::new(),
+            loaded,
+        }
+    }
+}
+
+/// The index of a var in the interpreter that interned it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VarId(u32);
+
+/// A top-level name: its namespace, its value once
+/// defined, and the metadata its definition gave the name.
+pub(crate) struct Var {
+    pub(crate) ns: Sym,
+    pub(crate) name: Sym,
+    pub(crate) value: Option<Value>,
+    pub(crate) macro_: bool,
+    pub(crate) private: bool,
+    pub(crate) meta: Value,
+}
+
+/// The step and live-cell count of one load or run.
+pub(crate) struct Meter {
+    steps: u64,
+    limit: u64,
+    cells: u64,
+    baseline: u64,
+    forest: u64,
+}
+
+impl Meter {
+    pub(crate) fn charge(&mut self, steps: u64) -> Result<()> {
+        let before = self.steps;
+
+        self.steps = self.steps.saturating_add(steps);
+
+        if self.steps > self.limit {
+            return Err(Fault::Steps(self.limit).into());
+        }
+
+        match before >> 10 == self.steps >> 10 {
+            true => Ok(()),
+            false => self.hold(0),
+        }
+    }
+
+    pub(crate) fn grow(&mut self, nodes: u64) -> Result<()> {
+        self.forest = self.forest.saturating_add(nodes);
+
+        self.hold(0)
+    }
+
+    fn new(limits: &Limits) -> Self {
+        Self {
+            steps: 0,
+            limit: limits.steps,
+            cells: limits.cells,
+            baseline: value::live_cells(),
+            forest: 0,
+        }
+    }
+
+    fn restart(&mut self) {
+        self.steps = 0;
+        self.baseline = value::live_cells();
+        self.forest = 0;
+    }
+
+    fn hold(&self, more: u64) -> Result<()> {
+        let held = value::live_cells()
+            .saturating_sub(self.baseline)
+            .saturating_add(self.forest)
+            .saturating_add(more);
+
+        match held > self.cells {
+            true => Err(Fault::Cells(self.cells).into()),
+            false => Ok(()),
+        }
+    }
+}
+
+/// A Heka evaluator, which runs programs on concrete inputs.
+pub struct Interpreter {
+    limits: Limits,
+    forest: Forest,
+    code: Code,
+    known: Known,
+    namespaces: Vec<Namespace>,
+    vars: Vec<Var>,
+    current: usize,
+    core: usize,
+    user: usize,
+    stack: Vec<Value>,
+    conts: Vec<Cont>,
+    frames: Vec<Frame>,
+    pool: Vec<Vec<Value>>,
+    meter: Meter,
+    gensyms: u64,
+    published: Option<Vec<Value>>,
+    trace: Vec<Span>,
+    detail: Vec<String>,
+}
+
+impl Interpreter {
+    /// Builds an interpreter whose namespace is `user`, with the prelude loaded.
+    pub fn new(limits: Limits) -> core::result::Result<Self, Diagnostic> {
+        let mut forest = Forest::default();
+
+        let known = Known::new(&mut forest)
+            .ok_or_else(|| Diagnostic::error(None, "prelude does not fit one interpreter"))?;
+
+        let namespaces = vec![
+            Namespace::new(known.core, true),
+            Namespace::new(known.user, true),
+        ];
+
+        let mut interpreter = Self {
+            limits,
+            forest,
+            code: Code::default(),
+            known,
+            namespaces,
+            vars: Vec::new(),
+            current: 1,
+            core: 0,
+            user: 1,
+            stack: Vec::new(),
+            conts: Vec::new(),
+            frames: Vec::new(),
+            pool: Vec::new(),
+            meter: Meter::new(&limits),
+            gensyms: 0,
+            published: None,
+            trace: Vec::new(),
+            detail: Vec::new(),
+        };
+
+        builtins::install(&mut interpreter)
+            .map_err(|error| fault::diagnostic(&interpreter, error))?;
+
+        Ok(interpreter)
+    }
+
+    /// Evaluates the forms of `file` in order and returns the value
+    /// of the last, in `user` or in the namespace its opening `ns`
+    /// form names; that form's requires must be loaded already.
+    pub fn load(
+        &mut self,
+        sources: &SourceMap,
+        file: FileId,
+    ) -> core::result::Result<Value, Diagnostic> {
+        let forms = read(&mut self.forest, sources, file)?;
+
+        self.meter.restart();
+
+        self.trace.clear();
+        self.detail.clear();
+
+        let declared = match forms.first() {
+            Some(&first) => header(&self.forest, first)?,
+            None => None,
+        };
+
+        self.current = self.user;
+
+        let outcome = self.evaluate(&forms, declared.as_ref());
+        let opened = self.current;
+
+        if opened != self.user {
+            self.namespaces[opened].loaded = outcome.is_ok();
+        }
+
+        self.current = self.user;
+
+        outcome
+    }
+
+    /// Tells whether a namespace of this name is loaded.
+    pub fn has_namespace(&self, name: &str) -> bool {
+        self.namespaces
+            .iter()
+            .any(|namespace| namespace.loaded && self.forest.name(namespace.name) == name)
+    }
+
+    /// Runs the circuit `name` on `inputs`, bound as a call binds them. A
+    /// plain name resolves in `user`, then the prelude, a qualified one in
+    /// any loaded namespace. Every input must come from this interpreter.
+    pub fn run(&mut self, name: &str, inputs: &[Value]) -> core::result::Result<Run, RunError> {
+        self.meter.restart();
+
+        self.published = Some(Vec::new());
+
+        self.trace.clear();
+        self.detail.clear();
+
+        let result = machine::run(self, name, inputs);
+        let published = self.published.take().unwrap_or_default();
+
+        self.current = self.user;
+
+        match result {
+            Ok(value) => Ok(Run { value, published }),
+            Err(error) if matches!(error.fault, Fault::Assertion | Fault::NotEqual) => {
+                Err(RunError::Assertion(fault::diagnostic(self, error)))
+            }
+            Err(error) => Err(RunError::Error(fault::diagnostic(self, error))),
+        }
+    }
+
+    /// Prints `value` as Heka data, writing words, field elements and
+    /// records as `as` casts. The value must come from this interpreter.
+    pub fn print(&self, value: &Value) -> core::result::Result<String, Diagnostic> {
+        data::print(self, value).map_err(|error| fault::diagnostic(self, error))
+    }
+
+    pub(crate) fn intern(&mut self, name: &str) -> Result<Sym> {
+        self.forest.intern(name).ok_or(Fault::Full.into())
+    }
+
+    pub(crate) fn charge(&mut self, steps: u64) -> Result<()> {
+        self.meter.charge(steps)
+    }
+
+    pub(crate) fn check_items(&self, count: usize) -> Result<()> {
+        match count > self.limits.items {
+            true => Err(Fault::Items(self.limits.items as u64).into()),
+            false => Ok(()),
+        }
+    }
+
+    pub(crate) fn allocate(&mut self, count: usize) -> Result<()> {
+        self.check_items(count)?;
+        self.meter.charge(count as u64)?;
+        self.meter.hold(count as u64)
+    }
+
+    pub(crate) fn var(&self, id: VarId) -> &Var {
+        &self.vars[id.0 as usize]
+    }
+
+    pub(crate) fn var_mut(&mut self, id: VarId) -> &mut Var {
+        &mut self.vars[id.0 as usize]
+    }
+
+    pub(crate) fn lookup(&self, ns: Option<Sym>, name: Sym) -> Option<VarId> {
+        let namespace = match ns {
+            Some(qualifier) => self.scope(qualifier)?,
+            None => {
+                return self.namespaces[self.current]
+                    .vars
+                    .get(&name)
+                    .or_else(|| self.namespaces[self.core].vars.get(&name))
+                    .copied();
+            }
+        };
+
+        self.namespaces[namespace].vars.get(&name).copied()
+    }
+
+    pub(crate) fn namespace(&self, name: Sym) -> Option<usize> {
+        self.namespaces
+            .iter()
+            .position(|namespace| namespace.name == name)
+    }
+
+    pub(crate) fn scope(&self, qualifier: Sym) -> Option<usize> {
+        let current = &self.namespaces[self.current];
+
+        match self.alias(qualifier) {
+            Some(target) => Some(target),
+            None if qualifier == current.name => Some(self.current),
+            None if qualifier == self.known.core => Some(self.core),
+            None => current
+                .visible
+                .iter()
+                .copied()
+                .find(|&index| self.namespaces[index].name == qualifier),
+        }
+    }
+
+    pub(crate) fn alias(&self, name: Sym) -> Option<usize> {
+        self.namespaces[self.current]
+            .aliases
+            .iter()
+            .find(|&&(alias, _)| alias == name)
+            .map(|&(_, target)| target)
+    }
+
+    pub(crate) fn define(&mut self, namespace: usize, name: Sym) -> Result<VarId> {
+        if let Some(&id) = self.namespaces[namespace].vars.get(&name) {
+            return Ok(id);
+        }
+
+        let id = VarId(u32::try_from(self.vars.len()).map_err(|_| Fault::Full)?);
+
+        self.vars.push(Var {
+            ns: self.namespaces[namespace].name,
+            name,
+            value: None,
+            macro_: false,
+            private: false,
+            meta: Value::NIL,
+        });
+
+        self.namespaces[namespace].vars.insert(name, id);
+
+        Ok(id)
+    }
+
+    pub(crate) fn namespace_name(&self) -> Sym {
+        self.namespaces[self.current].name
+    }
+
+    fn evaluate(
+        &mut self,
+        forms: &[Datum],
+        declared: Option<&Header>,
+    ) -> core::result::Result<Value, Diagnostic> {
+        let body = match declared {
+            Some(declared) => {
+                self.open(declared)
+                    .map_err(|error| fault::diagnostic(self, error))?;
+
+                &forms[1..]
+            }
+            None => forms,
+        };
+
+        let mut last = Value::NIL;
+        for &datum in body {
+            last = machine::top(self, datum).map_err(|error| fault::diagnostic(self, error))?;
+        }
+
+        Ok(last)
+    }
+
+    fn open(&mut self, header: &Header) -> Result<()> {
+        let mut targets = Vec::with_capacity(header.requires.len());
+        let mut visible = Vec::new();
+
+        for require in &header.requires {
+            let target = self
+                .namespace(require.namespace)
+                .filter(|&index| self.namespaces[index].loaded)
+                .ok_or_else(|| {
+                    Error::from(Fault::UnknownNamespace(require.namespace)).at(require.span)
+                })?;
+
+            targets.push(target);
+            visible.push(target);
+            visible.extend_from_slice(&self.namespaces[target].visible);
+        }
+
+        visible.sort_unstable();
+        visible.dedup();
+
+        let mut aliases: Vec<(Sym, usize)> = Vec::new();
+        for (require, &target) in header.requires.iter().zip(&targets) {
+            let Some(alias) = require.alias else {
+                continue;
+            };
+
+            if aliases.iter().any(|&(bound, _)| bound == alias) {
+                return Err(Error::from(Fault::AliasRebound(alias)).at(require.span));
+            }
+
+            let clashes = alias == header.name
+                || alias == self.known.core
+                || visible
+                    .iter()
+                    .any(|&index| self.namespaces[index].name == alias);
+
+            if clashes {
+                return Err(Error::from(Fault::AliasClash(alias)).at(require.span));
+            }
+
+            aliases.push((alias, target));
+        }
+
+        let current = match self.namespace(header.name) {
+            Some(index) => index,
+            None => {
+                self.namespaces.push(Namespace::new(header.name, false));
+                self.namespaces.len() - 1
+            }
+        };
+
+        self.namespaces[current].aliases = aliases;
+        self.namespaces[current].visible = visible;
+        self.current = current;
+
+        Ok(())
+    }
+}
