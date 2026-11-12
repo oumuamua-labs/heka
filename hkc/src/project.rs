@@ -1,0 +1,651 @@
+// SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+// SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::collections::HashMap;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
+use std::iter;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Deserialize;
+
+use crate::diag::Diagnostic;
+use crate::eval::Interpreter;
+use crate::eval::value::Value;
+use crate::source::{FileId, SourceMap, Span};
+use crate::syntax::forest::{Forest, Sym};
+use crate::syntax::header::{CORE, Require, header};
+use crate::syntax::reader::read_first;
+
+/// Names a package's Heka directory when its manifest declares none.
+const DEFAULT_ROOT: &str = "hk";
+
+/// The Heka roots a project's namespaces resolve under,
+/// with the package that owns each root.
+#[derive(Debug)]
+pub struct Project {
+    roots: Vec<PathBuf>,
+    owners: Vec<usize>,
+    members: Vec<Member>,
+    main: usize,
+    dev: Vec<usize>,
+}
+
+impl Project {
+    /// Builds a project over the directories `roots`.
+    pub fn new<P: AsRef<Path>>(roots: &[P]) -> Result<Self, Diagnostic> {
+        let mut canonical = Vec::with_capacity(roots.len());
+        for root in roots {
+            let root =
+                directory(root.as_ref()).map_err(|message| Diagnostic::error(None, message))?;
+            canonical.push(root);
+        }
+
+        canonical.sort();
+        canonical.dedup();
+
+        Ok(Self {
+            owners: vec![0; canonical.len()],
+            roots: canonical,
+            members: vec![Member {
+                name: None,
+                sees: vec![0],
+            }],
+            main: 0,
+            dev: Vec::new(),
+        })
+    }
+
+    /// Finds the Heka roots of the packages `manifest` depends on, its
+    /// dev-dependencies included, or of every member of a virtual one.
+    pub fn discover(manifest: &Path) -> Result<Self, Diagnostic> {
+        let Metadata {
+            packages,
+            workspace_members,
+            resolve,
+        } = metadata(manifest)?;
+
+        let index: HashMap<&str, usize> = packages
+            .iter()
+            .enumerate()
+            .map(|(at, package)| (package.id.as_str(), at))
+            .collect();
+
+        let edges: HashMap<&str, &[NodeDep]> = resolve
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.deps.as_slice()))
+            .collect();
+
+        let deps = |package: usize, dev: bool| -> Vec<usize> {
+            edges
+                .get(packages[package].id.as_str())
+                .into_iter()
+                .flat_map(|deps| deps.iter())
+                .filter(|dep| {
+                    dep.dep_kinds
+                        .iter()
+                        .any(|kind| (kind.kind.as_deref() == Some("dev")) == dev)
+                })
+                .filter_map(|dep| index.get(dep.pkg.as_str()).copied())
+                .collect()
+        };
+
+        let root = resolve
+            .root
+            .as_deref()
+            .and_then(|id| index.get(id).copied());
+
+        let start: Vec<usize> = match root {
+            Some(root) => vec![root],
+            None => workspace_members
+                .iter()
+                .filter_map(|id| index.get(id.as_str()).copied())
+                .collect(),
+        };
+
+        let dev = root.map(|root| deps(root, true)).unwrap_or_default();
+
+        let mut member_of = HashMap::new();
+        let mut reached = Vec::new();
+        let mut stack: Vec<usize> = start.iter().chain(&dev).rev().copied().collect();
+
+        while let Some(package) = stack.pop() {
+            if member_of.contains_key(&package) {
+                continue;
+            }
+
+            member_of.insert(package, reached.len());
+            reached.push(package);
+            stack.extend(deps(package, false).into_iter().rev());
+        }
+
+        let mut found = Vec::new();
+        let mut members = Vec::with_capacity(reached.len() + 1);
+
+        for (at, &package) in reached.iter().enumerate() {
+            if let Some(path) = package_root(&packages[package])? {
+                found.push((path, at));
+            }
+
+            let sees = iter::once(at)
+                .chain(deps(package, false).iter().map(|dep| member_of[dep]))
+                .collect();
+
+            members.push(Member {
+                name: Some(packages[package].name.clone()),
+                sees,
+            });
+        }
+
+        let main = match root {
+            Some(root) => member_of[&root],
+            None => {
+                members.push(Member {
+                    name: None,
+                    sees: start.iter().map(|package| member_of[package]).collect(),
+                });
+
+                members.len() - 1
+            }
+        };
+
+        found.sort();
+
+        let (roots, owners) = found.into_iter().unzip();
+
+        Ok(Self {
+            roots,
+            owners,
+            members,
+            main,
+            dev: dev.iter().map(|package| member_of[package]).collect(),
+        })
+    }
+
+    /// Returns the roots, canonical and sorted.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Loads `entry` after every module it requires, dependencies
+    /// first. An entry outside every root requires as the manifest's
+    /// package does, its dev-dependencies included.
+    pub fn load(
+        &self,
+        interp: &mut Interpreter,
+        sources: &mut SourceMap,
+        entry: FileId,
+    ) -> Result<Value, Diagnostic> {
+        let order = self.order(interp, sources, entry)?;
+
+        let mut last = Value::NIL;
+        for file in order {
+            last = interp.load(sources, file)?;
+        }
+
+        Ok(last)
+    }
+
+    fn order(
+        &self,
+        interp: &Interpreter,
+        sources: &mut SourceMap,
+        entry: FileId,
+    ) -> Result<Vec<FileId>, Diagnostic> {
+        let mut forest = Forest::default();
+        let mut marks = HashMap::new();
+        let mut order = Vec::new();
+
+        let (member, dev) = self.owner(sources, entry);
+
+        let first = module(&mut forest, sources, entry, member, None)?;
+
+        if let Some(name) = first.name {
+            marks.insert(name, Mark::Open(0));
+        }
+
+        let mut path = vec![first];
+        while let Some(top) = path.last_mut() {
+            let Some(require) = top.requires.get(top.next).copied() else {
+                let (name, file) = (top.name, top.file);
+
+                path.pop();
+                order.push(file);
+
+                if let Some(name) = name {
+                    marks.insert(name, Mark::Done);
+                }
+
+                continue;
+            };
+
+            top.next += 1;
+
+            let member = top.member;
+
+            match marks.get(&require.namespace) {
+                Some(Mark::Done) => continue,
+                Some(&Mark::Open(start)) => return Err(cycle(&forest, &path[start..], require)),
+                None => {}
+            }
+
+            let name = forest.name(require.namespace);
+
+            if name == CORE || interp.has_namespace(name) {
+                continue;
+            }
+
+            let visible = self.visible(member, dev && path.len() == 1);
+
+            let (file, owner) = self.locate(&forest, sources, require, member, &visible)?;
+
+            marks.insert(require.namespace, Mark::Open(path.len()));
+            path.push(module(&mut forest, sources, file, owner, Some(require))?);
+        }
+
+        Ok(order)
+    }
+
+    fn owner(&self, sources: &SourceMap, file: FileId) -> (usize, bool) {
+        let at = fs::canonicalize(sources.name(file))
+            .ok()
+            .and_then(|path| self.roots.iter().position(|root| path.starts_with(root)));
+
+        match at {
+            Some(root) => (self.owners[root], false),
+            None => (self.main, true),
+        }
+    }
+
+    fn visible(&self, member: usize, dev: bool) -> Vec<usize> {
+        let sees = &self.members[member].sees;
+
+        (0..self.roots.len())
+            .filter(|&root| {
+                let owner = self.owners[root];
+
+                sees.contains(&owner) || (dev && self.dev.contains(&owner))
+            })
+            .collect()
+    }
+
+    fn locate(
+        &self,
+        forest: &Forest,
+        sources: &mut SourceMap,
+        require: Require,
+        member: usize,
+        visible: &[usize],
+    ) -> Result<(FileId, usize), Diagnostic> {
+        let name = forest.name(require.namespace);
+        let relative = module_path(name);
+
+        let mut found = visible
+            .iter()
+            .map(|&root| (self.roots[root].join(&relative), root))
+            .filter(|(path, _)| path.is_file());
+
+        let (path, root) = match (found.next(), found.next()) {
+            (Some(found), None) => found,
+            (None, _) => {
+                return Err(Diagnostic::error(
+                    Some(require.span),
+                    self.unreachable(name, &relative, member, visible),
+                ));
+            }
+            (Some((first, _)), Some((second, _))) => {
+                return Err(Diagnostic::error(
+                    Some(require.span),
+                    format!(
+                        "namespace `{name}` is in two roots: {} and {}",
+                        first.display(),
+                        second.display()
+                    ),
+                ));
+            }
+        };
+
+        let bytes = fs::read(&path).map_err(|error| {
+            Diagnostic::error(
+                Some(require.span),
+                format!("cannot read {}: {error}", path.display()),
+            )
+        })?;
+
+        let file = sources.load(&path.display().to_string(), bytes)?;
+
+        Ok((file, self.owners[root]))
+    }
+
+    fn unreachable(&self, name: &str, relative: &Path, member: usize, visible: &[usize]) -> String {
+        let hidden = (0..self.roots.len())
+            .find(|root| !visible.contains(root) && self.roots[*root].join(relative).is_file());
+
+        match hidden.map(|root| self.owners[root]) {
+            Some(owner) if member == self.main && self.dev.contains(&owner) => format!(
+                "namespace `{name}` is in {}, a dev-dependency only an entry \
+                 outside every Heka root may require",
+                self.who(owner)
+            ),
+            Some(owner) => format!(
+                "namespace `{name}` is in {}, which {} does not depend on",
+                self.who(owner),
+                self.who(member)
+            ),
+            None => self.missing(name, relative, visible),
+        }
+    }
+
+    fn missing(&self, name: &str, relative: &Path, visible: &[usize]) -> String {
+        let roots: Vec<String> = visible
+            .iter()
+            .map(|&root| self.roots[root].display().to_string())
+            .collect();
+
+        match roots.is_empty() {
+            true => format!(
+                "namespace `{name}` needs {} under a Heka root, and none is in reach",
+                relative.display()
+            ),
+            false => format!(
+                "namespace `{name}` needs {} under a Heka root, and none holds it: {}",
+                relative.display(),
+                roots.join(", ")
+            ),
+        }
+    }
+
+    fn who(&self, member: usize) -> String {
+        match &self.members[member].name {
+            Some(name) => format!("package `{name}`"),
+            None => String::from("the workspace"),
+        }
+    }
+}
+
+/// A package of a project, and the packages
+/// its modules may require from, itself first.
+#[derive(Debug)]
+struct Member {
+    name: Option<String>,
+    sees: Vec<usize>,
+}
+
+/// The part of `cargo metadata --format-version 1` a project reads.
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+    workspace_members: Vec<String>,
+    resolve: Resolve,
+}
+
+/// A package of the graph, dev and build dependencies included.
+#[derive(Deserialize)]
+struct Package {
+    id: String,
+    name: String,
+    manifest_path: PathBuf,
+    metadata: Option<PackageMetadata>,
+}
+
+/// The resolved dependency graph, and the
+/// manifest's package unless it is virtual.
+#[derive(Deserialize)]
+struct Resolve {
+    nodes: Vec<Node>,
+    root: Option<String>,
+}
+
+/// A package of the resolved graph and its dependency edges.
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    deps: Vec<NodeDep>,
+}
+
+/// A dependency edge, with every kind the package declares it as.
+#[derive(Deserialize)]
+struct NodeDep {
+    pkg: String,
+    dep_kinds: Vec<DepKind>,
+}
+
+/// The kind of a dependency edge: `dev`, `build`, or normal when none.
+#[derive(Deserialize)]
+struct DepKind {
+    kind: Option<String>,
+}
+
+/// The `[package.metadata.heka]` table as JSON, parsed per package.
+#[derive(Deserialize)]
+struct PackageMetadata {
+    heka: Option<serde_json::Value>,
+}
+
+/// The `[package.metadata.heka]` table, with no key but `root`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HekaTable {
+    root: String,
+}
+
+/// A module on the require path and the next of its requires to follow.
+struct Module {
+    name: Option<Sym>,
+    file: FileId,
+    member: usize,
+    via: Option<Require>,
+    requires: Vec<Require>,
+    next: usize,
+}
+
+/// How far the walk has taken a namespace.
+enum Mark {
+    /// On the require path at this depth: meeting it again closes a cycle.
+    Open(usize),
+
+    /// Ordered, after every module it requires.
+    Done,
+}
+
+fn module(
+    forest: &mut Forest,
+    sources: &SourceMap,
+    file: FileId,
+    member: usize,
+    via: Option<Require>,
+) -> Result<Module, Diagnostic> {
+    let declared = match read_first(forest, sources, file)? {
+        Some(first) => header(forest, first)?,
+        None => None,
+    };
+
+    if let Some(via) = via {
+        let expected = forest.name(via.namespace);
+        match &declared {
+            Some(declared) if declared.name == via.namespace => {}
+            Some(declared) => {
+                return Err(Diagnostic::error(
+                    Some(declared.name_span),
+                    format!(
+                        "expected namespace `{expected}`, which the file's path names, found `{}`",
+                        forest.name(declared.name)
+                    ),
+                )
+                .with_note(via.span, "required here"));
+            }
+            None => {
+                let start = Span {
+                    file,
+                    start: 0,
+                    end: 0,
+                };
+
+                return Err(Diagnostic::error(
+                    Some(start),
+                    format!(
+                        "expected `(ns {expected})` first, the namespace the file's path names"
+                    ),
+                )
+                .with_note(via.span, "required here"));
+            }
+        }
+    }
+
+    let (name, requires) = match declared {
+        Some(declared) => (Some(declared.name), declared.requires),
+        None => (None, Vec::new()),
+    };
+
+    Ok(Module {
+        name,
+        file,
+        member,
+        via,
+        requires,
+        next: 0,
+    })
+}
+
+fn cycle(forest: &Forest, path: &[Module], closing: Require) -> Diagnostic {
+    let names: Vec<String> = path
+        .iter()
+        .filter_map(|module| module.name)
+        .chain([closing.namespace])
+        .map(|name| format!("`{}`", forest.name(name)))
+        .collect();
+
+    let mut diagnostic = Diagnostic::error(
+        Some(closing.span),
+        format!("require cycle: {}", names.join(" -> ")),
+    );
+
+    for module in &path[1..] {
+        if let (Some(via), Some(name)) = (module.via, module.name) {
+            diagnostic = diagnostic.with_note(
+                via.span,
+                format!("`{}` is required here", forest.name(name)),
+            );
+        }
+    }
+
+    diagnostic
+}
+
+fn metadata(manifest: &Path) -> Result<Metadata, Diagnostic> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .output()
+        .map_err(|error| {
+            Diagnostic::error(None, format!("cannot run `cargo metadata`: {error}"))
+        })?;
+
+    if !output.status.success() {
+        return Err(Diagnostic::error(
+            None,
+            format!(
+                "`cargo metadata` failed on {}: {}",
+                manifest.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+
+    serde_json::from_slice(&output.stdout).map_err(|error| {
+        Diagnostic::error(
+            None,
+            format!("cannot read the output of `cargo metadata`: {error}"),
+        )
+    })
+}
+
+fn package_root(package: &Package) -> Result<Option<PathBuf>, Diagnostic> {
+    let Package {
+        name,
+        manifest_path,
+        metadata,
+        ..
+    } = package;
+
+    let fail = |message: String| Diagnostic::error(None, format!("package `{name}`: {message}"));
+
+    let Some(dir) = manifest_path.parent() else {
+        return Err(fail(format!(
+            "manifest {} has no directory",
+            manifest_path.display()
+        )));
+    };
+
+    let declared = match metadata.as_ref().and_then(|tables| tables.heka.as_ref()) {
+        Some(table) => {
+            let table = HekaTable::deserialize(table)
+                .map_err(|error| fail(format!("`[package.metadata.heka]`: {error}")))?;
+
+            Some(table.root)
+        }
+        None => None,
+    };
+
+    let path = match declared {
+        Some(root) => dir.join(root),
+        None => {
+            let default = dir.join(DEFAULT_ROOT);
+            match fs::metadata(&default) {
+                Ok(found) if found.is_dir() => default,
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(fail(format!("cannot open {}: {error}", default.display())));
+                }
+            }
+        }
+    };
+
+    let root = directory(&path).map_err(fail)?;
+
+    let package_dir = fs::canonicalize(dir)
+        .map_err(|error| fail(format!("cannot open {}: {error}", dir.display())))?;
+
+    match root.starts_with(&package_dir) {
+        true => Ok(Some(root)),
+        false => Err(fail(format!(
+            "the Heka root {} lies outside the package at {}",
+            path.display(),
+            package_dir.display()
+        ))),
+    }
+}
+
+fn directory(path: &Path) -> Result<PathBuf, String> {
+    let root = fs::canonicalize(path)
+        .map_err(|error| format!("cannot open the Heka root {}: {error}", path.display()))?;
+
+    match root.is_dir() {
+        true => Ok(root),
+        false => Err(format!(
+            "the Heka root {} is not a directory",
+            path.display()
+        )),
+    }
+}
+
+fn module_path(namespace: &str) -> PathBuf {
+    let mut path: PathBuf = namespace.split('.').collect();
+    path.set_extension("hk");
+
+    path
+}
