@@ -1,0 +1,9 @@
+/target
+.idea
+.DS_Store
+.claude
+/.cargo/config.toml
+/hkc/fuzz/target
+/hkc/fuzz/corpus
+/hkc/fuzz/artifacts
+/hkc/fuzz/coverage

@@ -1,0 +1,32 @@
+[package]
+name = "hkc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+description = "The Heka compiler: a Lisp that compiles to Hekate circuits."
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:tempfile"]
+
+[[bin]]
+name = "hkc"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+hekate-math.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[dev-dependencies]
+blake3.workspace = true
+keccak.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

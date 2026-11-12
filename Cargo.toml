@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "hkc",
+    "heka-std",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/oumuamua-labs/heka"
+readme = "README.md"
+authors = [
+    "Oumuamua Labs <info@oumuamua.dev>",
+    "Andrei Kochergin <andrei@oumuamua.dev>",
+]
+
+[workspace.dependencies]
+hekate-math = { version = "=0.13.0", default-features = false }
+hekate-crypto = { version = "=0.38.0", default-features = false }
+hekate-core = { version = "=0.38.0", default-features = false }
+hekate-program = { version = "=0.38.0", default-features = false }
+hekate-verifier = { version = "=0.38.0", default-features = false }
+hekate-sdk = { version = "=0.38.0", default-features = false }
+hekate-gadgets = { version = "=0.38.0", default-features = false }
+hekate-prover-sys = { version = "=0.38.1", default-features = false }
+hekate-scribble = { version = "=0.38.0", default-features = false }
+hekate-keccak = { version = "=0.11.0", default-features = false }
+hekate-aes = { version = "=0.11.0", default-features = false }
+hekate-sha2 = { version = "=0.4.0", default-features = false }
+hekate-rsa = { version = "=0.4.0", default-features = false }
+hekate-pqc = { version = "=0.12.0", default-features = false }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+clap = { version = "4.6", features = ["derive"] }
+keccak = "0.2"
+proptest = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
