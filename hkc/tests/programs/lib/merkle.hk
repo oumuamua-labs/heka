@@ -1,0 +1,22 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns lib.merkle
+  (:require [chiplets.blake3 :as b3]))
+
+(defstruct Path [depth]
+  {:bits [bit depth]
+   :sibs [[u32 8] depth]})
+
+(defn node [^[u32 8] l ^[u32 8] r]
+  (vec (take 8 (b3/compress b3/IV (vec (concat l r)) 0 64 b3/PARENT))))
+
+(defn root [^[u32 8] leaf ^Path path]
+  (let [{:keys [bits sibs]} path]
+    (loop [i 0, h leaf]
+      (if (< i (count bits))
+        (let [s     (sibs i)
+              [l r] (if (bits i) [s h] [h s])]
+          (recur (inc i) (node l r)))
+        h))))

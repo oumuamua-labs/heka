@@ -1,0 +1,17 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns hekate.pqc.mldsa)
+
+(def SIZES {:ml-dsa-44 {:pk 1312 :sig 2420}
+            :ml-dsa-65 {:pk 1952 :sig 3309}
+            :ml-dsa-87 {:pk 2592 :sig 4627}})
+
+(defn public-key [level] [u8 (get-in SIZES [level :pk])])
+(defn signature  [level] [u8 (get-in SIZES [level :sig])])
+
+(defnative verify
+  [^:static level, ^(public-key level) pk, ^bytes m', ^(signature level) sig]
+  -> {:tr [u8 64], :mu [u8 64]}
+  {:rust hekate_pqc::mldsa::MlDsaChiplet})

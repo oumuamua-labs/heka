@@ -1,0 +1,38 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns bench.keccak)
+
+(def RC [0x0000000000000001 0x0000000000008082 0x800000000000808a 0x8000000080008000
+         0x000000000000808b 0x0000000080000001 0x8000000080008081 0x8000000000008009
+         0x000000000000008a 0x0000000000000088 0x0000000080008009 0x000000008000000a
+         0x000000008000808b 0x800000000000008b 0x8000000000008089 0x8000000000008003
+         0x8000000000008002 0x8000000000000080 0x000000000000800a 0x800000008000000a
+         0x8000000080008081 0x8000000000008080 0x0000000080000001 0x8000000080008008])
+
+(def RHO [[0 36 3 41 18] [1 44 10 45 2] [62 6 43 15 61] [28 55 25 21 56] [27 20 39 8 14]])
+
+(defn- at [A x y] (A (+ (mod x 5) (* 5 (mod y 5)))))
+
+(defn- theta [A]
+  (let [C (mapv #(apply xor (for [y (range 5)] (at A % y))) (range 5))]
+    (vec (for [y (range 5), x (range 5)]
+           (xor (at A x y) (C (mod (+ x 4) 5)) (rotl (C (mod (+ x 1) 5)) 1))))))
+
+(defn- rho-pi [A]
+  (reduce (fn [B [x y]]
+            (assoc B (+ y (* 5 (mod (+ (* 2 x) (* 3 y)) 5)))
+                   (rotl (at A x y) ((RHO x) y))))
+          A
+          (for [x (range 5), y (range 5)] [x y])))
+
+(defn- chi [B]
+  (vec (for [y (range 5), x (range 5)]
+         (xor (at B x y) (and (not (at B (inc x) y)) (at B (+ x 2) y))))))
+
+(defn ^:table ^{:protocol :pair} keccak-f [^[u64 25] A]
+  (loop [r 0, A A]
+    (if (< r 24)
+      (recur (inc r) (-> A theta rho-pi chi (update 0 xor (RC r))))
+      A)))

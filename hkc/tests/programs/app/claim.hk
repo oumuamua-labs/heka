@@ -1,0 +1,31 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.claim
+  (:require [chiplets.blake3 :as b3]
+            [lib.merkle :as merkle]
+            [hekate.keccak :as keccak]))
+
+(defstruct Account
+  {:id      u64
+   :balance u64
+   :salt    [u64 2]})
+
+(defn leaf [^Account acct]
+  (b3/chunk-cv (vec (concat (words acct) (repeat 8 0))) 32 0))
+
+(defn nullifier [^[u64 2] salt ^u64 epoch]
+  (vec (take 4 (keccak/f (vec (concat salt [epoch] (repeat 22 0)))))))
+
+(defcircuit claim
+  [^:static                       depth
+   ^:secret ^Account              acct
+   ^:secret ^(merkle/Path depth)  path
+   ^:public ^[u32 8]              root
+   ^:public ^u64                  threshold
+   ^:public ^u64                  epoch
+   ^:public ^[u64 4]              nf]
+  (assert= root (merkle/root (leaf acct) path))
+  (assert (>= (:balance acct) threshold))
+  (assert= nf (nullifier (:salt acct) epoch)))

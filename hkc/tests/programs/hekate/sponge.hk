@@ -1,0 +1,13 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns hekate.sponge)
+
+(defn sponge [perm {:keys [rate width out]}]
+  (fn [blocks]
+    (loop [i 0, s (vec (repeat width 0))]
+      (if (< i (count blocks))
+        (let [absorbed (vec (concat (map xor (take rate s) (blocks i)) (drop rate s)))]
+          (recur (inc i) (perm absorbed)))
+        (vec (take out s))))))
