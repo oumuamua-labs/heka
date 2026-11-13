@@ -10,12 +10,16 @@ use crate::syntax::forest::{Datum, Items, Kind, Sym};
 
 use super::analyze::{analyze_top, macro_head};
 use super::builtins::{Builtin, Driver, Expand, Op, Source, Step, bit, index, lookup, seq_items};
+use super::check::{self, Call, Checked, Entry, Finish, Recur};
 use super::data;
-use super::expr::{Bind, Binding, Capture, Clause, DefKind, ExprId, LambdaId, Node, Shape, Slice};
+use super::expr::{
+    Bind, Binding, Capture, Clause, DefKind, ExprId, Lambda, LambdaId, Marks, Node, Shape, Slice,
+};
 use super::fault::{Error, Fault, Result, Tag};
+use super::term::{SeedKind, Term};
 use super::types::{Family, Type, coerce, struct_type};
-use super::value::{Closure, Function, Map, Repr, Set, Value, depth_over, key_eq};
-use super::{Interpreter, Meter, VarId};
+use super::value::{Closure, Function, Map, Repr, Set, Truth, Value, depth_over, key_eq};
+use super::{Interpreter, VarId};
 
 const TRACE: usize = 8;
 
@@ -39,9 +43,10 @@ struct Floor {
 /// A running closure: where its slots start,
 /// the function itself, and the call that entered it.
 pub(crate) struct Frame {
+    pub(crate) call: Option<Span>,
+
     base: usize,
     function: Rc<Function>,
-    call: Option<Span>,
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +99,27 @@ pub(crate) struct Collecting {
 /// What is left to do once the step in progress yields a value.
 pub(crate) enum Cont {
     /// An `if` waiting for the test that picks its branch.
-    If { then: ExprId, otherwise: ExprId },
+    If {
+        then: ExprId,
+        otherwise: ExprId,
+        span: Span,
+    },
+
+    /// A selecting `if` waiting for its `then` arm, its other arm next.
+    Otherwise {
+        test: Term,
+        otherwise: ExprId,
+        span: Span,
+    },
+
+    /// A selecting `if` waiting for its other arm, with
+    /// the value and the table calls of its `then` arm.
+    Merge {
+        test: Term,
+        then: Value,
+        calls: Vec<Call>,
+        span: Span,
+    },
 
     /// The forms of a `do` from `next`.
     Do { ids: Slice<ExprId>, next: u32 },
@@ -133,10 +158,19 @@ pub(crate) enum Cont {
         bindings: Slice<Binding>,
         next: u32,
         body: ExprId,
+        span: Span,
     },
 
     /// The body of a loop, where its `recur` comes back.
     Loop {
+        bindings: Slice<Binding>,
+        body: ExprId,
+    },
+
+    /// The body of a loop under a check, where its `recur`
+    /// comes back, by the index of the loop in the check.
+    Table {
+        index: usize,
         bindings: Slice<Binding>,
         body: ExprId,
     },
@@ -149,7 +183,11 @@ pub(crate) enum Cont {
     },
 
     /// The values of a `recur` from `next`.
-    Recur { args: Slice<ExprId>, next: u32 },
+    Recur {
+        args: Slice<ExprId>,
+        next: u32,
+        span: Span,
+    },
 
     /// The bindings of a `recur` from `next`,
     /// its values on the stack from `top`.
@@ -247,41 +285,25 @@ pub(crate) fn top(interp: &mut Interpreter, datum: Datum) -> Result<Value> {
 
 /// Runs the circuit `name` on `inputs`, bound to its parameters.
 pub(crate) fn run(interp: &mut Interpreter, name: &str, inputs: &[Value]) -> Result<Value> {
-    let (ns, local) = match name.split_once('/') {
-        Some((ns, local)) if !ns.is_empty() && !local.is_empty() => {
-            (Some(interp.intern(ns)?), interp.intern(local)?)
-        }
-        _ => (None, interp.intern(name)?),
-    };
+    let (function, lambda) = circuit_named(interp, name)?;
 
-    let var = match ns {
-        Some(ns) => interp
-            .namespace(ns)
-            .filter(|&index| interp.namespaces[index].loaded)
-            .and_then(|index| interp.namespaces[index].vars.get(&local).copied()),
-        None => interp.lookup(None, local),
-    };
+    launch(interp, function, inputs, lambda.span)
+}
 
-    let var = var.ok_or(Fault::Unknown(local))?;
-    let value = interp
-        .var(var)
-        .value
-        .clone()
-        .ok_or(Fault::NotACircuit(local))?;
+/// Checks the circuit `name` with its static parameters bound
+/// to `statics` in order, its secret and public ones to terms.
+pub(crate) fn check(interp: &mut Interpreter, name: &str, statics: &[Value]) -> Result<Checked> {
+    let (function, lambda) = circuit_named(interp, name)?;
 
-    let Repr::Fn(function) = &value.0 else {
-        return Err(Fault::NotACircuit(local).into());
-    };
+    check::start(interp);
 
-    let Function::Circuit(closure) = &**function else {
-        return Err(Fault::NotACircuit(local).into());
-    };
+    let checked = parameters(interp, lambda, statics)
+        .and_then(|inputs| launch(interp, function, &inputs, lambda.span))
+        .and_then(|_| check::conclude(interp));
 
-    let span = interp.code.lambda(closure.lambda).span;
+    interp.check = None;
 
-    interp.current = interp.namespace(interp.var(var).ns).unwrap_or(interp.user);
-
-    launch(interp, function.clone(), inputs, span)
+    checked
 }
 
 /// Calls the function value `f` on `args`.
@@ -386,6 +408,104 @@ pub(crate) fn constant(interp: &mut Interpreter, node: ExprId) -> Result<Value> 
     .map_err(|error| error.at(span))
 }
 
+fn circuit_named(interp: &mut Interpreter, name: &str) -> Result<(Rc<Function>, Lambda)> {
+    let (ns, local) = match name.split_once('/') {
+        Some((ns, local)) if !ns.is_empty() && !local.is_empty() => {
+            (Some(interp.intern(ns)?), interp.intern(local)?)
+        }
+        _ => (None, interp.intern(name)?),
+    };
+
+    let var = match ns {
+        Some(ns) => interp
+            .namespace(ns)
+            .filter(|&index| interp.namespaces[index].loaded)
+            .and_then(|index| interp.namespaces[index].vars.get(&local).copied()),
+        None => interp.lookup(None, local),
+    };
+
+    let var = var.ok_or(Fault::Unknown(local))?;
+    let value = interp
+        .var(var)
+        .value
+        .clone()
+        .ok_or(Fault::NotACircuit(local))?;
+
+    let Repr::Fn(function) = &value.0 else {
+        return Err(Fault::NotACircuit(local).into());
+    };
+
+    let Function::Circuit(closure) = &**function else {
+        return Err(Fault::NotACircuit(local).into());
+    };
+
+    let lambda = interp.code.lambda(closure.lambda);
+
+    interp.current = interp.namespace(interp.var(var).ns).unwrap_or(interp.user);
+
+    Ok((function.clone(), lambda))
+}
+
+fn parameters(interp: &mut Interpreter, lambda: Lambda, statics: &[Value]) -> Result<Vec<Value>> {
+    let count = lambda.params.len();
+
+    let mut expected = 0;
+    for at in 0..count {
+        let binding = interp.code.bindings(lambda.params)[at];
+
+        match (binding.marks, binding.ty) {
+            (Marks::STATIC, _) => expected += 1,
+            (Marks::SECRET | Marks::PUBLIC, Some(_)) => {}
+            (Marks::SECRET | Marks::PUBLIC, None) => {
+                let name = parameter(interp, binding)?;
+                return Err(Error::from(Fault::Untyped(name)).at(binding.span));
+            }
+            _ => {
+                let name = parameter(interp, binding)?;
+                return Err(Error::from(Fault::Phaseless(name)).at(binding.span));
+            }
+        }
+    }
+
+    let statics_error = Fault::Statics {
+        expected: expected as u64,
+        got: statics.len() as u64,
+    };
+
+    if expected != statics.len() {
+        return Err(Error::from(statics_error).at(lambda.span));
+    }
+
+    let mut given = statics.iter();
+    let mut inputs = Vec::with_capacity(count);
+
+    for at in 0..count {
+        let binding = interp.code.bindings(lambda.params)[at];
+
+        let kind = match binding.marks {
+            Marks::SECRET => SeedKind::Secret,
+            Marks::PUBLIC => SeedKind::Public,
+            _ => {
+                inputs.push(given.next().cloned().ok_or(statics_error)?);
+                continue;
+            }
+        };
+
+        let name = parameter(interp, binding)?;
+
+        inputs.push(check::placeholder(interp, kind, name, binding.span)?);
+    }
+
+    Ok(inputs)
+}
+
+fn parameter(interp: &mut Interpreter, binding: Binding) -> Result<Sym> {
+    match binding.name {
+        Some(name) => Ok(name),
+        None => interp.intern("_"),
+    }
+}
+
 fn launch(
     interp: &mut Interpreter,
     function: Rc<Function>,
@@ -462,17 +582,24 @@ fn eval(interp: &mut Interpreter, id: ExprId) -> Result<Mode> {
         Node::Nth(slot, index) => nth(interp, slot, index).map(Mode::Return),
         Node::Rest(slot, index) => rest(interp, slot, index).map(Mode::Return),
         Node::If(test, then, otherwise) => match leaf(interp, test)? {
-            Some(value) => Ok(Mode::Eval(branch(&value, then, otherwise))),
+            Some(value) => branch(interp, &value, then, otherwise, span),
             None => {
-                push(interp, Cont::If { then, otherwise })?;
+                push(
+                    interp,
+                    Cont::If {
+                        then,
+                        otherwise,
+                        span,
+                    },
+                )?;
 
                 Ok(Mode::Eval(test))
             }
         },
         Node::Do(ids) => sequence(interp, ids, 0),
         Node::Let(binds, body) => bind_all(interp, binds, 0, Some(body)),
-        Node::Loop(inits, bindings, body) => loop_inits(interp, inits, bindings, 0, body),
-        Node::Recur(args) => recur(interp, args, 0),
+        Node::Loop(inits, bindings, body) => loop_inits(interp, inits, bindings, 0, body, span),
+        Node::Recur(args) => recur(interp, args, 0, span),
         Node::Fn(lambda) => closure(interp, lambda).map(Mode::Return),
         Node::Call(callee, args) => match leaf(interp, callee)? {
             Some(f) => {
@@ -549,11 +676,52 @@ fn eval(interp: &mut Interpreter, id: ExprId) -> Result<Mode> {
 
 fn resume(interp: &mut Interpreter, cont: Cont, value: Value) -> Result<Mode> {
     match cont {
-        Cont::If { then, otherwise } => Ok(Mode::Eval(branch(&value, then, otherwise))),
+        Cont::If {
+            then,
+            otherwise,
+            span,
+        } => branch(interp, &value, then, otherwise, span),
+        Cont::Otherwise {
+            test,
+            otherwise,
+            span,
+        } => {
+            let calls = check::leave_arm(interp);
+
+            check::enter_arm(interp, test, false);
+
+            push(
+                interp,
+                Cont::Merge {
+                    test,
+                    then: value,
+                    calls,
+                    span,
+                },
+            )?;
+
+            Ok(Mode::Eval(otherwise))
+        }
+        Cont::Merge {
+            test,
+            then,
+            calls,
+            span,
+        } => {
+            let otherwise = check::leave_arm(interp);
+
+            check::guarded(interp, test, &calls, &otherwise, span)?;
+
+            check::select(interp, test, then, value, span)
+                .map(Mode::Return)
+                .map_err(|error| error.at(span))
+        }
         Cont::Do { ids, next } => sequence(interp, ids, next),
         Cont::Binds { binds, next, then } => bind_all(interp, binds, next, then),
         Cont::Assign { bind } => {
             let span = interp.code.span(bind.value);
+
+            check::named(interp, &value, bind.name)?;
 
             typed(interp, bind.slot, bind.ty, span, value, Slice::EMPTY)
         }
@@ -574,8 +742,28 @@ fn resume(interp: &mut Interpreter, cont: Cont, value: Value) -> Result<Mode> {
             bindings,
             next,
             body,
-        } => loop_inits(interp, inits, bindings, next, body),
+            span,
+        } => loop_inits(interp, inits, bindings, next, body, span),
         Cont::Loop { .. } => Ok(Mode::Return(value)),
+        Cont::Table {
+            index,
+            bindings,
+            body,
+        } => match check::finish(interp, index, value)? {
+            Finish::Again(states) => {
+                push(
+                    interp,
+                    Cont::Table {
+                        index,
+                        bindings,
+                        body,
+                    },
+                )?;
+
+                passing(interp, bindings, body, states)
+            }
+            Finish::Done(value) => Ok(Mode::Return(value)),
+        },
         Cont::Body { .. } => {
             if let Some(frame) = interp.frames.pop() {
                 interp.stack.truncate(frame.base);
@@ -583,10 +771,10 @@ fn resume(interp: &mut Interpreter, cont: Cont, value: Value) -> Result<Mode> {
 
             Ok(Mode::Return(value))
         }
-        Cont::Recur { args, next } => {
+        Cont::Recur { args, next, span } => {
             interp.stack.push(value);
 
-            recur(interp, args, next)
+            recur(interp, args, next, span)
         }
         Cont::Rebind {
             bindings,
@@ -653,9 +841,18 @@ fn resume(interp: &mut Interpreter, cont: Cont, value: Value) -> Result<Mode> {
             structure(interp, index, value).map_err(|error| error.at(span))
         }
         Cont::Drive { driver, span } => {
-            let step = driver
-                .resume(interp, value)
-                .map_err(|error| error.at(span))?;
+            let term = value.term();
+
+            let step = match driver.resume(interp, value) {
+                Ok(step) => step,
+                Err(error) => {
+                    if let Some(term) = term {
+                        check::noted(interp, &[Value(Repr::Term(term))], &error);
+                    }
+
+                    return Err(error.at(span));
+                }
+            };
 
             drive(interp, step, span)
         }
@@ -740,7 +937,9 @@ fn bind_all(
         if bind.ty.is_none()
             && let Some(value) = leaf(interp, bind.value)?
         {
+            check::named(interp, &value, bind.name)?;
             store(interp, bind.slot, value);
+
             continue;
         }
 
@@ -752,6 +951,8 @@ fn bind_all(
 }
 
 fn fill(interp: &mut Interpreter, binding: Binding, value: Value) -> Result<Mode> {
+    check::named(interp, &value, binding.name)?;
+
     typed(
         interp,
         binding.slot,
@@ -839,12 +1040,17 @@ fn loop_inits(
     bindings: Slice<Binding>,
     mut next: u32,
     body: ExprId,
+    span: Span,
 ) -> Result<Mode> {
     loop {
         let init = interp.code.exprs(inits).get(next as usize).copied();
         let binding = interp.code.bindings(bindings).get(next as usize).copied();
 
         let (Some(init), Some(binding)) = (init, binding) else {
+            if interp.check.is_some() {
+                return table(interp, bindings, body, span);
+            }
+
             push(interp, Cont::Loop { bindings, body })?;
 
             return Ok(Mode::Eval(body));
@@ -856,7 +1062,9 @@ fn loop_inits(
             && binding.destructure.is_empty()
             && let Some(value) = leaf(interp, init)?
         {
+            check::named(interp, &value, binding.name)?;
             store(interp, binding.slot, value);
+
             continue;
         }
 
@@ -867,6 +1075,7 @@ fn loop_inits(
                 bindings,
                 next,
                 body,
+                span,
             },
         )?;
 
@@ -876,10 +1085,54 @@ fn loop_inits(
     }
 }
 
-fn recur(interp: &mut Interpreter, args: Slice<ExprId>, mut next: u32) -> Result<Mode> {
+fn table(
+    interp: &mut Interpreter,
+    bindings: Slice<Binding>,
+    body: ExprId,
+    span: Span,
+) -> Result<Mode> {
+    let base = frame(interp).base;
+    let initials = interp
+        .code
+        .bindings(bindings)
+        .iter()
+        .map(|binding| interp.stack[base + binding.slot as usize].clone())
+        .collect();
+
+    let (index, entry) = check::enter(interp, bindings, span, initials)?;
+
+    push(
+        interp,
+        Cont::Table {
+            index,
+            bindings,
+            body,
+        },
+    )?;
+
+    match entry {
+        Entry::Concrete => Ok(Mode::Eval(body)),
+        Entry::Pass(states) => passing(interp, bindings, body, states),
+    }
+}
+
+fn passing(
+    interp: &mut Interpreter,
+    bindings: Slice<Binding>,
+    body: ExprId,
+    states: Vec<Value>,
+) -> Result<Mode> {
+    let top = interp.stack.len();
+
+    interp.stack.extend(states);
+
+    rebind(interp, bindings, 0, top, body)
+}
+
+fn recur(interp: &mut Interpreter, args: Slice<ExprId>, mut next: u32, span: Span) -> Result<Mode> {
     loop {
         let Some(&arg) = interp.code.exprs(args).get(next as usize) else {
-            return deliver(interp, args.len());
+            return deliver(interp, args.len()).map_err(|error| error.at(span));
         };
 
         next += 1;
@@ -887,7 +1140,7 @@ fn recur(interp: &mut Interpreter, args: Slice<ExprId>, mut next: u32) -> Result
         match leaf(interp, arg)? {
             Some(value) => interp.stack.push(value),
             None => {
-                push(interp, Cont::Recur { args, next })?;
+                push(interp, Cont::Recur { args, next, span })?;
                 return Ok(Mode::Eval(arg));
             }
         }
@@ -897,18 +1150,61 @@ fn recur(interp: &mut Interpreter, args: Slice<ExprId>, mut next: u32) -> Result
 fn deliver(interp: &mut Interpreter, count: usize) -> Result<Mode> {
     let top = interp.stack.len() - count;
 
-    let (bindings, body) = match interp.conts.last() {
-        Some(
-            Cont::Loop { bindings, body }
-            | Cont::Body {
-                params: bindings,
-                body,
-            },
-        ) => (*bindings, *body),
-        _ => return Err(Fault::TailRecur.into()),
+    let target = interp
+        .conts
+        .iter()
+        .rposition(|cont| !matches!(cont, Cont::Otherwise { .. } | Cont::Merge { .. }));
+
+    let Some(at) = target else {
+        return Err(Fault::TailRecur.into());
     };
 
-    rebind(interp, bindings, 0, top, body)
+    let selecting = at + 1 < interp.conts.len();
+    let carries = interp.check.is_some() && interp.stack[top..].iter().any(Value::holds_term);
+
+    match interp.conts[at] {
+        Cont::Table {
+            index,
+            bindings,
+            body,
+        } => looped(interp, index, bindings, body, top, at),
+        Cont::Loop { bindings, body } => rebind(interp, bindings, 0, top, body),
+        Cont::Body { params, body } if !selecting && !carries => {
+            rebind(interp, params, 0, top, body)
+        }
+        Cont::Body { .. } => Err(Fault::FnRecur.into()),
+        _ => Err(Fault::TailRecur.into()),
+    }
+}
+
+fn looped(
+    interp: &mut Interpreter,
+    index: usize,
+    bindings: Slice<Binding>,
+    body: ExprId,
+    top: usize,
+    at: usize,
+) -> Result<Mode> {
+    let mut values = take(interp, top);
+
+    let mode = match check::recur(interp, index, &mut values) {
+        Ok(Recur::Iterate) => {
+            interp.stack.append(&mut values);
+
+            rebind(interp, bindings, 0, top, body)
+        }
+        Ok(Recur::Restart(states)) => {
+            interp.conts.truncate(at + 1);
+
+            passing(interp, bindings, body, states)
+        }
+        Ok(Recur::Marked(marker)) => Ok(Mode::Return(marker)),
+        Err(error) => Err(error),
+    };
+
+    give(interp, values);
+
+    mode
 }
 
 fn rebind(
@@ -1089,11 +1385,11 @@ fn iterate(interp: &mut Interpreter, mut state: Iteration, value: Value) -> Resu
             advance(interp, state)
         }
         Wait::Bound(index) | Wait::Let(index) => clause(interp, state, index + 1),
-        Wait::When(index) => match value.truthy() {
+        Wait::When(index) => match truth(interp, &value)? {
             true => clause(interp, state, index + 1),
             false => advance(interp, state),
         },
-        Wait::While(index) => match value.truthy() {
+        Wait::While(index) => match truth(interp, &value)? {
             true => clause(interp, state, index + 1),
             false => {
                 state.loops.pop();
@@ -1120,7 +1416,7 @@ fn keyed(
 ) -> Result<Mode> {
     let source = interp.stack[frame(interp).base + slot as usize].clone();
 
-    Ok(match (lookup(&source, key, &mut interp.meter)?, default) {
+    Ok(match (lookup(interp, "get", &source, key)?, default) {
         (Some(value), _) => Mode::Return(value),
         (None, Some(default)) => Mode::Eval(default),
         (None, None) => Mode::Return(Value::NIL),
@@ -1193,7 +1489,21 @@ fn call(interp: &mut Interpreter, f: &Value, start: usize, span: Span) -> Result
     };
 
     match &**function {
-        Function::Closure(_) => invoke(interp, function.clone(), start, span, Some(span)),
+        Function::Closure(_) => {
+            if interp.check.is_some() {
+                let mut args = take(interp, start);
+
+                let called = check::called(interp, function, &args, span);
+
+                interp.stack.append(&mut args);
+
+                give(interp, args);
+
+                called?;
+            }
+
+            invoke(interp, function.clone(), start, span, Some(span))
+        }
         Function::Builtin(builtin) => builtin_call(interp, builtin, start, span),
         Function::Partial(inner, bound, _) => {
             interp.charge(bound.items().len() as u64)?;
@@ -1307,6 +1617,10 @@ fn builtin_call(
         (true, Op::Macro(_)) => Err(Fault::Form(builtin.name, "expansion, not a call").into()),
     };
 
+    if let Err(error) = &result {
+        check::noted(interp, &args, error);
+    }
+
     give(interp, args);
 
     result.map_err(|error| error.at(span))
@@ -1396,14 +1710,14 @@ fn call_value(interp: &mut Interpreter, f: &Value, start: usize, span: Span) -> 
     }
 
     let args = take(interp, start);
-    let result = applied(&mut interp.meter, f, &args);
+    let result = applied(interp, f, &args, span);
 
     give(interp, args);
 
     result.map(Mode::Return).map_err(|error| error.at(span))
 }
 
-fn applied(meter: &mut Meter, f: &Value, args: &[Value]) -> Result<Value> {
+fn applied(interp: &mut Interpreter, f: &Value, args: &[Value], span: Span) -> Result<Value> {
     let arity = |min: u32, max: u32| -> Result<()> {
         match (min..=max).contains(&(args.len() as u32)) {
             true => Ok(()),
@@ -1420,6 +1734,10 @@ fn applied(meter: &mut Meter, f: &Value, args: &[Value]) -> Result<Value> {
         Repr::Vector(seq) => {
             arity(1, 1)?;
 
+            if args[0].term().is_some() {
+                return check::ops::stream(interp, "vector", f, &args[0], span);
+            }
+
             let at = index("vector", &args[0])?;
 
             seq.items().get(at).cloned().ok_or_else(|| {
@@ -1433,19 +1751,19 @@ fn applied(meter: &mut Meter, f: &Value, args: &[Value]) -> Result<Value> {
         Repr::Map(_) | Repr::Set(_) => {
             arity(1, 2)?;
 
-            Ok(lookup(f, &args[0], meter)?
+            Ok(lookup(interp, "get", f, &args[0])?
                 .unwrap_or_else(|| args.get(1).cloned().unwrap_or(Value::NIL)))
         }
         Repr::Keyword(_) => {
             arity(1, 2)?;
 
-            Ok(lookup(&args[0], f, meter)?
+            Ok(lookup(interp, "get", &args[0], f)?
                 .unwrap_or_else(|| args.get(1).cloned().unwrap_or(Value::NIL)))
         }
         Repr::Type(Type::Uint(1)) => {
             arity(2, 2)?;
 
-            bit(&args[0], &args[1])
+            bit(interp, &args[0], &args[1], span)
         }
         _ => Err(Fault::NotCallable(Tag::of(f)).into()),
     }
@@ -1543,11 +1861,48 @@ fn destructuring(source: &Value) -> Error {
     .into()
 }
 
-fn branch(test: &Value, then: ExprId, otherwise: ExprId) -> ExprId {
-    match test.truthy() {
-        true => then,
-        false => otherwise,
+fn truth(interp: &mut Interpreter, value: &Value) -> Result<bool> {
+    let held = value.truth();
+
+    if let Err(error) = &held {
+        check::noted(interp, std::slice::from_ref(value), error);
     }
+
+    held
+}
+
+fn branch(
+    interp: &mut Interpreter,
+    test: &Value,
+    then: ExprId,
+    otherwise: ExprId,
+    span: Span,
+) -> Result<Mode> {
+    let term = match test.test() {
+        Ok(Truth::Known(true)) => return Ok(Mode::Eval(then)),
+        Ok(Truth::Known(false)) => return Ok(Mode::Eval(otherwise)),
+        Ok(Truth::Term(term)) => term,
+        Err(error) => {
+            if let Some(term) = test.term() {
+                check::note(interp, term);
+            }
+
+            return Err(error);
+        }
+    };
+
+    check::enter_arm(interp, term, true);
+
+    push(
+        interp,
+        Cont::Otherwise {
+            test: term,
+            otherwise,
+            span,
+        },
+    )?;
+
+    Ok(Mode::Eval(then))
 }
 
 fn circuit(value: Value) -> Value {

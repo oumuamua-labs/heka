@@ -10,7 +10,10 @@ mod fault;
 mod machine;
 mod types;
 
+pub mod check;
 pub mod value;
+
+pub(crate) mod term;
 
 use std::collections::HashMap;
 
@@ -66,7 +69,8 @@ pub struct Run {
 /// Why a circuit run stopped short.
 #[derive(Debug)]
 pub enum RunError {
-    /// An `assert` or `assert=` failed: the statement is false on these inputs.
+    /// An `assert` or `assert=` failed, or checked word arithmetic
+    /// overflowed: the statement is false on these inputs.
     Assertion(Diagnostic),
 
     /// The program could not run: a type error, a bound or a limit.
@@ -100,6 +104,10 @@ struct Known {
     when: Sym,
     while_: Sym,
     private: Sym,
+    static_: Sym,
+    secret: Sym,
+    public: Sym,
+    table: Sym,
     core: Sym,
     user: Sym,
 }
@@ -130,6 +138,10 @@ impl Known {
             when: forest.intern("when")?,
             while_: forest.intern("while")?,
             private: forest.intern("private")?,
+            static_: forest.intern("static")?,
+            secret: forest.intern("secret")?,
+            public: forest.intern("public")?,
+            table: forest.intern("table")?,
             core: forest.intern(CORE)?,
             user: forest.intern("user")?,
         })
@@ -273,6 +285,8 @@ pub struct Interpreter {
     published: Option<Vec<Value>>,
     trace: Vec<Span>,
     detail: Vec<String>,
+    notes: Vec<(Span, String)>,
+    check: Option<Box<check::Check>>,
 }
 
 impl Interpreter {
@@ -307,6 +321,8 @@ impl Interpreter {
             published: None,
             trace: Vec::new(),
             detail: Vec::new(),
+            notes: Vec::new(),
+            check: None,
         };
 
         builtins::install(&mut interpreter)
@@ -329,6 +345,7 @@ impl Interpreter {
 
         self.trace.clear();
         self.detail.clear();
+        self.notes.clear();
 
         let declared = match forms.first() {
             Some(&first) => header(&self.forest, first)?,
@@ -366,6 +383,7 @@ impl Interpreter {
 
         self.trace.clear();
         self.detail.clear();
+        self.notes.clear();
 
         let result = machine::run(self, name, inputs);
         let published = self.published.take().unwrap_or_default();
@@ -374,11 +392,36 @@ impl Interpreter {
 
         match result {
             Ok(value) => Ok(Run { value, published }),
-            Err(error) if matches!(error.fault, Fault::Assertion | Fault::NotEqual) => {
+            Err(error)
+                if matches!(
+                    error.fault,
+                    Fault::Assertion | Fault::NotEqual | Fault::WordRange { .. }
+                ) =>
+            {
                 Err(RunError::Assertion(fault::diagnostic(self, error)))
             }
             Err(error) => Err(RunError::Error(fault::diagnostic(self, error))),
         }
+    }
+
+    /// Checks the circuit `name`, resolved as `run` resolves it,
+    /// with its static parameters bound to `statics` in order,
+    /// and returns the loops it found or the first rejection.
+    pub fn check(
+        &mut self,
+        name: &str,
+        statics: &[Value],
+    ) -> core::result::Result<check::Checked, Diagnostic> {
+        self.meter.restart();
+        self.trace.clear();
+        self.detail.clear();
+        self.notes.clear();
+
+        let result = machine::check(self, name, statics);
+
+        self.current = self.user;
+
+        result.map_err(|error| fault::diagnostic(self, error))
     }
 
     /// Prints `value` as Heka data, writing words, field elements and

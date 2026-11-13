@@ -8,6 +8,7 @@ use crate::syntax::SyntaxError;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 
 use super::Interpreter;
+use super::term::{Phase, Scalar};
 use super::types::{decimal, uint_name};
 use super::value::{Repr, Static, Tower, Value};
 
@@ -55,6 +56,9 @@ pub(crate) enum Tag {
 
     /// A record of the struct with this namespace and name.
     Record(Sym, Sym),
+
+    /// A term of this phase and type.
+    Term(Phase, Scalar),
 }
 
 impl Tag {
@@ -74,6 +78,7 @@ impl Tag {
             Repr::Fn(_) => Self::Fn,
             Repr::Type(_) => Self::Type,
             Repr::Record(record) => Self::Record(record.ty().ns, record.ty().name),
+            Repr::Term(term) => Self::Term(term.phase, term.ty),
         }
     }
 }
@@ -104,6 +109,9 @@ pub(crate) enum Fault {
 
     /// A special form written the wrong way: the form, and what it expects.
     Form(&'static str, &'static str),
+
+    /// A form defining a var below the top level of a namespace.
+    Nested(Sym),
 
     /// A `recur` outside the tail of a `loop` or a `fn`.
     TailRecur,
@@ -192,6 +200,17 @@ pub(crate) enum Fault {
     /// Static arithmetic past the static range.
     Overflow(&'static str),
 
+    /// Checked word arithmetic past the range of its width:
+    /// the operation, its wrapping form and the width.
+    WordRange {
+        op: &'static str,
+        wrapping: &'static str,
+        width: u8,
+    },
+
+    /// A number wider than a bit where a condition goes.
+    Condition(Tag),
+
     /// A bitwise operation or a shift of a negative static integer.
     Negative(&'static str),
 
@@ -236,6 +255,75 @@ pub(crate) enum Fault {
 
     /// A run of a name that is not a circuit.
     NotACircuit(Sym),
+
+    /// A circuit parameter without exactly one phase mark.
+    Phaseless(Sym),
+
+    /// A secret or public circuit parameter without a type.
+    Untyped(Sym),
+
+    /// A check given a wrong count of static arguments.
+    Statics { expected: u64, got: u64 },
+
+    /// A term where a condition decides structure.
+    Decides(Tag),
+
+    /// A term where an operation needs a static value:
+    /// the operation, what it needs and what came.
+    Needs {
+        op: &'static str,
+        what: &'static str,
+        got: Tag,
+    },
+
+    /// A term as a map key or a set member.
+    Key(Tag),
+
+    /// A vector read at a witness index.
+    WitnessIndex(Tag),
+
+    /// A vector read at a fixed index whose elements differ in shape.
+    Ragged,
+
+    /// A `recur`, `publish`, `assert` or `assert=` under a witness condition.
+    UnderWitness(&'static str),
+
+    /// A call of a table function under a witness
+    /// condition, by the function's namespace and name.
+    WitnessCall(Sym, Sym),
+
+    /// A call of one table function in both arms of a witness `if`.
+    BothArms(Sym, Sym),
+
+    /// A `publish` of a value the verifier computes, by its phase.
+    Known(Phase),
+
+    /// A `commit` of a static value.
+    StaticCommit,
+
+    /// A witness integer no width reaches, by the binding that holds it.
+    OpenWidth(Option<Sym>),
+
+    /// A `hint` no constraint reads.
+    UnreadHint,
+
+    /// A computation with no constraint form outside a `hint`.
+    HintOnly(&'static str),
+
+    /// A loop binding whose shape changes between iterations.
+    Grows(Option<Sym>),
+
+    /// A loop whose every arm recurs.
+    NoExit,
+
+    /// The arms of a selecting `if`, of two shapes.
+    ArmShapes,
+
+    /// A value with no circuit form in an arm of a selecting `if`.
+    Unselectable(Tag),
+
+    /// A `recur` to a function that carries a term or leaves a selecting `if`.
+    FnRecur,
 }
 
 /// Holds a fault with the span of the form that raised it.
@@ -273,6 +361,10 @@ pub(crate) fn diagnostic(interp: &Interpreter, error: Error) -> Diagnostic {
         }
     }
 
+    for (span, note) in &interp.notes {
+        diagnostic = diagnostic.with_note(*span, note.clone());
+    }
+
     for &span in &interp.trace {
         diagnostic = diagnostic.with_note(span, "called from here");
     }
@@ -304,6 +396,10 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
             name(sym)
         ),
         Fault::Form(form, expected) => format!("`{form}` expects {expected}"),
+        Fault::Nested(form) => format!(
+            "`{}` defines a var only at the top level of a namespace",
+            name(form)
+        ),
         Fault::TailRecur => String::from("`recur` must be the last step of a `loop` or a `fn`"),
         Fault::RecurArity { expected, got } => {
             format!(
@@ -387,6 +483,18 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::MissingField(sym) => format!("record needs the field :{}", name(sym)),
         Fault::UnknownField(sym) => format!("struct has no field :{}", name(sym)),
         Fault::Overflow(op) => format!("`{op}` leaves the static range of +-(2^128 - 1)"),
+        Fault::WordRange {
+            op,
+            wrapping,
+            width,
+        } => format!(
+            "`{op}` leaves the range of {}: write `{wrapping}` to wrap",
+            describe(interp, Tag::Word(width))
+        ),
+        Fault::Condition(tag) => format!(
+            "number in a condition must be a bit, got {}",
+            describe(interp, tag)
+        ),
         Fault::Negative(op) => format!("`{op}` takes static integers from 0 up"),
         Fault::DivideByZero => String::from("division by zero"),
         Fault::Index { index, count } => {
@@ -411,6 +519,91 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
             String::from("`publish` records a public value only while a circuit runs")
         }
         Fault::NotACircuit(sym) => format!("`{}` is not a circuit", name(sym)),
+        Fault::Phaseless(sym) => format!(
+            "parameter `{}` needs one phase: `^:static`, `^:secret` or `^:public`",
+            name(sym)
+        ),
+        Fault::Untyped(sym) => format!(
+            "parameter `{}` needs a type: secret and public values enter the circuit as cells",
+            name(sym)
+        ),
+        Fault::Statics { expected, got } => format!(
+            "circuit takes {}, got {got}",
+            counted(expected, "static argument")
+        ),
+        Fault::Decides(tag) => format!(
+            "condition that decides structure must be static, got {}",
+            describe(interp, tag)
+        ),
+        Fault::Needs { op, what, got } => {
+            format!(
+                "`{op}` needs a static {what}, got {}",
+                describe(interp, got)
+            )
+        }
+        Fault::Key(tag) => format!(
+            "map keys and set members must be static, got {}",
+            describe(interp, tag)
+        ),
+        Fault::WitnessIndex(tag) => format!(
+            "vector index must be static or fixed, got {}: secret indexing goes through RAM",
+            describe(interp, tag)
+        ),
+        Fault::Ragged => String::from("elements of a vector read at a fixed index differ in shape"),
+        Fault::UnderWitness(op) => format!(
+            "`{op}` under a witness condition: a secret would decide the circuit's structure"
+        ),
+        Fault::WitnessCall(ns, sym) => format!(
+            "call of `{}/{}` under a witness condition: a secret would decide which rows call it",
+            name(ns),
+            name(sym)
+        ),
+        Fault::BothArms(ns, sym) => format!(
+            "both arms of a witness `if` call `{}/{}`, doubling its table: \
+             select the arguments, then call once",
+            name(ns),
+            name(sym)
+        ),
+        Fault::Known(phase) => format!(
+            "`publish` takes a witness value, got a {} one: the verifier knows it already",
+            phase.word()
+        ),
+        Fault::StaticCommit => {
+            String::from("`commit` takes a fixed or witness value, got a static one")
+        }
+        Fault::OpenWidth(Some(sym)) => {
+            format!(
+                "width of `{}` cannot be inferred: give it a type",
+                name(sym)
+            )
+        }
+        Fault::OpenWidth(None) => {
+            String::from("width of this value cannot be inferred: give it a type")
+        }
+        Fault::UnreadHint => String::from("no constraint reads this `hint`"),
+        Fault::HintOnly(op) => format!(
+            "`{op}` has no constraint form: give its value to `hint` and constrain the result"
+        ),
+        Fault::Grows(Some(sym)) => format!(
+            "loop binding `{}` changes shape between iterations: \
+             build it with `reduce` over a static range",
+            name(sym)
+        ),
+        Fault::Grows(None) => String::from(
+            "loop binding changes shape between iterations: \
+             build it with `reduce` over a static range",
+        ),
+        Fault::NoExit => String::from("loop never exits: every arm of its body recurs"),
+        Fault::ArmShapes => String::from("arms of a selecting `if` differ in shape"),
+        Fault::Unselectable(tag) => format!(
+            "selecting `if` cannot choose {}: its arms hold bits, words, \
+             field elements and their collections",
+            describe(interp, tag)
+        ),
+        Fault::FnRecur => String::from(
+            "`recur` to a function from a selecting `if` or with a witness or fixed value: \
+             write the recursion as a `loop`",
+        ),
     }
 }
 
@@ -429,6 +622,15 @@ fn describe(interp: &Interpreter, tag: Tag) -> String {
         Tag::Fn => String::from("function"),
         Tag::Type => String::from("type"),
         Tag::Record(..) => format!("{} record", type_word(interp, tag)),
+        Tag::Term(phase, ty) => {
+            let ty = match ty {
+                Scalar::Word(width) => uint_name(width),
+                Scalar::Field(tower) => String::from(tower.name()),
+                Scalar::Int(_) => String::from("integer"),
+            };
+
+            format!("{} {ty}", phase.word())
+        }
     }
 }
 
