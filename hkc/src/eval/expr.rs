@@ -127,6 +127,7 @@ pub(crate) struct Bind {
     pub(crate) slot: u32,
     pub(crate) value: ExprId,
     pub(crate) ty: Option<ExprId>,
+    pub(crate) name: Option<Sym>,
 }
 
 /// A slot filled from outside the frame (an argument, a loop
@@ -137,6 +138,22 @@ pub(crate) struct Binding {
     pub(crate) ty: Option<ExprId>,
     pub(crate) destructure: Slice<Bind>,
     pub(crate) span: Span,
+    pub(crate) name: Option<Sym>,
+    pub(crate) marks: Marks,
+}
+
+/// The phase marks on a binding's name, one bit per mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Marks(u8);
+
+impl Marks {
+    pub(crate) const STATIC: Self = Self(1);
+    pub(crate) const SECRET: Self = Self(2);
+    pub(crate) const PUBLIC: Self = Self(4);
+
+    pub(crate) fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 }
 
 /// An analyzed `fn`: its parameters, its frame

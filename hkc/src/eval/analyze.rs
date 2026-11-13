@@ -7,8 +7,8 @@ use crate::syntax::forest::{Datum, Items, Kind, MAX_DEPTH, Quote, Sym};
 
 use super::data;
 use super::expr::{
-    Bind, Binding, Capture, Clause, Def, DefKind, ExprId, Lambda, LambdaId, Node, Shape, Slice,
-    StructDef,
+    Bind, Binding, Capture, Clause, Def, DefKind, ExprId, Lambda, LambdaId, Marks, Node, Shape,
+    Slice, StructDef,
 };
 use super::fault::{Error, Fault, Result};
 use super::machine::{apply, constant, expand_macro};
@@ -287,9 +287,7 @@ enum Pending {
     /// The end of a parameter's pattern, which builds its
     /// binding from the binds on the bind stack from `start`.
     Close {
-        slot: u32,
-        ty: Option<ExprId>,
-        span: Span,
+        binding: Binding,
         start: usize,
         target: Target,
     },
@@ -732,6 +730,12 @@ impl<'a> Analyzer<'a> {
         let count = self.count(items);
 
         match head {
+            _ if self.nesting > 1
+                && [known.def, known.defmacro, known.defcircuit, known.defstruct]
+                    .contains(&head) =>
+            {
+                Err(fail(Fault::Nested(head), span))
+            }
             _ if head == known.quote => match count {
                 2 => self.constant(self.item(items, 1), span),
                 _ => Err(fail(Fault::Form("quote", "one form"), span)),
@@ -1240,6 +1244,8 @@ impl<'a> Analyzer<'a> {
                 ty: None,
                 destructure,
                 span,
+                name: Some(name),
+                marks: Marks::default(),
             });
         }
 
@@ -1257,6 +1263,8 @@ impl<'a> Analyzer<'a> {
                 ty: None,
                 destructure,
                 span,
+                name: Some(name),
+                marks: Marks::default(),
             });
         }
 
@@ -1725,13 +1733,11 @@ impl<'a> Analyzer<'a> {
                     span,
                 } => self.source(pattern, source, span)?,
                 Pending::Close {
-                    slot,
-                    ty,
-                    span,
+                    binding,
                     start,
                     target,
                 } => {
-                    self.close(slot, ty, span, start, target)?;
+                    self.close(binding, start, target)?;
 
                     None
                 }
@@ -1855,11 +1861,21 @@ impl<'a> Analyzer<'a> {
     fn bind(&mut self, pattern: Datum, fill: Fill, ty: Option<ExprId>) -> Result<()> {
         let span = self.interp.forest.span(pattern);
 
+        let name = match self.interp.forest.kind(pattern) {
+            Kind::Symbol(_) => Some(self.local_name(pattern)?),
+            _ => None,
+        };
+
         let slot = match fill {
             Fill::Node(value) => {
                 let slot = self.temp()?;
 
-                self.binds.push(Bind { slot, value, ty });
+                self.binds.push(Bind {
+                    slot,
+                    value,
+                    ty,
+                    name,
+                });
 
                 slot
             }
@@ -1870,9 +1886,14 @@ impl<'a> Analyzer<'a> {
                 };
 
                 self.pending.push(Pending::Close {
-                    slot,
-                    ty,
-                    span,
+                    binding: Binding {
+                        slot,
+                        ty,
+                        destructure: Slice::EMPTY,
+                        span,
+                        name,
+                        marks: self.marks(pattern)?,
+                    },
                     start: self.binds.len(),
                     target,
                 });
@@ -1881,36 +1902,47 @@ impl<'a> Analyzer<'a> {
             }
         };
 
-        match self.interp.forest.kind(pattern) {
-            Kind::Symbol(_) => {
-                let name = self.local_name(pattern)?;
+        match (self.interp.forest.kind(pattern), name) {
+            (Kind::Symbol(_), Some(name)) => {
                 self.scope_mut().locals.push((name, slot));
 
                 Ok(())
             }
-            Kind::Vector(items) => self.vector_pattern(items, slot, span),
-            Kind::Map(items) => self.map_pattern(items, slot, span),
+            (Kind::Vector(items), _) => self.vector_pattern(items, slot, span),
+            (Kind::Map(items), _) => self.map_pattern(items, slot, span),
             _ => Err(fail(Fault::Form("binding", "symbol, vector or map"), span)),
         }
     }
 
-    fn close(
-        &mut self,
-        slot: u32,
-        ty: Option<ExprId>,
-        span: Span,
-        start: usize,
-        target: Target,
-    ) -> Result<()> {
+    fn marks(&self, pattern: Datum) -> Result<Marks> {
+        let known = self.known;
+
+        let phases = [
+            (known.static_, Marks::STATIC, ":static"),
+            (known.secret, Marks::SECRET, ":secret"),
+            (known.public, Marks::PUBLIC, ":public"),
+        ];
+
+        let mut marks = Marks::default();
+        for &form in self.interp.forest.meta(pattern) {
+            for (key, mark, label) in phases {
+                if self.flag(form, key, label)? {
+                    marks = marks.with(mark);
+                }
+            }
+        }
+
+        Ok(marks)
+    }
+
+    fn close(&mut self, binding: Binding, start: usize, target: Target) -> Result<()> {
         let destructure = self.interp.code.add_binds(&self.binds[start..])?;
 
         self.binds.truncate(start);
 
         let binding = Binding {
-            slot,
-            ty,
             destructure,
-            span,
+            ..binding
         };
 
         match target {
@@ -2137,8 +2169,9 @@ impl<'a> Analyzer<'a> {
         for index in 0..count {
             let form = self.interp.forest.meta(name)[index];
 
-            private |= self.private(form)?;
+            private |= self.flag(form, self.known.private, ":private")?;
 
+            self.flag(form, self.known.table, ":table")?;
             meta.push(data::value(self.interp, form)?);
         }
 
@@ -2233,22 +2266,22 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn private(&self, form: Datum) -> Result<bool> {
+    fn flag(&self, form: Datum, key: Sym, label: &'static str) -> Result<bool> {
         let items = match self.interp.forest.kind(form) {
-            Kind::Keyword(sym) => return Ok(sym == self.known.private),
+            Kind::Keyword(sym) => return Ok(sym == key),
             Kind::Map(items) => self.interp.forest.items(items),
             _ => return Ok(false),
         };
 
         for pair in items.chunks(2) {
-            if !self.is_keyword(pair[0], self.known.private) {
+            if !self.is_keyword(pair[0], key) {
                 continue;
             }
 
             return match self.interp.forest.kind(pair[1]) {
                 Kind::Bool(on) => Ok(on),
                 _ => Err(fail(
-                    Fault::Form(":private", "true or false"),
+                    Fault::Form(label, "true or false"),
                     self.interp.forest.span(pair[1]),
                 )),
             };
