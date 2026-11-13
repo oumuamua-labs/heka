@@ -178,11 +178,11 @@ fn static_integers_are_exact() {
 #[test]
 fn words_wrap_at_their_width() {
     check(&[
-        ("(+ (as u32 0xffffffff) 1)", "(as u32 0)"),
-        ("(- (as u8 0) 1)", "(as u8 255)"),
-        ("(* (as u16 300) 300)", "(as u16 24464)"),
-        ("(- (as u8 5))", "(as u8 251)"),
-        ("(inc (as (u 3) 7))", "(as (u 3) 0)"),
+        ("(+% (as u32 0xffffffff) 1)", "(as u32 0)"),
+        ("(-% (as u8 0) 1)", "(as u8 255)"),
+        ("(*% (as u16 300) 300)", "(as u16 24464)"),
+        ("(-% (as u8 5))", "(as u8 251)"),
+        ("(+% (as (u 3) 7) 1)", "(as (u 3) 0)"),
         ("(quot (as u8 200) 7)", "(as u8 28)"),
         ("(rem (as u8 200) 7)", "(as u8 4)"),
         ("(max (as u8 3) 9)", "(as u8 9)"),
@@ -191,7 +191,7 @@ fn words_wrap_at_their_width() {
         ("(= [1 (as u8 2)] (list 1 2))", "true"),
         ("(not= 1 2)", "true"),
         (
-            "(loop [i 0 ^u8 a 0 ^u8 b 1] (if (< i 20) (recur (inc i) b (+ a b)) b))",
+            "(loop [i 0 ^u8 a 0 ^u8 b 1] (if (< i 20) (recur (inc i) b (+% a b)) b))",
             "(as u8 194)",
         ),
         (
@@ -253,7 +253,10 @@ fn bit_ops_reindex_and_combine_bits() {
         ("(bit-xor 6 3)", "5"),
         ("(not (as u8 0))", "(as u8 255)"),
         ("(not nil)", "true"),
-        ("(not 0)", "false"),
+        (
+            "(not 0)",
+            "test.hk:1:1: error: number in a condition must be a bit, got static integer\n",
+        ),
         ("(xor true true)", "false"),
         ("(and true false)", "false"),
         ("(shl (as u8 0xff) 4)", "(as u8 240)"),
@@ -368,7 +371,7 @@ fn core_forms_evaluate() {
         ),
         ("(if nil 1 2)", "2"),
         ("(if false 1)", "nil"),
-        ("(if 0 1 2)", "1"),
+        ("(if false 1 2)", "2"),
         ("(do 1 2 3)", "3"),
         ("(when true 1 2)", "2"),
         ("(when-not true 1)", "nil"),
@@ -479,7 +482,7 @@ fn sequence_library_behaves_as_clojure() {
         ("(apply + 1 2 [3 4])", "10"),
         ("(every? #(< % 3) [1 2])", "true"),
         ("(every? #(< % 3) [])", "true"),
-        ("(some #(when (> % 1) %) [1 2 3])", "2"),
+        ("(some #(when (> % 1) [%]) [1 2 3])", "[2]"),
         ("(some #(> % 5) [1 2])", "nil"),
         ("(identity 4)", "4"),
         ("((comp inc inc) 1)", "3"),
@@ -822,7 +825,7 @@ fn every_form_analyzes_at_reader_depth() {
 
     let forms = [
         ("(do ", ")", leaf),
-        ("(if ", " 1 2)", leaf),
+        ("(if true ", " 1)", leaf),
         ("(inc ", ")", leaf),
         ("[", "]", leaf),
         ("{:k ", "}", leaf),
@@ -919,6 +922,20 @@ fn malformed_definitions_and_patterns_rejected() {
         (
             "(def ^{:private 1} x 1)",
             "test.hk:1:17: error: `:private` expects true or false\n",
+        ),
+        (
+            "(defn f [] (def x 1))",
+            "test.hk:1:12: error: `def` defines a var only at the top level of a namespace\n",
+        ),
+        (
+            "(let [y 1] (defstruct s {:a u8}))",
+            "test.hk:1:12: error: `defstruct` defines a var only at the top level of a \
+             namespace\n",
+        ),
+        (
+            "(defcircuit c [] (defmacro m [] 1))",
+            "test.hk:1:18: error: `defmacro` defines a var only at the top level of a \
+             namespace\n",
         ),
     ]);
 }
@@ -1248,6 +1265,86 @@ fn data_past_reader_depth_refused_with_reason() {
     }
 }
 
+#[test]
+fn checked_word_arithmetic_rejects_overflow() {
+    check(&[
+        (
+            "(+ (as u32 0xffffffff) 1)",
+            "test.hk:1:1: error: `+` leaves the range of u32: write `+%` to wrap\n",
+        ),
+        (
+            "(- (as u8 0) 1)",
+            "test.hk:1:1: error: `-` leaves the range of u8: write `-%` to wrap\n",
+        ),
+        (
+            "(* (as u16 300) 300)",
+            "test.hk:1:1: error: `*` leaves the range of u16: write `*%` to wrap\n",
+        ),
+        (
+            "(- (as u8 5))",
+            "test.hk:1:1: error: `-` leaves the range of u8: write `-%` to wrap\n",
+        ),
+        (
+            "(inc (as (u 3) 7))",
+            "test.hk:1:1: error: `inc` leaves the range of (u 3): write `+%` to wrap\n",
+        ),
+        (
+            "(dec (as u8 0))",
+            "test.hk:1:1: error: `dec` leaves the range of u8: write `-%` to wrap\n",
+        ),
+        ("(+ (as u8 200) 55)", "(as u8 255)"),
+        ("(- (as u8 0))", "(as u8 0)"),
+        ("(+% (as gf8 3) (as gf8 5))", "(as gf8 0x6)"),
+        ("(+% 1 2)", "3"),
+    ]);
+
+    let mut session = Session::new(Limits::default());
+    session.load("(defcircuit bump [^u8 x] (inc x))").unwrap();
+
+    let top = session.load("(as u8 255)").unwrap();
+
+    assert!(matches!(
+        session.interp.run("bump", &[top]),
+        Err(RunError::Assertion(_))
+    ));
+}
+
+#[test]
+fn conditions_take_bits() {
+    check(&[
+        ("(if false 1 2)", "2"),
+        ("(if nil 1 2)", "2"),
+        ("(if (bit 2 1) 1 2)", "1"),
+        ("(if :k 1 2)", "1"),
+        ("(if [] 1 2)", "1"),
+        ("(cond false 1 :else 2)", "2"),
+        (
+            "(if 0 1 2)",
+            "test.hk:1:1: error: number in a condition must be a bit, got static integer\n",
+        ),
+        (
+            "(if (as u32 0) 1 2)",
+            "test.hk:1:1: error: number in a condition must be a bit, got u32\n",
+        ),
+        (
+            "(when (as gf8 1) 2)",
+            "test.hk:1:1: error: number in a condition must be a bit, got gf8\n",
+        ),
+        (
+            "(filter identity [1 2])",
+            "test.hk:1:1: error: number in a condition must be a bit, got static integer\n",
+        ),
+        (
+            "(some #{3} [3])",
+            "test.hk:1:1: error: number in a condition must be a bit, got static integer\n",
+        ),
+        (
+            "(for [x [1 2] :when x] x)",
+            "test.hk:1:21: error: number in a condition must be a bit, got static integer\n",
+        ),
+    ]);
+}
+
 proptest! {
     #[test]
     fn word_arithmetic_matches_rust_wrapping(
@@ -1260,9 +1357,9 @@ proptest! {
         let (a, b) = (a & mask, b & mask);
 
         let (name, expected) = match op {
-            0 => ("+", Some(a.wrapping_add(b) & mask)),
-            1 => ("-", Some(a.wrapping_sub(b) & mask)),
-            2 => ("*", Some(a.wrapping_mul(b) & mask)),
+            0 => ("+%", Some(a.wrapping_add(b) & mask)),
+            1 => ("-%", Some(a.wrapping_sub(b) & mask)),
+            2 => ("*%", Some(a.wrapping_mul(b) & mask)),
             3 => ("quot", a.checked_div(b)),
             _ => ("rem", a.checked_rem(b)),
         };
@@ -1316,5 +1413,30 @@ proptest! {
         };
 
         prop_assert_eq!(outcome(&source), "true");
+    }
+
+    #[test]
+    fn checked_word_arithmetic_matches_rust_checked(
+        width in 1u8..=64,
+        a in any::<u64>(),
+        b in any::<u64>(),
+        op in 0usize..3,
+    ) {
+        let mask = mask(u32::from(width)) as u64;
+        let (a, b) = (a & mask, b & mask);
+
+        let (name, expected) = match op {
+            0 => ("+", a.checked_add(b)),
+            1 => ("-", a.checked_sub(b)),
+            _ => ("*", a.checked_mul(b)),
+        };
+
+        let source = format!("({name} (as (u {width}) {a}) (as (u {width}) {b}))");
+        let value = Session::new(Limits::default()).load(&source);
+
+        match expected.filter(|&bits| bits <= mask) {
+            Some(bits) => prop_assert_eq!(value.unwrap().word(), Some((width, bits))),
+            None => prop_assert!(value.unwrap_err().contains("leaves the range of")),
+        }
     }
 }
