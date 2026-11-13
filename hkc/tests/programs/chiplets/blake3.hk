@@ -16,13 +16,13 @@
 (def PARENT      4)
 
 (defn- g [v [a b c d] ^u32 x ^u32 y]
-  (let [va (+ (v a) (v b) x)
+  (let [va (+% (v a) (v b) x)
         vd (rotr (xor (v d) va) 16)
-        vc (+ (v c) vd)
+        vc (+% (v c) vd)
         vb (rotr (xor (v b) vc) 12)
-        va (+ va vb y)
+        va (+% va vb y)
         vd (rotr (xor vd va) 8)
-        vc (+ vc vd)
+        vc (+% vc vd)
         vb (rotr (xor vb vc) 7)]
     (assoc v a va, b vb, c vc, d vd)))
 

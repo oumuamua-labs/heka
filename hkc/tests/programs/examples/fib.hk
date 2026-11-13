@@ -7,5 +7,5 @@
 (defcircuit fib [^:static n]
   (loop [i 0, ^u32 a 0, ^u32 b 1]
     (if (< i n)
-      (recur (inc i) b (+ a b))
+      (recur (inc i) b (+% a b))
       (publish b))))
