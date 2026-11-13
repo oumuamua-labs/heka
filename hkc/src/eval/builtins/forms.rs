@@ -4,11 +4,13 @@
 
 use crate::eval::Interpreter;
 use crate::eval::analyze::macro_head;
+use crate::eval::check;
 use crate::eval::data;
 use crate::eval::fault::{self, Fault, Result, Tag};
 use crate::eval::machine::{Expander, expander, rewrite};
+use crate::eval::term::{Op, Scalar, Term};
 use crate::eval::types::decimal;
-use crate::eval::value::{Repr, Symbol, Text, Value};
+use crate::eval::value::{Kind, Repr, Symbol, Text, Value};
 use crate::source::Span;
 use crate::syntax::forest::{Datum, valid_name};
 
@@ -46,8 +48,8 @@ pub(super) static BUILTINS: &[Builtin] = &[
     Builtin::effect("assert", 1, Some(2), assert),
     Builtin::effect("assert=", 2, Some(2), assert_equal),
     Builtin::effect("publish", 1, Some(1), publish),
-    Builtin::effect("hint", 1, Some(1), marker),
-    Builtin::effect("commit", 1, Some(1), marker),
+    Builtin::effect("hint", 1, Some(1), hint),
+    Builtin::effect("commit", 1, Some(1), commit),
 ];
 
 /// A `macroexpand` or `macroexpand-1`
@@ -257,38 +259,67 @@ fn macroexpand(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<S
 }
 
 fn assert(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+    check::exposed(interp, "assert")?;
+
     let message = match args.get(1) {
         None => None,
         Some(Value(Repr::Str(text))) => Some(text),
         Some(other) => return Err(argument("assert", "string message", other)),
     };
 
-    match args[0].word() {
-        Some((1, 1)) => Ok(Value::NIL),
-        Some((1, _)) => {
+    match (args[0].word(), args[0].term()) {
+        (Some((1, 1)), _) => Ok(Value::NIL),
+        (Some((1, _)), _) => {
             interp.detail.extend(message.map(|text| text.to_string()));
 
             Err(Fault::Assertion.into())
+        }
+        (
+            _,
+            Some(
+                term @ Term {
+                    ty: Scalar::Word(1),
+                    ..
+                },
+            ),
+        ) => {
+            check::ops::sink(interp, term)?;
+
+            Ok(Value::NIL)
         }
         _ => Err(argument("assert", "bit", &args[0])),
     }
 }
 
-fn assert_equal(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    if equal(&args[0], &args[1], &mut interp.meter)? {
-        return Ok(Value::NIL);
+fn assert_equal(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    check::exposed(interp, "assert=")?;
+
+    let same = equal(interp, &args[0], &args[1], span)?;
+
+    match (same.word(), same.term()) {
+        (Some((1, 1)), _) => Ok(Value::NIL),
+        (_, Some(term)) => {
+            check::ops::sink(interp, term)?;
+
+            Ok(Value::NIL)
+        }
+        _ => {
+            let left = shown(interp, &args[0]);
+            let right = shown(interp, &args[1]);
+
+            interp.detail.push(format!("left:  {left}"));
+            interp.detail.push(format!("right: {right}"));
+
+            Err(Fault::NotEqual.into())
+        }
     }
-
-    let left = shown(interp, &args[0]);
-    let right = shown(interp, &args[1]);
-
-    interp.detail.push(format!("left:  {left}"));
-    interp.detail.push(format!("right: {right}"));
-
-    Err(Fault::NotEqual.into())
 }
 
 fn publish(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+    if interp.check.is_some() {
+        return check::ops::publish(interp, &args[0]);
+    }
+
     let Some(published) = interp.published.as_mut() else {
         return Err(Fault::NotPublishing.into());
     };
@@ -301,10 +332,44 @@ fn publish(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
     Ok(args[0].clone())
 }
 
-/// Returns its argument: `hint` and `commit` speak
-/// to the compiler, and the evaluator keeps the value.
-fn marker(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    Ok(args[0].clone())
+/// Returns its argument, which the prover computes
+/// for the circuit; a check makes it witness terms.
+fn hint(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    match interp.check.is_some() {
+        true => check::ops::hint(interp, &args[0], span),
+        false => Ok(args[0].clone()),
+    }
+}
+
+/// Returns its argument, which the circuit holds
+/// in columns; a check makes it committed terms.
+fn commit(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    match interp.check.is_some() {
+        true => check::ops::commit(interp, &args[0], span),
+        false => Ok(args[0].clone()),
+    }
+}
+
+fn is_true(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+    match args[0].term() {
+        Some(Term {
+            ty: Scalar::Word(1),
+            ..
+        }) => Ok(args[0].clone()),
+        _ => Ok(Value::bit(args[0].word() == Some((1, 1)))),
+    }
+}
+
+fn is_false(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    match args[0].term() {
+        Some(
+            term @ Term {
+                ty: Scalar::Word(1),
+                ..
+            },
+        ) => check::derived(interp, Op::Prim("not"), term.ty, span, &[&args[0]]),
+        _ => Ok(Value::bit(args[0].word() == Some((1, 0)))),
+    }
 }
 
 fn qualified(op: &'static str, ns: &Value, name: &Value) -> Result<String> {
@@ -338,11 +403,9 @@ macro_rules! predicates {
 predicates! {
     is_nil(value) => value.is_nil();
     is_some(value) => !value.is_nil();
-    is_true(value) => value.word() == Some((1, 1));
-    is_false(value) => value.word() == Some((1, 0));
-    is_int(value) => matches!(value.0, Repr::Int(_));
-    is_word(value) => matches!(value.0, Repr::Word(_));
-    is_field(value) => matches!(value.0, Repr::Field(_));
+    is_int(value) => value.kind() == Some(Kind::Int);
+    is_word(value) => matches!(value.kind(), Some(Kind::Word(_)));
+    is_field(value) => matches!(value.kind(), Some(Kind::Field(_)));
     is_string(value) => matches!(value.0, Repr::Str(_));
     is_keyword(value) => matches!(value.0, Repr::Keyword(_));
     is_symbol(value) => matches!(value.0, Repr::Symbol(_));

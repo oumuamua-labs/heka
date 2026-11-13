@@ -368,6 +368,7 @@ fn build(forest: &mut Forest, out: Output<'_>, value: &Value, span: Span) -> Res
         Repr::Fn(_) => Err(Error::from(Fault::NotData(Tag::Fn)).at(span)),
         Repr::Type(ty) => type_form(forest, out, ty, span),
         Repr::Record(record) => build_record(forest, out, record, span),
+        Repr::Term(_) => Err(Error::from(Fault::NotData(Tag::of(value))).at(span)),
     }
 }
 

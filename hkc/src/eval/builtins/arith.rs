@@ -5,10 +5,12 @@
 use core::cmp::Ordering;
 use std::rc::Rc;
 
-use crate::eval::fault::{Fault, Result, Tag};
+use crate::eval::Interpreter;
+use crate::eval::check;
+use crate::eval::fault::{Error, Fault, Result};
+use crate::eval::term::{Op, Scalar, Term};
 use crate::eval::types;
-use crate::eval::value::{Field, Pair, Repr, Static, Value, Word, key_eq, map_within, pair};
-use crate::eval::{Interpreter, Meter};
+use crate::eval::value::{Kind, Map, Pair, Repr, Static, Value, Word, key_eq, pair};
 use crate::source::Span;
 
 use super::{Builtin, argument, index};
@@ -17,6 +19,9 @@ pub(super) static BUILTINS: &[Builtin] = &[
     Builtin::pure("+", 0, None, plus),
     Builtin::pure("-", 1, None, minus),
     Builtin::pure("*", 0, None, times),
+    Builtin::pure("+%", 0, None, plus_wrapping),
+    Builtin::pure("-%", 1, None, minus_wrapping),
+    Builtin::pure("*%", 0, None, times_wrapping),
     Builtin::pure("/", 1, None, divide),
     Builtin::pure("quot", 2, Some(2), quot),
     Builtin::pure("rem", 2, Some(2), rem),
@@ -57,6 +62,9 @@ enum Arith {
     Add,
     Sub,
     Mul,
+    AddWrapping,
+    SubWrapping,
+    MulWrapping,
     Div,
     Quot,
     Rem,
@@ -77,200 +85,269 @@ enum Direction {
 /// Compares two values as `=` does: a static integer takes
 /// the type of the sized value it meets, collections compare
 /// item by item, and sized values of two types are an error.
-pub(super) fn equal(a: &Value, b: &Value, meter: &mut Meter) -> Result<bool> {
-    meter.charge(1)?;
+pub(super) fn equal(interp: &mut Interpreter, a: &Value, b: &Value, span: Span) -> Result<Value> {
+    interp.charge(1)?;
 
     match (&a.0, &b.0) {
-        (
-            Repr::Int(_) | Repr::Word(_) | Repr::Field(_),
-            Repr::Int(_) | Repr::Word(_) | Repr::Field(_),
-        ) => Ok(pair("=", a, b)?.equal()),
-        (Repr::List(x) | Repr::Vector(x), Repr::List(y) | Repr::Vector(y)) => {
-            Ok(x.same(y) || all_equal(x.items(), y.items(), meter)?)
-        }
+        _ if a.kind().is_some() && b.kind().is_some() => match pair("=", a, b)? {
+            Pair::Terms(_) if a.term() == b.term() => Ok(Value::bit(true)),
+            Pair::Terms(kind) => check::ops::compare(interp, "=", kind, a, b, span),
+            known => Ok(Value::bit(known.equal() == Some(true))),
+        },
+        _ if a.term().is_some() || b.term().is_some() => Ok(Value::bit(false)),
+        (Repr::List(x) | Repr::Vector(x), Repr::List(y) | Repr::Vector(y)) => match x.same(y) {
+            true => Ok(Value::bit(true)),
+            false => all_equal(interp, x.items(), y.items(), span),
+        },
         (Repr::Map(x), Repr::Map(y)) => {
             if x.same(y) {
-                return Ok(true);
+                return Ok(Value::bit(true));
             }
 
             if x.entries().len() != y.entries().len() {
-                return Ok(false);
+                return Ok(Value::bit(false));
             }
 
-            Ok(map_within(x, y, meter, equal)? && map_within(y, x, meter, equal)?)
+            let forward = within(interp, x, y, span)?;
+
+            if forward.word() == Some((1, 0)) {
+                return Ok(forward);
+            }
+
+            let backward = within(interp, y, x, span)?;
+
+            both(interp, forward, backward, span)
         }
-        (Repr::Record(x), Repr::Record(y)) => Ok(Rc::ptr_eq(x, y)
-            || (Rc::ptr_eq(x.ty(), y.ty()) && all_equal(x.fields(), y.fields(), meter)?)),
-        _ => key_eq(a, b, meter),
+        (Repr::Record(x), Repr::Record(y)) => {
+            match (Rc::ptr_eq(x, y), Rc::ptr_eq(x.ty(), y.ty())) {
+                (true, _) => Ok(Value::bit(true)),
+                (false, true) => all_equal(interp, x.fields(), y.fields(), span),
+                (false, false) => Ok(Value::bit(false)),
+            }
+        }
+        _ => Ok(Value::bit(key_eq(a, b, &mut interp.meter)?)),
     }
 }
 
-fn plus(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn plus(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     match args {
         [] => Ok(Value::int(Static::ZERO)),
-        _ => fold("+", Arith::Add, args),
+        _ => fold(interp, "+", Arith::Add, args, span),
     }
 }
 
-fn minus(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn minus(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     match args {
-        [value] => negate(value),
-        _ => fold("-", Arith::Sub, args),
+        [value] => negate(interp, "-", value, false, span),
+        _ => fold(interp, "-", Arith::Sub, args, span),
     }
 }
 
-fn times(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn times(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     match args {
         [] => Ok(one()),
-        _ => fold("*", Arith::Mul, args),
+        _ => fold(interp, "*", Arith::Mul, args, span),
     }
 }
 
-fn divide(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn plus_wrapping(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     match args {
-        [value] => invert("/", value),
-        _ => fold("/", Arith::Div, args),
+        [] => Ok(Value::int(Static::ZERO)),
+        _ => fold(interp, "+%", Arith::AddWrapping, args, span),
     }
 }
 
-fn quot(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    arith("quot", Arith::Quot, &args[0], &args[1])
-}
-
-fn rem(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    arith("rem", Arith::Rem, &args[0], &args[1])
-}
-
-fn modulo(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    arith("mod", Arith::Mod, &args[0], &args[1])
-}
-
-fn inc(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    arith("inc", Arith::Add, &args[0], &one())
-}
-
-fn dec(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    arith("dec", Arith::Sub, &args[0], &one())
-}
-
-fn max(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    fold("max", Arith::Max, args)
-}
-
-fn min(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    fold("min", Arith::Min, args)
-}
-
-fn inv(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    invert("inv", &args[0])
-}
-
-fn equals(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    chain(args, |a, b| equal(a, b, &mut interp.meter)).map(Value::bit)
-}
-
-fn differs(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    chain(args, |a, b| equal(a, b, &mut interp.meter)).map(|same| Value::bit(!same))
-}
-
-fn below(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    chain(args, |a, b| Ok(order("<", a, b)?.is_lt())).map(Value::bit)
-}
-
-fn above(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    chain(args, |a, b| Ok(order(">", a, b)?.is_gt())).map(Value::bit)
-}
-
-fn at_most(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    chain(args, |a, b| Ok(order("<=", a, b)?.is_le())).map(Value::bit)
-}
-
-fn at_least(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    chain(args, |a, b| Ok(order(">=", a, b)?.is_ge())).map(Value::bit)
-}
-
-fn xor(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    fold("xor", Arith::Xor, args)
-}
-
-fn and(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    fold("and", Arith::And, args)
-}
-
-fn or(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    fold("or", Arith::Or, args)
-}
-
-fn not(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    match &args[0].0 {
-        Repr::Word(word) => Ok(Value(Repr::Word(Word::new(word.width(), !word.bits())))),
-        _ => Ok(Value::bit(!args[0].truthy())),
+fn minus_wrapping(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    match args {
+        [value] => negate(interp, "-%", value, true, span),
+        _ => fold(interp, "-%", Arith::SubWrapping, args, span),
     }
 }
 
-fn bit_xor(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    fold("bit-xor", Arith::Xor, args)
+fn times_wrapping(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    match args {
+        [] => Ok(one()),
+        _ => fold(interp, "*%", Arith::MulWrapping, args, span),
+    }
 }
 
-fn bit_and(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    fold("bit-and", Arith::And, args)
+fn divide(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    match args {
+        [value] => invert(interp, "/", value, span),
+        _ => fold(interp, "/", Arith::Div, args, span),
+    }
 }
 
-fn bit_or(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    fold("bit-or", Arith::Or, args)
+fn quot(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    arith(interp, "quot", Arith::Quot, &args[0], &args[1], span)
 }
 
-fn shl(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    shift("shl", Direction::Left, &args[0], &args[1])
+fn rem(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    arith(interp, "rem", Arith::Rem, &args[0], &args[1], span)
 }
 
-fn shr(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    shift("shr", Direction::Right, &args[0], &args[1])
+fn modulo(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    arith(interp, "mod", Arith::Mod, &args[0], &args[1], span)
 }
 
-fn bit_shift_left(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    shift("bit-shift-left", Direction::Left, &args[0], &args[1])
+fn inc(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    arith(interp, "inc", Arith::Add, &args[0], &one(), span)
 }
 
-fn bit_shift_right(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    shift("bit-shift-right", Direction::Right, &args[0], &args[1])
+fn dec(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    arith(interp, "dec", Arith::Sub, &args[0], &one(), span)
 }
 
-fn rotl(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    rotation("rotl", Direction::Left, &args[0], &args[1])
+fn max(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    fold(interp, "max", Arith::Max, args, span)
 }
 
-fn rotr(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    rotation("rotr", Direction::Right, &args[0], &args[1])
+fn min(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    fold(interp, "min", Arith::Min, args, span)
 }
 
-fn bits(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    types::bits(interp, &args[0])
+fn inv(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    invert(interp, "inv", &args[0], span)
 }
 
-fn slice(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn equals(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    chain(interp, args, span, equal)
+}
+
+fn differs(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    let same = chain(interp, args, span, equal)?;
+
+    complement(interp, &same, span)
+}
+
+fn below(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    chain(interp, args, span, |interp, a, b, span| {
+        order(interp, "<", a, b, span, Ordering::is_lt)
+    })
+}
+
+fn above(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    chain(interp, args, span, |interp, a, b, span| {
+        order(interp, ">", a, b, span, Ordering::is_gt)
+    })
+}
+
+fn at_most(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    chain(interp, args, span, |interp, a, b, span| {
+        order(interp, "<=", a, b, span, Ordering::is_le)
+    })
+}
+
+fn at_least(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    chain(interp, args, span, |interp, a, b, span| {
+        order(interp, ">=", a, b, span, Ordering::is_ge)
+    })
+}
+
+fn xor(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    fold(interp, "xor", Arith::Xor, args, span)
+}
+
+fn and(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    fold(interp, "and", Arith::And, args, span)
+}
+
+fn or(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    fold(interp, "or", Arith::Or, args, span)
+}
+
+fn not(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    complement(interp, &args[0], span)
+}
+
+fn bit_xor(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    fold(interp, "bit-xor", Arith::Xor, args, span)
+}
+
+fn bit_and(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    fold(interp, "bit-and", Arith::And, args, span)
+}
+
+fn bit_or(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    fold(interp, "bit-or", Arith::Or, args, span)
+}
+
+fn shl(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    shift(interp, "shl", Direction::Left, &args[0], &args[1], span)
+}
+
+fn shr(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    shift(interp, "shr", Direction::Right, &args[0], &args[1], span)
+}
+
+fn bit_shift_left(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    shift(
+        interp,
+        "bit-shift-left",
+        Direction::Left,
+        &args[0],
+        &args[1],
+        span,
+    )
+}
+
+fn bit_shift_right(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    shift(
+        interp,
+        "bit-shift-right",
+        Direction::Right,
+        &args[0],
+        &args[1],
+        span,
+    )
+}
+
+fn rotl(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    rotation(interp, "rotl", Direction::Left, &args[0], &args[1], span)
+}
+
+fn rotr(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    rotation(interp, "rotr", Direction::Right, &args[0], &args[1], span)
+}
+
+fn bits(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    types::bits(interp, &args[0], span)
+}
+
+fn slice(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    check::needs(interp, "slice", "bound", &args[1])?;
+    check::needs(interp, "slice", "bound", &args[2])?;
+
     let start = index("slice", &args[1])?;
     let end = index("slice", &args[2])?;
 
-    types::slice(interp, &args[0], start, end)
+    types::slice(interp, &args[0], start, end, span)
 }
 
-fn uint(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn uint(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+    check::needs(interp, "u", "width", &args[0])?;
+
     match &args[0].0 {
         Repr::Int(width) => types::uint(width),
         _ => Err(argument("u", "static integer", &args[0])),
     }
 }
 
-fn cast(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    types::cast(interp, &args[0], args[1].clone())
+fn cast(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    types::cast(interp, &args[0], args[1].clone(), span)
 }
 
-fn words(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    types::words(interp, &args[0])
+fn words(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    types::words(interp, &args[0], span)
 }
 
-fn fold(name: &'static str, op: Arith, args: &[Value]) -> Result<Value> {
+fn fold(
+    interp: &mut Interpreter,
+    name: &'static str,
+    op: Arith,
+    args: &[Value],
+    span: Span,
+) -> Result<Value> {
     let Some((first, rest)) = args.split_first() else {
         return Err(Fault::Arity {
             min: 1,
@@ -282,174 +359,236 @@ fn fold(name: &'static str, op: Arith, args: &[Value]) -> Result<Value> {
 
     let mut acc = number(name, first)?;
     for arg in rest {
-        acc = arith(name, op, &acc, arg)?;
+        acc = arith(interp, name, op, &acc, arg, span)?;
     }
 
     Ok(acc)
 }
 
 fn number(name: &'static str, value: &Value) -> Result<Value> {
-    match &value.0 {
-        Repr::Int(_) | Repr::Word(_) | Repr::Field(_) => Ok(value.clone()),
-        _ => Err(argument(name, "numbers", value)),
+    match value.kind() {
+        Some(_) => Ok(value.clone()),
+        None => Err(argument(name, "numbers", value)),
     }
 }
 
-fn arith(name: &'static str, op: Arith, a: &Value, b: &Value) -> Result<Value> {
-    match pair(name, a, b)? {
-        Pair::Ints(x, y) => on_ints(name, op, x, y).map(Value::int),
-        Pair::Words(width, x, y) => {
-            let bits = on_words(name, op, width, x, y)?;
+fn arith(
+    interp: &mut Interpreter,
+    name: &'static str,
+    op: Arith,
+    a: &Value,
+    b: &Value,
+    span: Span,
+) -> Result<Value> {
+    let pair = pair(name, a, b)?;
 
-            Ok(Value(Repr::Word(Word::new(width, bits))))
+    match (op, pair) {
+        (Arith::Div, Pair::Ints(..) | Pair::Words(..) | Pair::Terms(Kind::Int | Kind::Word(_))) => {
+            Err(refused(name, "field elements", pair))
         }
-        Pair::Fields(x, y) => on_fields(name, op, x, y).map(|field| Value(Repr::Field(field))),
-    }
-}
-
-fn on_ints(name: &'static str, op: Arith, x: Static, y: Static) -> Result<Static> {
-    let divides = matches!(op, Arith::Quot | Arith::Rem | Arith::Mod);
-
-    if divides && y == Static::ZERO {
-        return Err(Fault::DivideByZero.into());
-    }
-
-    let result = match op {
-        Arith::Add => x.add(y),
-        Arith::Sub => x.sub(y),
-        Arith::Mul => x.mul(y),
-        Arith::Quot => x.quot(y),
-        Arith::Rem => x.rem(y),
-        Arith::Mod => x.modulo(y),
-        Arith::Max => Some(x.max(y)),
-        Arith::Min => Some(x.min(y)),
-        Arith::And => Some(bitwise(name, x, y, |p, q| p & q)?),
-        Arith::Or => Some(bitwise(name, x, y, |p, q| p | q)?),
-        Arith::Xor => Some(bitwise(name, x, y, |p, q| p ^ q)?),
-        Arith::Div => {
-            return Err(Fault::Argument {
-                op: name,
-                expected: "field elements",
-                got: Tag::Int,
-            }
-            .into());
+        (
+            Arith::Quot
+            | Arith::Rem
+            | Arith::Mod
+            | Arith::Max
+            | Arith::Min
+            | Arith::And
+            | Arith::Or,
+            Pair::Fields(..) | Pair::Terms(Kind::Field(_)),
+        ) => Err(refused(name, "integers or words", pair)),
+        (Arith::Quot | Arith::Rem | Arith::Mod | Arith::Div, _) if zero(b) => {
+            Err(Fault::DivideByZero.into())
         }
-    };
-
-    result.ok_or_else(|| Fault::Overflow(name).into())
-}
-
-fn bitwise(name: &'static str, x: Static, y: Static, op: fn(u128, u128) -> u128) -> Result<Static> {
-    match (x.unsigned(), y.unsigned()) {
-        (Some(p), Some(q)) => Ok(Static::new(false, op(p, q))),
-        _ => Err(Fault::Negative(name).into()),
+        (_, Pair::Terms(kind)) => check::ops::binary(interp, name, kind, a, b, span),
+        (Arith::Add | Arith::AddWrapping, Pair::Ints(x, y)) => int(name, x.add(y)),
+        (Arith::Sub | Arith::SubWrapping, Pair::Ints(x, y)) => int(name, x.sub(y)),
+        (Arith::Mul | Arith::MulWrapping, Pair::Ints(x, y)) => int(name, x.mul(y)),
+        (Arith::Quot, Pair::Ints(x, y)) => int(name, x.quot(y)),
+        (Arith::Rem, Pair::Ints(x, y)) => int(name, x.rem(y)),
+        (Arith::Mod, Pair::Ints(x, y)) => int(name, x.modulo(y)),
+        (Arith::Max, Pair::Ints(x, y)) => Ok(Value::int(x.max(y))),
+        (Arith::Min, Pair::Ints(x, y)) => Ok(Value::int(x.min(y))),
+        (Arith::And, Pair::Ints(x, y)) => bitwise(name, x, y, |p, q| p & q),
+        (Arith::Or, Pair::Ints(x, y)) => bitwise(name, x, y, |p, q| p | q),
+        (Arith::Xor, Pair::Ints(x, y)) => bitwise(name, x, y, |p, q| p ^ q),
+        (Arith::Add, Pair::Words(width, x, y)) => checked(name, width, x.checked_add(y), "+%"),
+        (Arith::Sub, Pair::Words(width, x, y)) => checked(name, width, x.checked_sub(y), "-%"),
+        (Arith::Mul, Pair::Words(width, x, y)) => checked(name, width, x.checked_mul(y), "*%"),
+        (Arith::AddWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_add(y))),
+        (Arith::SubWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_sub(y))),
+        (Arith::MulWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_mul(y))),
+        (Arith::Quot, Pair::Words(width, x, y)) => divided(width, x.checked_div(y)),
+        (Arith::Rem | Arith::Mod, Pair::Words(width, x, y)) => divided(width, x.checked_rem(y)),
+        (Arith::Max, Pair::Words(width, x, y)) => Ok(word(width, x.max(y))),
+        (Arith::Min, Pair::Words(width, x, y)) => Ok(word(width, x.min(y))),
+        (Arith::And, Pair::Words(width, x, y)) => Ok(word(width, x & y)),
+        (Arith::Or, Pair::Words(width, x, y)) => Ok(word(width, x | y)),
+        (Arith::Xor, Pair::Words(width, x, y)) => Ok(word(width, x ^ y)),
+        (
+            Arith::Add | Arith::Sub | Arith::AddWrapping | Arith::SubWrapping | Arith::Xor,
+            Pair::Fields(x, y),
+        ) => Ok(Value(Repr::Field(x.add(y)))),
+        (Arith::Mul | Arith::MulWrapping, Pair::Fields(x, y)) => Ok(Value(Repr::Field(x.mul(y)))),
+        (Arith::Div, Pair::Fields(x, y)) => Ok(Value(Repr::Field(x.mul(y.invert())))),
     }
 }
 
-fn on_words(name: &'static str, op: Arith, width: u8, x: u64, y: u64) -> Result<u64> {
-    let bits = match op {
-        Arith::Add => x.wrapping_add(y),
-        Arith::Sub => x.wrapping_sub(y),
-        Arith::Mul => x.wrapping_mul(y),
-        Arith::Quot => x.checked_div(y).ok_or(Fault::DivideByZero)?,
-        Arith::Rem | Arith::Mod => x.checked_rem(y).ok_or(Fault::DivideByZero)?,
-        Arith::Max => x.max(y),
-        Arith::Min => x.min(y),
-        Arith::And => x & y,
-        Arith::Or => x | y,
-        Arith::Xor => x ^ y,
-        Arith::Div => {
-            return Err(Fault::Argument {
-                op: name,
-                expected: "field elements",
-                got: Tag::Word(width),
-            }
-            .into());
-        }
-    };
-
-    Ok(bits)
-}
-
-fn on_fields(name: &'static str, op: Arith, x: Field, y: Field) -> Result<Field> {
-    match op {
-        Arith::Add | Arith::Sub | Arith::Xor => Ok(x.add(y)),
-        Arith::Mul => Ok(x.mul(y)),
-        Arith::Div if y.is_zero() => Err(Fault::DivideByZero.into()),
-        Arith::Div => Ok(x.mul(y.invert())),
-        Arith::Quot
-        | Arith::Rem
-        | Arith::Mod
-        | Arith::Max
-        | Arith::Min
-        | Arith::And
-        | Arith::Or => Err(Fault::Argument {
-            op: name,
-            expected: "integers or words",
-            got: Tag::Field(x.tower()),
-        }
-        .into()),
-    }
-}
-
-fn negate(value: &Value) -> Result<Value> {
+fn negate(
+    interp: &mut Interpreter,
+    name: &'static str,
+    value: &Value,
+    wrapping: bool,
+    span: Span,
+) -> Result<Value> {
     match &value.0 {
         Repr::Int(int) => Ok(Value::int(int.neg())),
-        Repr::Word(word) => Ok(Value(Repr::Word(Word::new(
+        Repr::Word(word) if wrapping || word.bits() == 0 => Ok(Value(Repr::Word(Word::new(
             word.width(),
             word.bits().wrapping_neg(),
         )))),
-        Repr::Field(_) => Ok(value.clone()),
-        _ => Err(argument("-", "number", value)),
+        Repr::Word(word) => Err(Fault::WordRange {
+            op: name,
+            wrapping: "-%",
+            width: word.width(),
+        }
+        .into()),
+        Repr::Field(_)
+        | Repr::Term(Term {
+            ty: Scalar::Field(_),
+            ..
+        }) => Ok(value.clone()),
+        Repr::Term(term) => check::derived(interp, Op::Prim(name), term.ty, span, &[value]),
+        _ => Err(argument(name, "number", value)),
     }
 }
 
-fn invert(name: &'static str, value: &Value) -> Result<Value> {
+fn invert(
+    interp: &mut Interpreter,
+    name: &'static str,
+    value: &Value,
+    span: Span,
+) -> Result<Value> {
     match &value.0 {
         Repr::Field(field) if field.is_zero() => Err(Fault::DivideByZero.into()),
         Repr::Field(field) => Ok(Value(Repr::Field(field.invert()))),
+        Repr::Term(
+            term @ Term {
+                ty: Scalar::Field(_),
+                ..
+            },
+        ) => check::derived(interp, Op::Prim("inv"), term.ty, span, &[value]),
         _ => Err(argument(name, "field element", value)),
     }
 }
 
-fn chain(args: &[Value], mut test: impl FnMut(&Value, &Value) -> Result<bool>) -> Result<bool> {
+fn complement(interp: &mut Interpreter, value: &Value, span: Span) -> Result<Value> {
+    match &value.0 {
+        Repr::Word(word) => Ok(Value(Repr::Word(Word::new(word.width(), !word.bits())))),
+        Repr::Term(
+            term @ Term {
+                ty: Scalar::Word(_),
+                ..
+            },
+        ) => check::derived(interp, Op::Prim("not"), term.ty, span, &[value]),
+        _ => Ok(Value::bit(!value.truth()?)),
+    }
+}
+
+fn chain(
+    interp: &mut Interpreter,
+    args: &[Value],
+    span: Span,
+    mut test: impl FnMut(&mut Interpreter, &Value, &Value, Span) -> Result<Value>,
+) -> Result<Value> {
+    let mut all = Value::bit(true);
     for window in args.windows(2) {
-        if !test(&window[0], &window[1])? {
-            return Ok(false);
+        if all.word() == Some((1, 0)) {
+            break;
         }
+
+        let holds = test(interp, &window[0], &window[1], span)?;
+
+        all = both(interp, all, holds, span)?;
     }
 
-    Ok(true)
+    Ok(all)
 }
 
-fn order(name: &'static str, a: &Value, b: &Value) -> Result<Ordering> {
+fn both(interp: &mut Interpreter, a: Value, b: Value, span: Span) -> Result<Value> {
+    match (a.word(), b.word()) {
+        (Some((1, 0)), _) | (_, Some((1, 0))) => Ok(Value::bit(false)),
+        (Some((1, 1)), _) => Ok(b),
+        (_, Some((1, 1))) => Ok(a),
+        _ => check::ops::binary(interp, "and", Kind::Word(1), &a, &b, span),
+    }
+}
+
+fn order(
+    interp: &mut Interpreter,
+    name: &'static str,
+    a: &Value,
+    b: &Value,
+    span: Span,
+    holds: fn(Ordering) -> bool,
+) -> Result<Value> {
     match pair(name, a, b)? {
-        Pair::Ints(x, y) => Ok(x.cmp(&y)),
-        Pair::Words(_, x, y) => Ok(x.cmp(&y)),
-        Pair::Fields(x, _) => Err(Fault::Argument {
-            op: name,
-            expected: "integers or words",
-            got: Tag::Field(x.tower()),
+        Pair::Ints(x, y) => Ok(Value::bit(holds(x.cmp(&y)))),
+        Pair::Words(_, x, y) => Ok(Value::bit(holds(x.cmp(&y)))),
+        pair @ (Pair::Fields(..) | Pair::Terms(Kind::Field(_))) => {
+            Err(refused(name, "integers or words", pair))
         }
-        .into()),
+        Pair::Terms(kind) => check::ops::compare(interp, name, kind, a, b, span),
     }
 }
 
-fn all_equal(xs: &[Value], ys: &[Value], meter: &mut Meter) -> Result<bool> {
+fn within(interp: &mut Interpreter, x: &Map, y: &Map, span: Span) -> Result<Value> {
+    let mut all = Value::bit(true);
+    for (key, value) in x.entries() {
+        if all.word() == Some((1, 0)) {
+            break;
+        }
+
+        let Some(other) = y.get(key, &mut interp.meter)? else {
+            return Ok(Value::bit(false));
+        };
+
+        let same = equal(interp, value, other, span)?;
+
+        all = both(interp, all, same, span)?;
+    }
+
+    Ok(all)
+}
+
+fn all_equal(interp: &mut Interpreter, xs: &[Value], ys: &[Value], span: Span) -> Result<Value> {
     if xs.len() != ys.len() {
-        return Ok(false);
+        return Ok(Value::bit(false));
     }
 
+    let mut all = Value::bit(true);
     for (x, y) in xs.iter().zip(ys) {
-        if !equal(x, y, meter)? {
-            return Ok(false);
+        if all.word() == Some((1, 0)) {
+            break;
         }
+
+        let same = equal(interp, x, y, span)?;
+
+        all = both(interp, all, same, span)?;
     }
 
-    Ok(true)
+    Ok(all)
 }
 
-fn shift(name: &'static str, direction: Direction, value: &Value, amount: &Value) -> Result<Value> {
+fn shift(
+    interp: &mut Interpreter,
+    name: &'static str,
+    direction: Direction,
+    value: &Value,
+    amount: &Value,
+    span: Span,
+) -> Result<Value> {
+    check::needs(interp, name, "amount", amount)?;
+
     let amount = index(name, amount)?;
 
     match &value.0 {
@@ -476,20 +615,51 @@ fn shift(name: &'static str, direction: Direction, value: &Value, amount: &Value
 
             Ok(Value::int(Static::new(false, bits)))
         }
+        Repr::Term(
+            term @ Term {
+                ty: Scalar::Word(_) | Scalar::Int(_),
+                ..
+            },
+        ) => check::derived(
+            interp,
+            Op::Prim(name),
+            term.ty,
+            span,
+            &[value, &Value::count(amount)],
+        ),
         _ => Err(argument(name, "word or static integer", value)),
     }
 }
 
 fn rotation(
+    interp: &mut Interpreter,
     name: &'static str,
     direction: Direction,
     value: &Value,
     amount: &Value,
+    span: Span,
 ) -> Result<Value> {
+    check::needs(interp, name, "amount", amount)?;
+
     let amount = index(name, amount)?;
 
-    let Repr::Word(word) = &value.0 else {
-        return Err(argument(name, "word", value));
+    let word = match &value.0 {
+        Repr::Word(word) => *word,
+        Repr::Term(
+            term @ Term {
+                ty: Scalar::Word(_),
+                ..
+            },
+        ) => {
+            return check::derived(
+                interp,
+                Op::Prim(name),
+                term.ty,
+                span,
+                &[value, &Value::count(amount)],
+            );
+        }
+        _ => return Err(argument(name, "word", value)),
     };
 
     let width = u32::from(word.width());
@@ -506,6 +676,64 @@ fn rotation(
     };
 
     Ok(Value(Repr::Word(Word::new(word.width(), bits))))
+}
+
+fn int(name: &'static str, value: Option<Static>) -> Result<Value> {
+    value
+        .map(Value::int)
+        .ok_or_else(|| Fault::Overflow(name).into())
+}
+
+fn bitwise(name: &'static str, x: Static, y: Static, op: fn(u128, u128) -> u128) -> Result<Value> {
+    match (x.unsigned(), y.unsigned()) {
+        (Some(p), Some(q)) => Ok(Value::int(Static::new(false, op(p, q)))),
+        _ => Err(Fault::Negative(name).into()),
+    }
+}
+
+fn checked(
+    name: &'static str,
+    width: u8,
+    bits: Option<u64>,
+    wrapping: &'static str,
+) -> Result<Value> {
+    bits.filter(|&bits| bits <= u64::MAX >> (64 - u32::from(width)))
+        .map(|bits| word(width, bits))
+        .ok_or_else(|| {
+            Fault::WordRange {
+                op: name,
+                wrapping,
+                width,
+            }
+            .into()
+        })
+}
+
+fn divided(width: u8, bits: Option<u64>) -> Result<Value> {
+    bits.map(|bits| word(width, bits))
+        .ok_or_else(|| Fault::DivideByZero.into())
+}
+
+fn word(width: u8, bits: u64) -> Value {
+    Value(Repr::Word(Word::new(width, bits)))
+}
+
+fn zero(value: &Value) -> bool {
+    match &value.0 {
+        Repr::Int(int) => *int == Static::ZERO,
+        Repr::Word(word) => word.bits() == 0,
+        Repr::Field(field) => field.is_zero(),
+        _ => false,
+    }
+}
+
+fn refused(name: &'static str, expected: &'static str, pair: Pair) -> Error {
+    Fault::Argument {
+        op: name,
+        expected,
+        got: pair.kind().tag(),
+    }
+    .into()
 }
 
 fn one() -> Value {

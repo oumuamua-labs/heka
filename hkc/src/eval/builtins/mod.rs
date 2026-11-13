@@ -12,10 +12,12 @@ use std::borrow::Cow;
 use crate::source::Span;
 use crate::syntax::forest::Datum;
 
+use super::Interpreter;
+use super::check;
 use super::fault::{Error, Fault, Result, Tag};
+use super::term::{self, Scalar, Term};
 use super::types::Type;
-use super::value::{Function, Map, Repr, Tower, Value, key_eq};
-use super::{Interpreter, Meter};
+use super::value::{Function, Kind, Map, Repr, Tower, Value, key_eq};
 
 const TYPES: [(&str, Type); 10] = [
     ("bit", Type::Uint(1)),
@@ -233,13 +235,18 @@ pub(crate) fn install(interp: &mut Interpreter) -> Result<()> {
 
 /// Returns the value at `key` of a map, a set, a record
 /// or a vector, or `None` where the collection holds none.
-pub(crate) fn lookup(coll: &Value, key: &Value, meter: &mut Meter) -> Result<Option<Value>> {
+pub(crate) fn lookup(
+    interp: &mut Interpreter,
+    op: &'static str,
+    coll: &Value,
+    key: &Value,
+) -> Result<Option<Value>> {
     let found = match &coll.0 {
-        Repr::Map(map) => map.get(key, meter)?.cloned(),
+        Repr::Map(map) => map.get(key, &mut interp.meter)?.cloned(),
         Repr::Set(set) => {
             let mut found = None;
             for member in set.items() {
-                if key_eq(member, key, meter)? {
+                if key_eq(member, key, &mut interp.meter)? {
                     found = Some(member.clone());
                     break;
                 }
@@ -247,11 +254,19 @@ pub(crate) fn lookup(coll: &Value, key: &Value, meter: &mut Meter) -> Result<Opt
 
             found
         }
-        Repr::Record(record) => record.get(key).cloned(),
-        Repr::Vector(seq) => index("get", key)
-            .ok()
-            .and_then(|at| seq.items().get(at))
-            .cloned(),
+        Repr::Record(record) => {
+            check::needs(interp, op, "key", key)?;
+
+            record.get(key).cloned()
+        }
+        Repr::Vector(seq) => {
+            check::needs(interp, op, "key", key)?;
+
+            index(op, key)
+                .ok()
+                .and_then(|at| seq.items().get(at))
+                .cloned()
+        }
         _ => None,
     };
 
@@ -285,39 +300,78 @@ pub(crate) fn index(op: &'static str, value: &Value) -> Result<usize> {
     at.ok_or_else(|| argument(op, "index from 0", value))
 }
 
-/// Reads bit `at` of a word or a static integer,
-/// or tower coordinate `at` of a field element.
-pub(crate) fn bit(value: &Value, at: &Value) -> Result<Value> {
-    let at = index("bit", at)?;
+/// Reads bit `at` of a word, a static integer or
+/// a term, or tower coordinate `at` of a field element.
+pub(crate) fn bit(
+    interp: &mut Interpreter,
+    value: &Value,
+    at: &Value,
+    span: Span,
+) -> Result<Value> {
+    check::needs(interp, "bit", "position", at)?;
 
-    let past = |count: u32| -> Error {
-        Fault::Index {
-            index: at as u64,
-            count: u64::from(count),
+    let position = index("bit", at)?;
+    let value = &check::resolved(interp, value.clone());
+
+    let count = match value.kind() {
+        Some(Kind::Word(width)) => Some(u32::from(width)),
+        Some(Kind::Field(tower)) => Some(tower.bits()),
+        Some(Kind::Int) => None,
+        None => {
+            return Err(argument(
+                "bit",
+                "word, field element or static integer",
+                value,
+            ));
         }
-        .into()
     };
 
-    match &value.0 {
-        Repr::Word(word) if at < usize::from(word.width()) => {
-            Ok(Value::bit((word.bits() >> at) & 1 == 1))
+    if let Some(count) = count
+        && position >= count as usize
+    {
+        return Err(Fault::Index {
+            index: position as u64,
+            count: u64::from(count),
         }
-        Repr::Word(word) => Err(past(u32::from(word.width()))),
-        Repr::Field(field) => u32::try_from(at)
-            .ok()
-            .and_then(|at| field.coordinate(at))
-            .map(Value::bit)
-            .ok_or_else(|| past(field.tower().bits())),
+        .into());
+    }
+
+    match &value.0 {
+        Repr::Word(word) => Ok(Value::bit((word.bits() >> position) & 1 == 1)),
+        Repr::Field(field) => Ok(Value::bit(field.coordinate(position as u32) == Some(true))),
         Repr::Int(int) => match int.unsigned() {
-            Some(magnitude) => Ok(Value::bit(at < 128 && (magnitude >> at) & 1 == 1)),
+            Some(magnitude) => Ok(Value::bit(
+                position < 128 && (magnitude >> position) & 1 == 1,
+            )),
             None => Err(Fault::Negative("bit").into()),
         },
-        _ => Err(argument(
-            "bit",
-            "word, field element or static integer",
-            value,
-        )),
+        _ => {
+            if let Some(Term {
+                ty: Scalar::Int(var),
+                ..
+            }) = value.term()
+            {
+                check::position(interp, var, position, span)?;
+            }
+
+            check::derived(
+                interp,
+                term::Op::Prim("bit"),
+                Scalar::Word(1),
+                span,
+                &[value, at],
+            )
+        }
     }
+}
+
+pub(crate) fn argument(op: &'static str, expected: &'static str, got: &Value) -> Error {
+    Fault::Argument {
+        op,
+        expected,
+        got: Tag::of(got),
+    }
+    .into()
 }
 
 fn bind(interp: &mut Interpreter, name: &str, value: Value, macro_: bool) -> Result<()> {
@@ -347,15 +401,6 @@ fn vector(interp: &mut Interpreter, items: Vec<Value>) -> Result<Value> {
     Value::vector(items)
 }
 
-fn argument(op: &'static str, expected: &'static str, got: &Value) -> Error {
-    Fault::Argument {
-        op,
-        expected,
-        got: Tag::of(got),
-    }
-    .into()
-}
-
 fn items_of(coll: &Value) -> &[Value] {
     match &coll.0 {
         Repr::List(seq) | Repr::Vector(seq) => seq.items(),
@@ -368,10 +413,13 @@ fn items_of(coll: &Value) -> &[Value] {
 mod tests {
     use super::*;
 
-    const PRELUDE: [&str; 144] = [
+    const PRELUDE: [&str; 147] = [
         "*",
+        "*%",
         "+",
+        "+%",
         "-",
+        "-%",
         "->",
         "->>",
         "/",

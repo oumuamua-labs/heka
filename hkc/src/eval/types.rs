@@ -5,13 +5,15 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+use crate::source::Span;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 
 use super::fault::{Fault, Result, Tag};
+use super::term::{Op, Scalar, Term};
 use super::value::{
-    Field, Map, Repr, Static, Tower, Value, Word, depth_over, hold, keys_eq, release,
+    Field, Kind, Map, Repr, Static, Tower, Value, Word, depth_over, hold, keys_eq, release,
 };
-use super::{Interpreter, Meter};
+use super::{Interpreter, Meter, check};
 
 /// What a type value denotes.
 #[derive(Clone, Debug)]
@@ -139,6 +141,7 @@ pub(crate) struct Record {
     ty: Rc<StructType>,
     fields: Vec<Value>,
     depth: u16,
+    terms: bool,
 }
 
 impl Record {
@@ -149,9 +152,20 @@ impl Record {
             return Err(Fault::TooDeep.into());
         }
 
+        let terms = fields.iter().any(Value::holds_term);
+
         hold(fields.len());
 
-        Ok(Rc::new(Self { ty, fields, depth }))
+        Ok(Rc::new(Self {
+            ty,
+            fields,
+            depth,
+            terms,
+        }))
+    }
+
+    pub(crate) fn terms(&self) -> bool {
+        self.terms
     }
 
     pub(crate) fn ty(&self) -> &Rc<StructType> {
@@ -177,14 +191,124 @@ impl Drop for Record {
     }
 }
 
-/// Bits in order, the first one lowest: the bit face of a value.
-#[derive(Default)]
-struct Bits {
+/// Bits in order, the first one lowest: the bit face of a value,
+/// with every leaf under it when the value holds a term.
+struct Bits<'a> {
     words: Vec<u64>,
     len: usize,
+    pieces: Option<Vec<Piece<'a>>>,
 }
 
-impl Bits {
+impl<'a> Bits<'a> {
+    fn new(value: &Value) -> Self {
+        Self {
+            words: Vec::new(),
+            len: 0,
+            pieces: value.holds_term().then(Vec::new),
+        }
+    }
+
+    fn leaf(&mut self, leaf: &'a Value, raw: u128, width: u32) {
+        if let Some(pieces) = &mut self.pieces {
+            pieces.push(Piece {
+                start: self.len,
+                width,
+                leaf,
+            });
+        }
+
+        self.push(raw, width);
+    }
+
+    fn word(
+        &self,
+        interp: &mut Interpreter,
+        offset: usize,
+        width: u8,
+        span: Span,
+    ) -> Result<Value> {
+        match self.term(interp, offset, Scalar::Word(width), u32::from(width), span) {
+            Some(term) => term,
+            None => Ok(Value(Repr::Word(Word::new(
+                width,
+                self.take(offset, u32::from(width)) as u64,
+            )))),
+        }
+    }
+
+    fn element(
+        &self,
+        interp: &mut Interpreter,
+        offset: usize,
+        tower: Tower,
+        span: Span,
+    ) -> Result<Value> {
+        match self.term(interp, offset, Scalar::Field(tower), tower.bits(), span) {
+            Some(term) => term,
+            None => Ok(Value(Repr::Field(Field::from_coordinates(
+                tower,
+                self.take(offset, tower.bits()),
+            )))),
+        }
+    }
+
+    /// Returns what the bits from `offset` hold when a term lies under
+    /// them: the term where it spans them exactly, else a term slicing
+    /// every leaf under them; `None` where only static bits lie there.
+    fn term(
+        &self,
+        interp: &mut Interpreter,
+        offset: usize,
+        ty: Scalar,
+        width: u32,
+        span: Span,
+    ) -> Option<Result<Value>> {
+        let pieces = self.pieces.as_deref()?;
+        let end = offset + width as usize;
+        let first = pieces.partition_point(|piece| piece.start + piece.width as usize <= offset);
+        let count = pieces[first..]
+            .iter()
+            .take_while(|piece| piece.start < end)
+            .count();
+
+        let window = &pieces[first..first + count];
+
+        if !window.iter().any(|piece| piece.leaf.term().is_some()) {
+            return None;
+        }
+
+        if let [piece] = window
+            && piece.start == offset
+            && piece.width == width
+            && piece.leaf.term().is_some_and(|term| term.ty == ty)
+        {
+            return Some(Ok(piece.leaf.clone()));
+        }
+
+        let base = window.first().map_or(offset, |piece| piece.start);
+        let (from, to) = (Value::count(offset - base), Value::count(end - base));
+
+        let sliced = match window {
+            [piece] => check::derived(
+                interp,
+                Op::Prim("slice"),
+                ty,
+                span,
+                &[piece.leaf, &from, &to],
+            ),
+            _ => {
+                let mut operands = Vec::with_capacity(window.len() + 2);
+                operands.extend(window.iter().map(|piece| piece.leaf));
+                operands.push(&from);
+                operands.push(&to);
+
+                check::derived(interp, Op::Prim("slice"), ty, span, &operands)
+            }
+        };
+
+        Some(sliced)
+    }
+
     fn push(&mut self, mut value: u128, width: u32) {
         let mut remaining = width;
         while remaining > 0 {
@@ -226,6 +350,14 @@ impl Bits {
     }
 }
 
+/// A leaf of a bit face holding a term: where
+/// its bits start, how many, and the leaf.
+struct Piece<'a> {
+    start: usize,
+    width: u32,
+    leaf: &'a Value,
+}
+
 /// The bounds of a walk over a bit face: at most `cap`
 /// nodes visited, and a stop once it holds `stop` bits.
 struct Walk {
@@ -245,9 +377,15 @@ impl Walk {
 }
 
 pub(crate) fn coerce(interp: &mut Interpreter, ty: &Value, value: Value) -> Result<Value> {
+    if let Repr::Term(term) = value.0
+        && let Some(inputs) = check::ops::input(interp, ty, term)?
+    {
+        return Ok(inputs);
+    }
+
     match &ty.0 {
-        Repr::Type(Type::Uint(width)) => to_word(*width, value),
-        Repr::Type(Type::Field(tower)) => to_field(*tower, value),
+        Repr::Type(Type::Uint(width)) => to_word(interp, *width, value),
+        Repr::Type(Type::Field(tower)) => to_field(interp, *tower, value),
         Repr::Type(Type::Struct(target)) => match &value.0 {
             Repr::Record(record) if record.ty() == target => Ok(value),
             Repr::Map(map) => construct(interp, target, map),
@@ -269,7 +407,7 @@ pub(crate) fn coerce(interp: &mut Interpreter, ty: &Value, value: Value) -> Resu
             Some((element, count)) => {
                 let items = match &value.0 {
                     Repr::List(seq) | Repr::Vector(seq) if seq.items().len() == count => {
-                        seq.items().to_vec()
+                        seq.items()
                     }
                     Repr::List(seq) | Repr::Vector(seq) => {
                         return Err(Fault::Length {
@@ -283,12 +421,12 @@ pub(crate) fn coerce(interp: &mut Interpreter, ty: &Value, value: Value) -> Resu
 
                 interp.charge(count as u64)?;
 
-                let items = items
-                    .into_iter()
-                    .map(|item| coerce(interp, element, item))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut coerced = Vec::with_capacity(count);
+                for item in items {
+                    coerced.push(coerce(interp, element, item.clone())?);
+                }
 
-                Value::vector(items)
+                Value::vector(coerced)
             }
             None => Err(Fault::NotAType(Tag::of(ty)).into()),
         },
@@ -296,29 +434,19 @@ pub(crate) fn coerce(interp: &mut Interpreter, ty: &Value, value: Value) -> Resu
     }
 }
 
-pub(crate) fn cast(interp: &mut Interpreter, ty: &Value, value: Value) -> Result<Value> {
+pub(crate) fn cast(
+    interp: &mut Interpreter,
+    ty: &Value,
+    value: Value,
+    span: Span,
+) -> Result<Value> {
+    let value = check::resolved(interp, value);
+
+    if let (Repr::Type(Type::Uint(_) | Type::Field(_)), Some(kind)) = (&ty.0, value.kind()) {
+        return convert(interp, ty, value, kind, span);
+    }
+
     match (&ty.0, &value.0) {
-        (Repr::Type(Type::Uint(width)), Repr::Int(_)) => to_word(*width, value),
-        (Repr::Type(Type::Uint(width)), Repr::Word(word)) if word.width() <= *width => {
-            Ok(Value(Repr::Word(Word::new(*width, word.bits()))))
-        }
-        (Repr::Type(Type::Uint(width)), Repr::Word(word)) => Err(Fault::Narrowing {
-            from: Tag::Word(word.width()),
-            into: Tag::Word(*width),
-        }
-        .into()),
-        (Repr::Type(Type::Field(tower)), Repr::Int(_)) => to_field(*tower, value),
-        (Repr::Type(Type::Field(tower)), Repr::Field(field)) => match field.promote(*tower) {
-            Some(field) => Ok(Value(Repr::Field(field))),
-            None => Err(Fault::Narrowing {
-                from: Tag::Field(field.tower()),
-                into: Tag::Field(*tower),
-            }
-            .into()),
-        },
-        (Repr::Type(Type::Field(tower)), Repr::Word(word)) if word.width() == 1 => Ok(Value(
-            Repr::Field(Field::from_flat(*tower, u128::from(word.bits()))),
-        )),
         (Repr::Type(Type::Struct(target)), Repr::Record(record)) if record.ty() == target => {
             Ok(value)
         }
@@ -328,31 +456,30 @@ pub(crate) fn cast(interp: &mut Interpreter, ty: &Value, value: Value) -> Result
             Some((element, count)) if seq.items().len() == count => {
                 interp.charge(count as u64)?;
 
-                let items = seq
-                    .items()
-                    .iter()
-                    .map(|item| cast(interp, element, item.clone()))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut items = Vec::with_capacity(count);
+                for item in seq.items() {
+                    items.push(cast(interp, element, item.clone(), span)?);
+                }
 
                 Value::vector(items)
             }
-            Some(_) => reface(interp, ty, &value),
+            Some(_) => reface(interp, ty, &value, span),
             None => Err(Fault::NotAType(Tag::of(ty)).into()),
         },
-        (Repr::Type(_) | Repr::Vector(_), _) => reface(interp, ty, &value),
+        (Repr::Type(_) | Repr::Vector(_), _) => reface(interp, ty, &value, span),
         _ => Err(Fault::NotAType(Tag::of(ty)).into()),
     }
 }
 
-pub(crate) fn words(interp: &mut Interpreter, value: &Value) -> Result<Value> {
-    let mut bits = Bits::default();
+pub(crate) fn words(interp: &mut Interpreter, value: &Value, span: Span) -> Result<Value> {
+    let mut bits = Bits::new(value);
     let mut walk = Walk::new(interp, usize::MAX);
 
     face(value, &mut bits, &mut walk)?;
 
     interp.charge(walk.visited as u64)?;
 
-    if bits.len % 32 != 0 {
+    if !bits.len.is_multiple_of(32) {
         return Err(Fault::Argument {
             op: "words",
             expected: "a value whose bits split into 32-bit words",
@@ -365,15 +492,16 @@ pub(crate) fn words(interp: &mut Interpreter, value: &Value) -> Result<Value> {
 
     interp.allocate(count)?;
 
-    let words = (0..count)
-        .map(|index| Value(Repr::Word(Word::new(32, bits.take(index * 32, 32) as u64))))
-        .collect();
+    let mut words = Vec::with_capacity(count);
+    for index in 0..count {
+        words.push(bits.word(interp, index * 32, 32, span)?);
+    }
 
     Value::vector(words)
 }
 
-pub(crate) fn bits(interp: &mut Interpreter, value: &Value) -> Result<Value> {
-    let mut bits = Bits::default();
+pub(crate) fn bits(interp: &mut Interpreter, value: &Value, span: Span) -> Result<Value> {
+    let mut bits = Bits::new(value);
     let mut walk = Walk::new(interp, usize::MAX);
 
     face(value, &mut bits, &mut walk)?;
@@ -381,9 +509,10 @@ pub(crate) fn bits(interp: &mut Interpreter, value: &Value) -> Result<Value> {
     interp.charge(walk.visited as u64)?;
     interp.allocate(bits.len)?;
 
-    let items = (0..bits.len)
-        .map(|index| Value::bit(bits.take(index, 1) == 1))
-        .collect();
+    let mut items = Vec::with_capacity(bits.len);
+    for index in 0..bits.len {
+        items.push(bits.word(interp, index, 1, span)?);
+    }
 
     Value::vector(items)
 }
@@ -395,17 +524,22 @@ pub(crate) fn slice(
     value: &Value,
     start: usize,
     end: usize,
+    span: Span,
 ) -> Result<Value> {
     let width = match end.checked_sub(start).map(u8::try_from) {
         Some(Ok(width @ 1..=64)) => width,
         _ => return Err(Fault::WordWidth.into()),
     };
 
-    let bits = match &value.0 {
-        Repr::Word(word) if end <= usize::from(word.width()) => u128::from(word.bits()) >> start,
-        Repr::Field(field) if end <= field.tower().bits() as usize => field.coordinates() >> start,
+    match &value.0 {
+        Repr::Word(word) if end <= usize::from(word.width()) => {
+            Ok(Value(Repr::Word(Word::new(width, word.bits() >> start))))
+        }
+        Repr::Field(field) if end <= field.tower().bits() as usize => Ok(Value(Repr::Word(
+            Word::new(width, (field.coordinates() >> start) as u64),
+        ))),
         _ => {
-            let mut face_bits = Bits::default();
+            let mut face_bits = Bits::new(value);
             let mut walk = Walk::new(interp, end);
 
             face(value, &mut face_bits, &mut walk)?;
@@ -420,11 +554,9 @@ pub(crate) fn slice(
                 .into());
             }
 
-            face_bits.take(start, u32::from(width))
+            face_bits.word(interp, start, width, span)
         }
-    };
-
-    Ok(Value(Repr::Word(Word::new(width, bits as u64))))
+    }
 }
 
 pub(crate) fn struct_type(
@@ -505,10 +637,48 @@ pub(crate) fn decimal(int: Static) -> String {
     }
 }
 
-fn to_word(width: u8, value: Value) -> Result<Value> {
-    match &value.0 {
-        Repr::Word(word) if word.width() == width => Ok(value),
-        Repr::Int(int) => match Word::from_static(width, *int) {
+/// Builds a value of type `ty` from its leaves in declaration
+/// order, each word or field element the one `leaf` gives.
+pub(crate) fn build(
+    interp: &mut Interpreter,
+    ty: &Value,
+    leaf: &mut dyn FnMut(&mut Interpreter, Scalar) -> Result<Value>,
+) -> Result<Value> {
+    match &ty.0 {
+        Repr::Type(Type::Uint(width)) => leaf(interp, Scalar::Word(*width)),
+        Repr::Type(Type::Field(tower)) => leaf(interp, Scalar::Field(*tower)),
+        Repr::Type(Type::Struct(target)) => {
+            interp.allocate(target.fields.len())?;
+
+            let mut fields = Vec::with_capacity(target.fields.len());
+            for (_, field) in target.fields.iter() {
+                fields.push(build(interp, field, leaf)?);
+            }
+
+            Ok(Value(Repr::Record(Record::new(target.clone(), fields)?)))
+        }
+        Repr::Type(Type::Family(_)) => Err(Fault::Family.into()),
+        Repr::Vector(_) => match array(ty) {
+            Some((element, count)) => {
+                interp.allocate(count)?;
+
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(build(interp, element, leaf)?);
+                }
+
+                Value::vector(items)
+            }
+            None => Err(Fault::NotAType(Tag::of(ty)).into()),
+        },
+        _ => Err(Fault::NotAType(Tag::of(ty)).into()),
+    }
+}
+
+fn to_word(interp: &mut Interpreter, width: u8, value: Value) -> Result<Value> {
+    match (&value.0, value.kind()) {
+        (_, Some(Kind::Word(have))) if have == width => Ok(value),
+        (Repr::Int(int), _) => match Word::from_static(width, *int) {
             Some(word) => Ok(Value(Repr::Word(word))),
             None => Err(Fault::DoesNotFit {
                 value: *int,
@@ -516,6 +686,15 @@ fn to_word(width: u8, value: Value) -> Result<Value> {
             }
             .into()),
         },
+        (
+            Repr::Term(
+                term @ Term {
+                    ty: Scalar::Int(var),
+                    ..
+                },
+            ),
+            _,
+        ) => check::ops::width(interp, *term, *var, Scalar::Word(width)),
         _ => Err(Fault::Mismatch {
             expected: Tag::Word(width),
             got: Tag::of(&value),
@@ -524,10 +703,10 @@ fn to_word(width: u8, value: Value) -> Result<Value> {
     }
 }
 
-fn to_field(tower: Tower, value: Value) -> Result<Value> {
-    match &value.0 {
-        Repr::Field(field) if field.tower() == tower => Ok(value),
-        Repr::Int(int) => match Field::from_static(tower, *int) {
+fn to_field(interp: &mut Interpreter, tower: Tower, value: Value) -> Result<Value> {
+    match (&value.0, value.kind()) {
+        (_, Some(Kind::Field(have))) if have == tower => Ok(value),
+        (Repr::Int(int), _) => match Field::from_static(tower, *int) {
             Some(field) => Ok(Value(Repr::Field(field))),
             None => Err(Fault::DoesNotFit {
                 value: *int,
@@ -535,6 +714,15 @@ fn to_field(tower: Tower, value: Value) -> Result<Value> {
             }
             .into()),
         },
+        (
+            Repr::Term(
+                term @ Term {
+                    ty: Scalar::Int(var),
+                    ..
+                },
+            ),
+            _,
+        ) => check::ops::width(interp, *term, *var, Scalar::Field(tower)),
         _ => Err(Fault::Mismatch {
             expected: Tag::Field(tower),
             got: Tag::of(&value),
@@ -575,9 +763,70 @@ fn construct(interp: &mut Interpreter, ty: &Rc<StructType>, map: &Map) -> Result
     Ok(Value(Repr::Record(Record::new(ty.clone(), fields)?)))
 }
 
-fn reface(interp: &mut Interpreter, ty: &Value, value: &Value) -> Result<Value> {
+fn convert(
+    interp: &mut Interpreter,
+    ty: &Value,
+    value: Value,
+    kind: Kind,
+    span: Span,
+) -> Result<Value> {
+    match (&ty.0, kind) {
+        (Repr::Type(Type::Uint(width)), Kind::Int) => to_word(interp, *width, value),
+        (Repr::Type(Type::Uint(width)), Kind::Word(have)) if have <= *width => {
+            widened(interp, Scalar::Word(*width), value, span)
+        }
+        (Repr::Type(Type::Uint(width)), Kind::Word(have)) => Err(Fault::Narrowing {
+            from: Tag::Word(have),
+            into: Tag::Word(*width),
+        }
+        .into()),
+        (Repr::Type(Type::Field(tower)), Kind::Int) => to_field(interp, *tower, value),
+        (Repr::Type(Type::Field(tower)), Kind::Field(have)) if have.bits() <= tower.bits() => {
+            widened(interp, Scalar::Field(*tower), value, span)
+        }
+        (Repr::Type(Type::Field(tower)), Kind::Field(have)) => Err(Fault::Narrowing {
+            from: Tag::Field(have),
+            into: Tag::Field(*tower),
+        }
+        .into()),
+        (Repr::Type(Type::Field(tower)), Kind::Word(1)) => {
+            widened(interp, Scalar::Field(*tower), value, span)
+        }
+        _ => reface(interp, ty, &value, span),
+    }
+}
+
+fn widened(interp: &mut Interpreter, ty: Scalar, value: Value, span: Span) -> Result<Value> {
+    match (&value.0, ty) {
+        (Repr::Word(word), Scalar::Word(width)) => {
+            Ok(Value(Repr::Word(Word::new(width, word.bits()))))
+        }
+        (Repr::Word(bit), Scalar::Field(tower)) => Ok(Value(Repr::Field(Field::from_flat(
+            tower,
+            u128::from(bit.bits()),
+        )))),
+        (Repr::Field(field), Scalar::Field(tower)) => match field.promote(tower) {
+            Some(field) => Ok(Value(Repr::Field(field))),
+            None => Err(Fault::Narrowing {
+                from: Tag::Field(field.tower()),
+                into: Tag::Field(tower),
+            }
+            .into()),
+        },
+        (Repr::Term(term), _) if term.ty == ty => Ok(value),
+        (Repr::Term(_), _) => check::derived(interp, Op::Prim("as"), ty, span, &[&value]),
+        _ => Err(Fault::Mismatch {
+            expected: Kind::of(ty).tag(),
+            got: Tag::of(&value),
+        }
+        .into()),
+    }
+}
+
+fn reface(interp: &mut Interpreter, ty: &Value, value: &Value, span: Span) -> Result<Value> {
     let width = face_width(ty)?;
-    let mut bits = Bits::default();
+
+    let mut bits = Bits::new(value);
     let mut walk = Walk::new(interp, usize::MAX);
 
     face(value, &mut bits, &mut walk)?;
@@ -596,10 +845,25 @@ fn reface(interp: &mut Interpreter, ty: &Value, value: &Value) -> Result<Value> 
 
     let mut offset = 0;
 
-    unface(interp, ty, &bits, &mut offset)
+    build(interp, ty, &mut |interp, scalar| {
+        let at = offset;
+        match scalar {
+            Scalar::Word(width) => {
+                offset += usize::from(width);
+
+                bits.word(interp, at, width, span)
+            }
+            Scalar::Field(tower) => {
+                offset += tower.bits() as usize;
+
+                bits.element(interp, at, tower, span)
+            }
+            Scalar::Int(_) => Err(Fault::NoBits(Tag::Int).into()),
+        }
+    })
 }
 
-fn face(value: &Value, bits: &mut Bits, walk: &mut Walk) -> Result<()> {
+fn face<'a>(value: &'a Value, bits: &mut Bits<'a>, walk: &mut Walk) -> Result<()> {
     if bits.len >= walk.stop {
         return Ok(());
     }
@@ -611,8 +875,16 @@ fn face(value: &Value, bits: &mut Bits, walk: &mut Walk) -> Result<()> {
     }
 
     match &value.0 {
-        Repr::Word(word) => bits.push(u128::from(word.bits()), u32::from(word.width())),
-        Repr::Field(field) => bits.push(field.coordinates(), field.tower().bits()),
+        Repr::Word(word) => bits.leaf(value, u128::from(word.bits()), u32::from(word.width())),
+        Repr::Field(field) => bits.leaf(value, field.coordinates(), field.tower().bits()),
+        Repr::Term(Term {
+            ty: Scalar::Word(width),
+            ..
+        }) => bits.leaf(value, 0, u32::from(*width)),
+        Repr::Term(Term {
+            ty: Scalar::Field(tower),
+            ..
+        }) => bits.leaf(value, 0, tower.bits()),
         Repr::Record(record) => {
             for field in record.fields() {
                 face(field, bits, walk)?;
@@ -643,49 +915,6 @@ fn face_width(ty: &Value) -> Result<usize> {
             Some((element, count)) => face_width(element)?
                 .checked_mul(count)
                 .ok_or(Fault::Overflow("as").into()),
-            None => Err(Fault::NotAType(Tag::of(ty)).into()),
-        },
-        _ => Err(Fault::NotAType(Tag::of(ty)).into()),
-    }
-}
-
-fn unface(interp: &mut Interpreter, ty: &Value, bits: &Bits, offset: &mut usize) -> Result<Value> {
-    match &ty.0 {
-        Repr::Type(Type::Uint(width)) => {
-            let value = bits.take(*offset, u32::from(*width));
-
-            *offset += usize::from(*width);
-
-            Ok(Value(Repr::Word(Word::new(*width, value as u64))))
-        }
-        Repr::Type(Type::Field(tower)) => {
-            let value = bits.take(*offset, tower.bits());
-
-            *offset += tower.bits() as usize;
-
-            Ok(Value(Repr::Field(Field::from_coordinates(*tower, value))))
-        }
-        Repr::Type(Type::Struct(target)) => {
-            interp.allocate(target.fields.len())?;
-
-            let mut fields = Vec::with_capacity(target.fields.len());
-            for (_, field) in target.fields.iter() {
-                fields.push(unface(interp, field, bits, offset)?);
-            }
-
-            Ok(Value(Repr::Record(Record::new(target.clone(), fields)?)))
-        }
-        Repr::Vector(_) => match array(ty) {
-            Some((element, count)) => {
-                interp.allocate(count)?;
-
-                let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
-                    items.push(unface(interp, element, bits, offset)?);
-                }
-
-                Value::vector(items)
-            }
             None => Err(Fault::NotAType(Tag::of(ty)).into()),
         },
         _ => Err(Fault::NotAType(Tag::of(ty)).into()),

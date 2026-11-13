@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use crate::eval::Interpreter;
+use crate::eval::check;
 use crate::eval::fault::{Fault, Result};
 use crate::eval::types::{Record, coerce};
 use crate::eval::value::{
@@ -186,7 +187,7 @@ pub(crate) struct Filtering {
 
 impl Filtering {
     pub(super) fn resume(mut self, interp: &mut Interpreter, value: Value) -> Result<Step> {
-        if value.truthy() == self.keep {
+        if value.truth()? == self.keep {
             self.out.push(self.items.get(self.at)?);
         }
 
@@ -273,7 +274,7 @@ pub(crate) struct Scanning {
 
 impl Scanning {
     pub(super) fn resume(mut self, interp: &mut Interpreter, value: Value) -> Result<Step> {
-        let done = match (self.scan, value.truthy()) {
+        let done = match (self.scan, value.truth()?) {
             (Scan::TakeWhile, false) => {
                 let taken = self.items.take(0, self.at)?;
 
@@ -351,17 +352,16 @@ impl Updating {
 
     fn begin(
         interp: &mut Interpreter,
+        op: &'static str,
         coll: &Value,
         path: Vec<Value>,
         f: &Value,
         extra: &[Value],
     ) -> Result<Step> {
-        let colls = descend(interp, coll, &path)?;
+        let colls = descend(interp, op, coll, &path)?;
 
         let old = match (colls.last(), path.last()) {
-            (Some(inner), Some(key)) => {
-                lookup(inner, key, &mut interp.meter)?.unwrap_or(Value::NIL)
-            }
+            (Some(inner), Some(key)) => lookup(interp, op, inner, key)?.unwrap_or(Value::NIL),
             _ => Value::NIL,
         };
 
@@ -429,7 +429,15 @@ fn butlast(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
     }
 }
 
-fn nth(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn nth(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    if let (Some(_), Repr::List(_) | Repr::Vector(_), None) =
+        (args[1].term(), &args[0].0, args.get(2))
+    {
+        return check::ops::stream(interp, "nth", &args[0], &args[1], span);
+    }
+
+    check::needs(interp, "nth", "index", &args[1])?;
+
     let at = index("nth", &args[1])?;
 
     let items = match &args[0].0 {
@@ -794,8 +802,12 @@ fn constantly(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
     Ok(Value::func(Function::Constantly(args[0].clone())))
 }
 
-fn get(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
-    let found = lookup(&args[0], &args[1], &mut interp.meter)?;
+fn get(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    if let (Some(_), Repr::Vector(_), None) = (args[1].term(), &args[0].0, args.get(2)) {
+        return check::ops::stream(interp, "get", &args[0], &args[1], span);
+    }
+
+    let found = lookup(interp, "get", &args[0], &args[1])?;
 
     Ok(found.or_else(|| args.get(2).cloned()).unwrap_or(Value::NIL))
 }
@@ -805,7 +817,7 @@ fn get_in(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
 
     let mut at = args[0].clone();
     for key in path.iter() {
-        match lookup(&at, key, &mut interp.meter)? {
+        match lookup(interp, "get-in", &at, key)? {
             Some(next) => at = next,
             None => return Ok(args.get(2).cloned().unwrap_or(Value::NIL)),
         }
@@ -827,7 +839,7 @@ fn assoc(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
 
 fn assoc_in(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
     let path = key_path("assoc-in", &args[1])?;
-    let colls = descend(interp, &args[0], &path)?;
+    let colls = descend(interp, "assoc-in", &args[0], &path)?;
 
     rebuild(interp, &colls, &path, args[2].clone())
 }
@@ -835,13 +847,13 @@ fn assoc_in(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> 
 fn update(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Step> {
     let path = vec![args[1].clone()];
 
-    Updating::begin(interp, &args[0], path, &args[2], &args[3..])
+    Updating::begin(interp, "update", &args[0], path, &args[2], &args[3..])
 }
 
 fn update_in(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Step> {
     let path = key_path("update-in", &args[1])?.into_owned();
 
-    Updating::begin(interp, &args[0], path, &args[2], &args[3..])
+    Updating::begin(interp, "update-in", &args[0], path, &args[2], &args[3..])
 }
 
 fn dissoc(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
@@ -926,8 +938,16 @@ fn contains(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> 
         Repr::Nil => false,
         Repr::Map(map) => map.get(key, &mut interp.meter)?.is_some(),
         Repr::Set(set) => set.contains(key, &mut interp.meter)?,
-        Repr::Record(record) => record.get(key).is_some(),
-        Repr::Vector(seq) => index("contains?", key).is_ok_and(|at| at < seq.items().len()),
+        Repr::Record(record) => {
+            check::needs(interp, "contains?", "key", key)?;
+
+            record.get(key).is_some()
+        }
+        Repr::Vector(seq) => {
+            check::needs(interp, "contains?", "key", key)?;
+
+            index("contains?", key).is_ok_and(|at| at < seq.items().len())
+        }
         _ => return Err(argument("contains?", "map, set, vector or record", coll)),
     };
 
@@ -1189,11 +1209,16 @@ fn assoc_one(interp: &mut Interpreter, coll: &Value, key: &Value, value: &Value)
     }
 }
 
-fn descend(interp: &mut Interpreter, coll: &Value, path: &[Value]) -> Result<Vec<Value>> {
+fn descend(
+    interp: &mut Interpreter,
+    op: &'static str,
+    coll: &Value,
+    path: &[Value],
+) -> Result<Vec<Value>> {
     let mut colls = vec![coll.clone()];
     for key in &path[..path.len().saturating_sub(1)] {
         let inner = match colls.last() {
-            Some(outer) => lookup(outer, key, &mut interp.meter)?.unwrap_or(Value::NIL),
+            Some(outer) => lookup(interp, op, outer, key)?.unwrap_or(Value::NIL),
             None => Value::NIL,
         };
 

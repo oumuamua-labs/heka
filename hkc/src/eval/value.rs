@@ -19,6 +19,7 @@ use super::Meter;
 use super::builtins::Builtin;
 use super::expr::LambdaId;
 use super::fault::{Fault, Result, Tag};
+use super::term::{Scalar, Term};
 use super::types::{Record, Type};
 
 /// Reads the bits a hekate-math field type holds,
@@ -99,8 +100,44 @@ impl Value {
         matches!(self.0, Repr::Nil)
     }
 
-    pub(crate) fn truthy(&self) -> bool {
-        !matches!(self.0, Repr::Nil | Repr::Word(Word { width: 1, bits: 0 }))
+    /// Tells whether a condition holds, as `test` reads it,
+    /// refusing a bit term where a condition decides structure.
+    pub(crate) fn truth(&self) -> Result<bool> {
+        match self.test()? {
+            Truth::Known(holds) => Ok(holds),
+            Truth::Term(_) => Err(Fault::Decides(Tag::of(self)).into()),
+        }
+    }
+
+    /// Reads a condition: `nil` and the zero bit are false,
+    /// a bit term decides it per row, a number wider than
+    /// a bit is refused, and any other value is true.
+    pub(crate) fn test(&self) -> Result<Truth> {
+        match &self.0 {
+            Repr::Nil => Ok(Truth::Known(false)),
+            Repr::Word(Word { width: 1, bits }) => Ok(Truth::Known(*bits == 1)),
+            Repr::Term(
+                term @ Term {
+                    ty: Scalar::Word(1),
+                    ..
+                },
+            ) => Ok(Truth::Term(*term)),
+            Repr::Int(_) | Repr::Word(_) | Repr::Field(_) | Repr::Term(_) => {
+                Err(Fault::Condition(Tag::of(self)).into())
+            }
+            _ => Ok(Truth::Known(true)),
+        }
+    }
+
+    /// Returns the kind of a number or a term.
+    pub(crate) fn kind(&self) -> Option<Kind> {
+        match &self.0 {
+            Repr::Int(_) => Some(Kind::Int),
+            Repr::Word(word) => Some(Kind::Word(word.width())),
+            Repr::Field(field) => Some(Kind::Field(field.tower())),
+            Repr::Term(term) => Some(Kind::of(term.ty)),
+            _ => None,
+        }
     }
 
     pub(crate) fn depth(&self) -> u16 {
@@ -117,7 +154,27 @@ impl Value {
             | Repr::Field(_)
             | Repr::Str(_)
             | Repr::Keyword(_)
-            | Repr::Symbol(_) => 0,
+            | Repr::Symbol(_)
+            | Repr::Term(_) => 0,
+        }
+    }
+
+    pub(crate) fn term(&self) -> Option<Term> {
+        match self.0 {
+            Repr::Term(term) => Some(term),
+            _ => None,
+        }
+    }
+
+    /// Tells whether the value holds a term anywhere inside,
+    /// which every container answers from a flag its builder set.
+    pub(crate) fn holds_term(&self) -> bool {
+        match &self.0 {
+            Repr::Term(_) => true,
+            Repr::List(seq) | Repr::Vector(seq) => seq.0.terms,
+            Repr::Map(map) => map.0.terms,
+            Repr::Record(record) => record.terms(),
+            _ => false,
         }
     }
 }
@@ -166,6 +223,9 @@ pub(crate) enum Repr {
 
     /// A struct record: a struct type and the values of its fields.
     Record(Rc<Record>),
+
+    /// A scalar only a check meets, unknown until the circuit runs.
+    Term(Term),
 }
 
 /// A static integer: a sign and a 128-bit magnitude, with zero never negative.
@@ -509,16 +569,71 @@ pub(crate) enum Pair {
 
     /// Two elements of one tower field.
     Fields(Field, Field),
+
+    /// Two operands, one of them a term, by the kind they meet at.
+    Terms(Kind),
 }
 
 impl Pair {
-    pub(crate) fn equal(self) -> bool {
+    pub(crate) fn kind(self) -> Kind {
         match self {
-            Self::Ints(x, y) => x == y,
-            Self::Words(_, x, y) => x == y,
-            Self::Fields(x, y) => x == y,
+            Self::Ints(..) => Kind::Int,
+            Self::Words(width, ..) => Kind::Word(width),
+            Self::Fields(field, _) => Kind::Field(field.tower()),
+            Self::Terms(kind) => kind,
         }
     }
+
+    pub(crate) fn equal(self) -> Option<bool> {
+        match self {
+            Self::Ints(x, y) => Some(x == y),
+            Self::Words(_, x, y) => Some(x == y),
+            Self::Fields(x, y) => Some(x == y),
+            Self::Terms(_) => None,
+        }
+    }
+}
+
+/// The kind of a number: a word of a width,
+/// an element of a field, or an integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A word of this width.
+    Word(u8),
+
+    /// An element of this field.
+    Field(Tower),
+
+    /// An integer: a static one, or a term no width reached yet.
+    Int,
+}
+
+impl Kind {
+    pub(crate) fn of(ty: Scalar) -> Self {
+        match ty {
+            Scalar::Word(width) => Self::Word(width),
+            Scalar::Field(tower) => Self::Field(tower),
+            Scalar::Int(_) => Self::Int,
+        }
+    }
+
+    pub(crate) fn tag(self) -> Tag {
+        match self {
+            Self::Word(width) => Tag::Word(width),
+            Self::Field(tower) => Tag::Field(tower),
+            Self::Int => Tag::Int,
+        }
+    }
+}
+
+/// What a condition says: a value known at
+/// compile time, or a bit term that decides it.
+pub(crate) enum Truth {
+    /// A condition known at compile time, holding or not.
+    Known(bool),
+
+    /// The bit term that decides the condition row by row.
+    Term(Term),
 }
 
 /// A symbol: its whole name, namespace included,
@@ -585,10 +700,16 @@ pub(crate) struct Seq(Rc<SeqData>);
 impl Seq {
     pub(crate) fn new(items: Vec<Value>, meta: Option<Rc<Meta>>) -> Result<Self> {
         let depth = depth_over(items.iter())?;
+        let terms = items.iter().any(Value::holds_term);
 
         hold(items.len());
 
-        Ok(Self(Rc::new(SeqData { items, meta, depth })))
+        Ok(Self(Rc::new(SeqData {
+            items,
+            meta,
+            depth,
+            terms,
+        })))
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -614,7 +735,12 @@ pub(crate) struct Map(Rc<MapData>);
 
 impl Map {
     pub(crate) fn new(entries: Vec<(Value, Value)>, meta: Option<Rc<Meta>>) -> Result<Self> {
+        if let Some((key, _)) = entries.iter().find(|(key, _)| key.holds_term()) {
+            return Err(Fault::Key(Tag::of(key)).into());
+        }
+
         let depth = depth_over(entries.iter().flat_map(|(key, value)| [key, value]))?;
+        let terms = entries.iter().any(|(_, value)| value.holds_term());
 
         hold(entries.len() * 2);
 
@@ -622,6 +748,7 @@ impl Map {
             entries,
             meta,
             depth,
+            terms,
         })))
     }
 
@@ -684,6 +811,10 @@ pub(crate) struct Set(Rc<SetData>);
 
 impl Set {
     pub(crate) fn new(items: Vec<Value>, meta: Option<Rc<Meta>>) -> Result<Self> {
+        if let Some(member) = items.iter().find(|member| member.holds_term()) {
+            return Err(Fault::Key(Tag::of(member)).into());
+        }
+
         let depth = depth_over(items.iter())?;
 
         hold(items.len());
@@ -785,6 +916,7 @@ struct SeqData {
     items: Vec<Value>,
     meta: Option<Rc<Meta>>,
     depth: u16,
+    terms: bool,
 }
 
 impl Drop for SeqData {
@@ -798,6 +930,7 @@ struct MapData {
     entries: Vec<(Value, Value)>,
     meta: Option<Rc<Meta>>,
     depth: u16,
+    terms: bool,
 }
 
 impl Drop for MapData {
@@ -829,7 +962,7 @@ pub(crate) fn key_eq(a: &Value, b: &Value, meter: &mut Meter) -> Result<bool> {
         (
             Repr::Int(_) | Repr::Word(_) | Repr::Field(_),
             Repr::Int(_) | Repr::Word(_) | Repr::Field(_),
-        ) => pair("=", a, b).is_ok_and(Pair::equal),
+        ) => pair("=", a, b).is_ok_and(|pair| pair.equal() == Some(true)),
         (Repr::Str(x), Repr::Str(y)) => x == y,
         (Repr::Keyword(x), Repr::Keyword(y)) => x == y,
         (Repr::Symbol(x), Repr::Symbol(y)) => x.name == y.name,
@@ -844,6 +977,8 @@ pub(crate) fn key_eq(a: &Value, b: &Value, meter: &mut Meter) -> Result<bool> {
             Rc::ptr_eq(x, y)
                 || (Rc::ptr_eq(x.ty(), y.ty()) && keys_eq(x.fields(), y.fields(), meter)?)
         }
+        (Repr::Term(_), _) => return Err(Fault::Key(Tag::of(a)).into()),
+        (_, Repr::Term(_)) => return Err(Fault::Key(Tag::of(b)).into()),
         _ => false,
     };
 
@@ -885,30 +1020,27 @@ pub(crate) fn map_within(
 
 /// Pairs the operands of `op` as one numeric type, or refuses them as `op` does.
 pub(crate) fn pair(op: &'static str, a: &Value, b: &Value) -> Result<Pair> {
-    let pair = match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Int(y)) => Pair::Ints(*x, *y),
-        (Repr::Word(x), Repr::Word(y)) if x.width() == y.width() => {
-            Pair::Words(x.width(), x.bits(), y.bits())
-        }
-        (Repr::Word(x), Repr::Int(y)) => Pair::Words(x.width(), x.bits(), fit(*y, x.width())?),
-        (Repr::Int(x), Repr::Word(y)) => Pair::Words(y.width(), fit(*x, y.width())?, y.bits()),
-        (Repr::Field(x), Repr::Field(y)) if x.tower() == y.tower() => Pair::Fields(*x, *y),
-        (Repr::Field(x), Repr::Int(y)) => Pair::Fields(*x, element(*y, x)?),
-        (Repr::Int(x), Repr::Field(y)) => Pair::Fields(element(*x, y)?, *y),
-        (Repr::Field(x), Repr::Word(y)) if y.width() == 1 => Pair::Fields(*x, embed(*y, x)),
-        (Repr::Word(x), Repr::Field(y)) if x.width() == 1 => Pair::Fields(embed(*x, y), *y),
-        (Repr::Word(_) | Repr::Field(_), Repr::Word(_) | Repr::Field(_)) => {
-            return Err(Fault::Mismatch {
-                expected: Tag::of(a),
-                got: Tag::of(b),
-            }
-            .into());
-        }
-        (Repr::Int(_) | Repr::Word(_) | Repr::Field(_), _) => return Err(numbers(op, b)),
-        _ => return Err(numbers(op, a)),
-    };
+    let kind = meet(op, a, b)?;
 
-    Ok(pair)
+    if a.term().is_some() || b.term().is_some() {
+        fits(op, a, kind)?;
+        fits(op, b, kind)?;
+
+        return Ok(Pair::Terms(kind));
+    }
+
+    match kind {
+        Kind::Int => Ok(Pair::Ints(int_of(op, a)?, int_of(op, b)?)),
+        Kind::Word(width) => Ok(Pair::Words(
+            width,
+            bits_of(op, a, width)?,
+            bits_of(op, b, width)?,
+        )),
+        Kind::Field(tower) => Ok(Pair::Fields(
+            element_of(op, a, tower)?,
+            element_of(op, b, tower)?,
+        )),
+    }
 }
 
 /// Returns the depth of a value holding `values`,
@@ -1107,30 +1239,68 @@ fn set_within(x: &Set, y: &Set, meter: &mut Meter) -> Result<bool> {
     Ok(true)
 }
 
-fn fit(value: Static, width: u8) -> Result<u64> {
-    match Word::from_static(width, value) {
-        Some(word) => Ok(word.bits()),
-        None => Err(Fault::DoesNotFit {
-            value,
-            into: Tag::Word(width),
+fn meet(op: &'static str, a: &Value, b: &Value) -> Result<Kind> {
+    let x = a.kind().ok_or_else(|| numbers(op, a))?;
+    let y = b.kind().ok_or_else(|| numbers(op, b))?;
+
+    match (x, y) {
+        (Kind::Int, Kind::Int) => Ok(x),
+        (Kind::Word(p), Kind::Word(q)) if p == q => Ok(x),
+        (Kind::Field(p), Kind::Field(q)) if p == q => Ok(x),
+        (Kind::Int, Kind::Word(_) | Kind::Field(_)) | (Kind::Word(1), Kind::Field(_)) => Ok(y),
+        (Kind::Word(_) | Kind::Field(_), Kind::Int) | (Kind::Field(_), Kind::Word(1)) => Ok(x),
+        _ => Err(Fault::Mismatch {
+            expected: Tag::of(a),
+            got: Tag::of(b),
         }
         .into()),
     }
 }
 
-fn element(value: Static, like: &Field) -> Result<Field> {
-    match Field::from_static(like.tower(), value) {
-        Some(field) => Ok(field),
-        None => Err(Fault::DoesNotFit {
-            value,
-            into: Tag::Field(like.tower()),
-        }
-        .into()),
+fn fits(op: &'static str, value: &Value, kind: Kind) -> Result<()> {
+    match (&value.0, kind) {
+        (Repr::Int(_), Kind::Word(width)) => bits_of(op, value, width).map(drop),
+        (Repr::Int(_), Kind::Field(tower)) => element_of(op, value, tower).map(drop),
+        _ => Ok(()),
     }
 }
 
-fn embed(bit: Word, like: &Field) -> Field {
-    Field::from_flat(like.tower(), u128::from(bit.bits()))
+fn int_of(op: &'static str, value: &Value) -> Result<Static> {
+    match &value.0 {
+        Repr::Int(int) => Ok(*int),
+        _ => Err(numbers(op, value)),
+    }
+}
+
+fn bits_of(op: &'static str, value: &Value, width: u8) -> Result<u64> {
+    match &value.0 {
+        Repr::Word(word) => Ok(word.bits()),
+        Repr::Int(int) => match Word::from_static(width, *int) {
+            Some(word) => Ok(word.bits()),
+            None => Err(Fault::DoesNotFit {
+                value: *int,
+                into: Tag::Word(width),
+            }
+            .into()),
+        },
+        _ => Err(numbers(op, value)),
+    }
+}
+
+fn element_of(op: &'static str, value: &Value, tower: Tower) -> Result<Field> {
+    match &value.0 {
+        Repr::Field(field) => Ok(*field),
+        Repr::Word(bit) => Ok(Field::from_flat(tower, u128::from(bit.bits()))),
+        Repr::Int(int) => match Field::from_static(tower, *int) {
+            Some(field) => Ok(field),
+            None => Err(Fault::DoesNotFit {
+                value: *int,
+                into: Tag::Field(tower),
+            }
+            .into()),
+        },
+        _ => Err(numbers(op, value)),
+    }
 }
 
 fn numbers(op: &'static str, got: &Value) -> super::fault::Error {
