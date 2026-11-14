@@ -1,0 +1,637 @@
+// SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+// SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use hekate_math::{Block64, HardwareField};
+use hkc::eval::stage::Staged;
+use hkc::eval::value::Value;
+use hkc::eval::{Interpreter, Limits};
+use hkc::source::SourceMap;
+
+const BLAKE3: &str = include_str!("programs/chiplets/blake3.hk");
+const FIB: &str = include_str!("programs/examples/fib.hk");
+const KECCAK: &str = include_str!("programs/bench/keccak.hk");
+const MERKLE: &str = include_str!("programs/lib/merkle.hk");
+const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
+
+const COMPRESS: &str = "(ns app.b3 (:require [chiplets.blake3 :as b3]))\n\
+                        (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
+                                              ^:secret ^u32 len ^:secret ^u32 flags]\n\
+                          (publish (b3/compress h m t len flags)))";
+
+const ROOT: &str = "(ns app.root (:require [lib.merkle :as merkle]))\n\
+                    (defcircuit root [^:static depth ^:secret ^[u32 8] leaf ^:secret ^(merkle/Path depth) path]\n\
+                      (publish (merkle/root leaf path)))";
+
+const PERMUTE: &str = "(ns app.keccak (:require [bench.keccak :as k]))\n\
+                       (defcircuit f [^:secret ^[u64 25] A] (publish (k/keccak-f A)))";
+
+const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [bench.keccak :as k]))\n\
+                    (defcircuit hash [^:secret ^[[u64 17] 2] blocks]\n\
+                      (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))";
+
+const FIB_STAGED: &str = "[:files [\"fib.hk\"]]\n\
+                          [:consts [(as u32 0) (as u32 1)]]\n\
+                          [:column bit 0 (cadence 1 10 0 [1])]\n\
+                          [:column bit 0 (sparse [10] [1])]\n\
+                          [:table examples.fib/fib]\n\
+                          [0 state u32 :witness [] [0 251 252] [:state a [0 251 252]]]\n\
+                          [1 state u32 :witness [] [0 261 262] [:state b [0 261 262]]]\n\
+                          [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
+                          [:loop [0 3] nil :every 10 1 [0 234 334] [[0 (c 0)] [1 (c 1)]] \
+                          [[(marked 0) [1 2]]] [1]]\n\
+                          [:effect :publish [1] (marked 1) [0 321 332]]\n";
+
+const ROUND_CONSTANTS: &str = "[:column u64 0 (dense [1 32898 9223372036854808714 \
+                               9223372039002292224 32907 2147483649 9223372039002292353 \
+                               9223372036854808585 138 136 2147516425 2147483658 2147516555 \
+                               9223372036854775947 9223372036854808713 9223372036854808579 \
+                               9223372036854808578 9223372036854775936 32778 \
+                               9223372039002259466 9223372039002292353 9223372036854808704 \
+                               2147483649 9223372039002292232 9223372039002292232])]\n";
+
+struct Session {
+    sources: SourceMap,
+    interp: Interpreter,
+}
+
+impl Session {
+    fn new(files: &[(&str, &str)]) -> Self {
+        Self::limited(Limits::default(), files)
+    }
+
+    fn limited(limits: Limits, files: &[(&str, &str)]) -> Self {
+        let mut session = Self {
+            sources: SourceMap::default(),
+            interp: Interpreter::new(limits).unwrap(),
+        };
+
+        for &(name, text) in files {
+            session.load(name, text);
+        }
+
+        session
+    }
+
+    fn load(&mut self, name: &str, text: &str) -> Value {
+        let file = self.sources.load(name, text.as_bytes().to_vec()).unwrap();
+
+        self.interp
+            .load(&self.sources, file)
+            .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)))
+    }
+
+    fn staged(&mut self, name: &str, statics: &[&str]) -> Result<Staged, String> {
+        let statics: Vec<Value> = statics
+            .iter()
+            .map(|text| self.load("static.hk", text))
+            .collect();
+
+        self.interp
+            .stage(name, &statics)
+            .map_err(|diagnostic| diagnostic.display(&self.sources).to_string())
+    }
+
+    fn stage(&mut self, name: &str, statics: &[&str]) -> String {
+        let staged = match self.staged(name, statics) {
+            Ok(staged) => staged,
+            Err(rendered) => return rendered,
+        };
+
+        staged
+            .render(&self.interp, &self.sources)
+            .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)))
+    }
+
+    fn reads_back(&mut self, name: &str, statics: &[&str]) {
+        let staged = self.staged(name, statics).unwrap();
+
+        let text = staged
+            .render(&self.interp, &self.sources)
+            .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
+
+        let read = Staged::read(&mut self.interp, &mut self.sources, &text)
+            .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
+
+        assert_eq!(read, staged, "{name}");
+    }
+}
+
+fn corpus() -> Vec<(Session, &'static str, &'static [&'static str])> {
+    let mut root = Session::new(&[("blake3.hk", BLAKE3), ("merkle.hk", MERKLE)]);
+    let mut compress = Session::new(&[("blake3.hk", BLAKE3)]);
+    let mut permute = Session::new(&[("keccak.hk", KECCAK)]);
+    let mut hash = Session::new(&[("keccak.hk", KECCAK), ("sponge.hk", SPONGE)]);
+
+    root.load("test.hk", ROOT);
+    compress.load("test.hk", COMPRESS);
+    permute.load("test.hk", PERMUTE);
+    hash.load("test.hk", HASH);
+
+    vec![
+        (
+            Session::new(&[("fib.hk", FIB)]),
+            "examples.fib/fib",
+            &["10"],
+        ),
+        (root, "app.root/root", &["2"]),
+        (compress, "app.b3/compress", &[]),
+        (permute, "app.keccak/f", &[]),
+        (hash, "app.sponge/hash", &[]),
+    ]
+}
+
+fn staged_text(source: &str) -> String {
+    let mut session = Session::new(&[]);
+    session.load("test.hk", source);
+
+    session.stage("c", &[])
+}
+
+#[test]
+fn fib_stages_one_table_of_two_word_states() {
+    let mut session = Session::new(&[("fib.hk", FIB)]);
+
+    assert_eq!(session.stage("examples.fib/fib", &["10"]), FIB_STAGED);
+}
+
+#[test]
+fn secret_array_read_at_counter_streams_one_element_per_row() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 acc 0]\n\
+             (if (< i 4)\n\
+               (recur (inc i) (+% acc (nth xs i)))\n\
+               (publish acc))))",
+    );
+
+    assert!(text.contains(" stream u32 :witness [0 1 2 3] "), "{text}");
+    assert!(!text.contains(" gather "), "{text}");
+}
+
+#[test]
+fn reduce_over_static_vector_stages_into_one_row() {
+    let text = staged_text("(defcircuit c [^:secret ^[u32 4] xs] (publish (reduce +% xs)))");
+
+    assert!(!text.contains("[:loop"), "{text}");
+    assert_eq!(text.matches("(prim +%)").count(), 3, "{text}");
+}
+
+#[test]
+fn remainder_selector_is_cadence_of_stride_four() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^u32 x]\n\
+           (loop [r 0, ^u32 a x]\n\
+             (if (< r 64)\n\
+               (recur (inc r) (if (= (rem r 4) 0) (+% a 1) a))\n\
+               (publish a))))",
+    );
+
+    assert!(
+        text.contains("[:column bit 0 (cadence 4 16 0 [1 0 0 0])]\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn fixed_value_steady_over_loop_folds_to_constant() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^u32 x]\n\
+           (loop [r 0, ^u32 a x]\n\
+             (if (< r 8)\n\
+               (recur (inc r) (+% a (if (< r 100) 1 2)))\n\
+               (publish a))))",
+    );
+
+    assert!(text.contains("[:consts [(as u32 1)]]\n"), "{text}");
+    assert!(!text.contains("[:column u32"), "{text}");
+}
+
+#[test]
+fn keccak_twin_steps_rounds_and_reads_round_constants_by_row() {
+    let mut session = Session::new(&[("keccak.hk", KECCAK)]);
+    session.load("test.hk", PERMUTE);
+
+    let text = session.stage("app.keccak/f", &[]);
+
+    assert!(text.contains(ROUND_CONSTANTS), "{text}");
+    assert!(
+        text.contains("[:column bit 0 (cadence 1 24 0 [1])]\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn merkle_root_stages_compress_once_with_one_call_per_level() {
+    let mut session = Session::new(&[("blake3.hk", BLAKE3), ("merkle.hk", MERKLE)]);
+    session.load("test.hk", ROOT);
+
+    let text = session.stage("app.root/root", &["2"]);
+    let calls: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("[:call "))
+        .collect();
+
+    assert_eq!(
+        text.matches("[:table chiplets.blake3/compress]").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(calls.len(), 1, "{text}");
+    assert!(calls[0].contains(" (marked "), "{text}");
+    assert!(text.contains("] nil :every 2 1 ["), "{text}");
+}
+
+#[test]
+fn blake3_compress_carries_h_across_rounds() {
+    let mut session = Session::new(&[("blake3.hk", BLAKE3)]);
+    session.load("test.hk", COMPRESS);
+
+    let text = session.stage("app.b3/compress", &[]);
+
+    assert!(
+        text.contains("[72 43] [73 44] [74 45] [75 46] [76 47] [77 48] [78 49] [79 50]]"),
+        "{text}"
+    );
+    assert!(text.contains(" 72 73 74 75 76 77 78 79]]] "), "{text}");
+}
+
+#[test]
+fn every_corpus_program_reads_back_to_equal_graph() {
+    for (mut session, name, statics) in corpus() {
+        session.reads_back(name, statics);
+    }
+}
+
+#[test]
+fn fresh_interpreters_stage_equal_graphs() {
+    let first: Vec<String> = corpus()
+        .into_iter()
+        .map(|(mut session, name, statics)| session.stage(name, statics))
+        .collect();
+
+    let second: Vec<String> = corpus()
+        .into_iter()
+        .map(|(mut session, name, statics)| session.stage(name, statics))
+        .collect();
+
+    assert!(first.iter().all(|text| text.starts_with("[:files ")));
+    assert_eq!(first, second);
+}
+
+#[test]
+fn untyped_table_parameter_is_refused() {
+    assert_eq!(
+        staged_text(
+            "(defn ^:table f [x] x)\n\
+             (defcircuit c [^:secret ^u32 x] (publish (f x)))"
+        ),
+        "test.hk:1:18: error: parameter `x` of table must be typed: tables take their \
+         arguments over the bus\n"
+    );
+}
+
+#[test]
+fn nested_loop_whose_trip_changes_is_refused() {
+    assert_eq!(
+        staged_text(
+            "(defcircuit c [^:secret ^u32 x]\n\
+               (loop [i 0, ^u32 a x]\n\
+                 (if (< i 3)\n\
+                   (recur (inc i) (loop [j 0, ^u32 b a] (if (< j i) (recur (inc j) (+% b 1)) b)))\n\
+                   (publish a))))"
+        ),
+        "test.hk:4:16: error: loop in another loop's body runs different numbers of rows \
+         from one row to the next\n"
+    );
+}
+
+#[test]
+fn slice_without_exit_runs_out_of_steps() {
+    let limits = Limits {
+        steps: 1 << 16,
+        ..Limits::default()
+    };
+
+    let mut session = Session::limited(limits, &[]);
+    session.load(
+        "test.hk",
+        "(defcircuit c [^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 a x]\n\
+             (if (< i 2)\n\
+               (recur (- 1 i) (+% a 1))\n\
+               (publish a))))",
+    );
+
+    assert_eq!(
+        session.stage("c", &[]),
+        "test.hk:2:1: error: evaluation exceeded the limit of 65536 steps\n"
+    );
+}
+
+#[test]
+fn fixed_bit_of_counter_stages_as_column() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 a x]\n\
+             (if (< i 8)\n\
+               (recur (inc i) (if (bit i 0) (+% a 1) a))\n\
+               (publish a))))",
+    );
+
+    assert!(
+        text.contains("[:column bit 0 (sparse [1 3 5 7 8] [1 1 1 1 1])]\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn witness_bit_reads_back() {
+    let mut session = Session::new(&[]);
+    session.load(
+        "test.hk",
+        "(defcircuit c [^:secret ^u32 x] (publish (bit x 3)))",
+    );
+
+    let text = session.stage("c", &[]);
+
+    assert!(text.contains(" (prim bit) bit :witness "), "{text}");
+
+    session.reads_back("c", &[]);
+}
+
+#[test]
+fn fixed_reface_into_field_stages_flat_elements() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^gf64 x]\n\
+           (loop [i 0, ^gf64 a x]\n\
+             (if (< i 4)\n\
+               (recur (inc i) (* a (as gf64 (as u64 (+ i 2)))))\n\
+               (publish a))))",
+    );
+
+    let flat: Vec<String> = [2u64, 3, 4, 5, 5]
+        .into_iter()
+        .map(|coordinates| {
+            Block64::from(coordinates)
+                .to_hardware()
+                .into_raw()
+                .0
+                .to_string()
+        })
+        .collect();
+
+    assert_ne!(flat, ["2", "3", "4", "5", "5"]);
+    assert!(
+        text.contains(&format!("[:column gf64 0 (dense [{}])]\n", flat.join(" "))),
+        "{text}"
+    );
+}
+
+#[test]
+fn field_column_and_constant_read_back() {
+    let mut session = Session::new(&[]);
+    session.load(
+        "test.hk",
+        "(defcircuit c [^:secret ^gf64 x]\n\
+           (loop [i 0, ^gf64 a x]\n\
+             (if (< i 4)\n\
+               (recur (inc i) (* (* a (as gf64 (as u64 7))) (as gf64 (as u64 (+ i 2)))))\n\
+               (publish a))))",
+    );
+
+    session.reads_back("c", &[]);
+}
+
+#[test]
+fn nested_loop_under_fixed_gate_runs_on_rows_it_marks() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 a x]\n\
+             (if (< i 4)\n\
+               (recur (inc i) (if (= (rem i 2) 0)\n\
+                                (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) (+% b 1)) b))\n\
+                                a))\n\
+               (publish a))))",
+    );
+
+    assert!(
+        text.contains("[:column bit 0 (sparse [0 2] [1 1])]\n"),
+        "{text}"
+    );
+    assert!(text.contains("] 0 (marked "), "{text}");
+    assert!(text.contains(") 2 2 ["), "{text}");
+}
+
+#[test]
+fn stream_read_past_its_vector_is_refused() {
+    assert_eq!(
+        staged_text(
+            "(defcircuit c [^:secret ^[u32 4] xs]\n\
+               (loop [i 0, ^u32 acc 0]\n\
+                 (let [x (nth xs i)]\n\
+                   (if (< i 4)\n\
+                     (recur (inc i) (+% acc x))\n\
+                     (publish acc)))))"
+        ),
+        "test.hk:3:9: error: index 4 is past the end of 4 items\n"
+    );
+}
+
+#[test]
+fn fixed_operand_of_dead_arm_stages_as_zero() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^u32 x]\n\
+           (let [n (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) a) i))]\n\
+             (publish (if (= n 5) (+% x (inc n)) x))))",
+    );
+
+    assert!(text.contains("[:consts [(as u32 0) false]]\n"), "{text}");
+    assert!(
+        text.contains("[1 (prim +%) u32 :witness [0 (c 0)] "),
+        "{text}"
+    );
+}
+
+#[test]
+fn unread_table_parameter_keeps_its_input() {
+    let text = staged_text(
+        "(defn ^:table f [^u32 x ^u32 y] x)\n\
+         (defcircuit c [^:secret ^u32 x] (publish (f x x)))",
+    );
+
+    assert_eq!(text.matches(" input u32 :witness ").count(), 3, "{text}");
+}
+
+#[test]
+fn unread_public_parameter_keeps_its_input() {
+    let text = staged_text("(defcircuit c [^:public ^u32 p ^:secret ^u32 x] (publish x))");
+
+    assert!(text.contains("[:public p "), "{text}");
+}
+
+#[test]
+fn table_called_from_two_sites_stages_once_and_reads_back() {
+    let mut session = Session::new(&[]);
+    session.load(
+        "test.hk",
+        "(defn ^:table f [^u32 x] (+% x 1))\n\
+         (defcircuit c [^:secret ^u32 x ^:secret ^u32 y] (publish (f x)) (publish (f y)))",
+    );
+
+    let text = session.stage("c", &[]);
+
+    assert_eq!(text.matches("[:table ").count(), 2, "{text}");
+    assert_eq!(text.matches("[:call 1 ").count(), 2, "{text}");
+
+    session.reads_back("c", &[]);
+}
+
+#[test]
+fn false_fixed_assertion_on_loop_result_is_refused() {
+    assert_eq!(
+        staged_text(
+            "(defcircuit c [^:secret ^u32 x]\n\
+               (let [n (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) a) i))]\n\
+                 (assert (= n 5))\n\
+                 (publish x)))"
+        ),
+        "test.hk:3:1: error: assertion of fixed value fails at compile time\n"
+    );
+}
+
+#[test]
+fn effect_in_loop_without_witness_binding_is_refused() {
+    assert_eq!(
+        staged_text(
+            "(defcircuit c [^:secret ^u32 x]\n\
+               (loop [i 0, ^u32 a x]\n\
+                 (if (< i 3)\n\
+                   (recur (inc i) (+% a (as u32 (loop [j i] (if (< j (+ i 2)) (do (assert (< j 9)) (recur (inc j))) j)))))\n\
+                   (publish a))))"
+        ),
+        "test.hk:4:64: error: effect or table call in loop with no witness binding: type one \
+         of its bindings to give it rows\n"
+    );
+}
+
+#[test]
+fn dense_and_sparse_columns_read_back_to_equal_text() {
+    let mut session = Session::new(&[("fib.hk", FIB)]);
+
+    let text = FIB_STAGED.replacen("(cadence 1 10 0 [1])", "(dense [1 1 1 1 1 1 1 1 1 1 0])", 1);
+
+    let staged = Staged::read(&mut session.interp, &mut session.sources, &text)
+        .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&session.sources)));
+
+    let shown = staged
+        .render(&session.interp, &session.sources)
+        .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&session.sources)));
+
+    assert_eq!(shown, text);
+}
+
+#[test]
+fn staged_text_naming_file_loaded_twice_is_refused() {
+    let mut session = Session::new(&[("fib.hk", FIB)]);
+    let text = session.stage("examples.fib/fib", &["10"]);
+
+    session
+        .sources
+        .load("fib.hk", FIB.as_bytes().to_vec())
+        .unwrap();
+
+    let error = Staged::read(&mut session.interp, &mut session.sources, &text).unwrap_err();
+
+    assert_eq!(
+        error.display(&session.sources).to_string(),
+        "staged:1:10: error: source file `fib.hk` must be loaded exactly once\n"
+    );
+}
+
+#[test]
+fn malformed_staged_text_is_refused_where_it_breaks() {
+    let cases = [
+        (
+            "[0 1] [0 305",
+            "[0 2] [0 305",
+            "8:30: error: expected node of its table read before it",
+        ),
+        (
+            "[1 (c 1)]",
+            "[1 (c 2)]",
+            "9:59: error: expected index of constant",
+        ),
+        (
+            "bit 0 (cadence 1 10",
+            "bit 1 (cadence 1 10",
+            "3:14: error: expected index of record in the text",
+        ),
+        (
+            "(marked 1)",
+            "(marked 2)",
+            "10:31: error: expected index of column",
+        ),
+        (
+            "(cadence 1 10 0",
+            "(cadence 0 10 0",
+            "3:16: error: expected well-formed column shape",
+        ),
+        (
+            "10 0 [1]",
+            "10 0 [2]",
+            "3:33: error: expected value its type holds",
+        ),
+        (
+            "[:loop [0 3]",
+            "[:loop [0 4]",
+            "9:8: error: expected nodes of its table",
+        ),
+        (
+            "[0 3] nil",
+            "[0 3] 0",
+            "9:14: error: expected loop of its table read before it",
+        ),
+    ];
+
+    for (from, to, expected) in cases {
+        let mut session = Session::new(&[("fib.hk", FIB)]);
+        let text = FIB_STAGED.replacen(from, to, 1);
+
+        let error = Staged::read(&mut session.interp, &mut session.sources, &text).unwrap_err();
+
+        assert_eq!(
+            error.display(&session.sources).to_string(),
+            format!("staged:{expected}\n"),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn fixed_assertion_false_on_later_row_is_refused() {
+    assert_eq!(
+        staged_text(
+            "(defcircuit c [^:secret ^u32 x]\n\
+               (loop [i 0, ^u32 a x]\n\
+                 (if (< i 3)\n\
+                   (do (assert (< i 2)) (recur (inc i) (+% a 1)))\n\
+                   (publish a))))"
+        ),
+        "test.hk:4:5: error: assertion of fixed value fails at compile time\n"
+    );
+}
+
+#[test]
+fn fixed_assertion_is_decided_only_where_its_guards_hold() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 a x]\n\
+             (let [ok (<= i 2)]\n\
+               (if (< i 3)\n\
+                 (do (assert ok) (recur (inc i) (+% a 1)))\n\
+                 (publish a)))))",
+    );
+
+    assert!(text.starts_with("[:files "), "{text}");
+}
