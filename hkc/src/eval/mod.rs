@@ -11,6 +11,7 @@ mod machine;
 mod types;
 
 pub mod check;
+pub mod stage;
 pub mod value;
 
 pub(crate) mod term;
@@ -236,6 +237,10 @@ impl Meter {
         self.hold(0)
     }
 
+    pub(crate) fn shrink(&mut self, nodes: u64) {
+        self.forest = self.forest.saturating_sub(nodes);
+    }
+
     fn new(limits: &Limits) -> Self {
         Self {
             steps: 0,
@@ -418,6 +423,26 @@ impl Interpreter {
         self.notes.clear();
 
         let result = machine::check(self, name, statics);
+
+        self.current = self.user;
+
+        result.map_err(|error| fault::diagnostic(self, error))
+    }
+
+    /// Stages the circuit `name` for `statics` after checking it as
+    /// `check` does, and returns the staged graph or the first rejection.
+    pub fn stage(
+        &mut self,
+        name: &str,
+        statics: &[Value],
+    ) -> core::result::Result<stage::Staged, Diagnostic> {
+        self.meter.restart();
+        self.trace.clear();
+        self.detail.clear();
+        self.notes.clear();
+
+        let result =
+            machine::check(self, name, statics).and_then(|checked| stage::stage(self, &checked));
 
         self.current = self.user;
 

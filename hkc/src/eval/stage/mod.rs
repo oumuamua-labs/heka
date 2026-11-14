@@ -1,0 +1,323 @@
+// SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+// SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+mod build;
+mod shape;
+mod slice;
+mod text;
+
+use std::cmp::Reverse;
+use std::mem;
+use std::ops::Range;
+
+use crate::diag::Diagnostic;
+use crate::source::{SourceMap, Span};
+
+use super::check::{Checked, EffectKind};
+use super::fault::{Error, Fault, Result};
+use super::term::{Arg, Op, Phase, Scalar, Seed};
+use super::value::{Field, Static, Word};
+use super::{Interpreter, VarId};
+
+use shape::{Shape, Store};
+use slice::Slice;
+
+/// The index of no loop, term, node, constant or column.
+const NONE: u32 = u32::MAX;
+
+/// Circuit staged for one tuple of statics. Each table holds
+/// one range of its nodes, and every range is start and length.
+#[derive(Debug, Default, PartialEq)]
+pub struct Staged {
+    nodes: Vec<Node>,
+    args: Vec<Arg>,
+    consts: Vec<Constant>,
+    tables: Vec<Table>,
+    loops: Vec<Loop>,
+    states: Vec<State>,
+    paths: Vec<Path>,
+    columns: Vec<Column>,
+    store: Store,
+    runs: Vec<(u32, u32)>,
+    rows: Vec<u32>,
+    calls: Vec<Call>,
+    effects: Vec<Effect>,
+}
+
+impl Staged {
+    /// Shows the staged graph as Heka data, which `read` reads back.
+    pub fn render(
+        &self,
+        interp: &Interpreter,
+        sources: &SourceMap,
+    ) -> core::result::Result<String, Diagnostic> {
+        text::render(self, interp, sources)
+    }
+
+    /// Reads back the graph `render` showed, against the
+    /// interpreter that staged it and the sources it read.
+    pub fn read(
+        interp: &mut Interpreter,
+        sources: &mut SourceMap,
+        text: &str,
+    ) -> core::result::Result<Self, Diagnostic> {
+        text::read(interp, sources, text)
+    }
+}
+
+/// Node of staged table. Most come from terms of the check, and staging
+/// adds one per fixed column each loop reads and value it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Node {
+    op: Op,
+    ty: Scalar,
+    phase: Phase,
+    span: Span,
+    seed: Seed,
+    args: (u32, u32),
+}
+
+/// Static operand of node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Constant {
+    /// Static integer.
+    Int(Static),
+
+    /// Word.
+    Word(Word),
+
+    /// Field element.
+    Field(Field),
+}
+
+/// Table, the circuit's or table function's, named by the var that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Table {
+    var: VarId,
+    nodes: (u32, u32),
+    loops: (u32, u32),
+    calls: (u32, u32),
+    effects: (u32, u32),
+}
+
+/// Loop over rows. Each of its `runs` takes `trip` rows then
+/// one exit row, and each loop in another's body runs on the
+/// rows of its `parent` that `rows` marks, one run per row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Loop {
+    span: Span,
+    nodes: (u32, u32),
+    parent: Option<u32>,
+    rows: Rows,
+    trip: u32,
+    runs: u32,
+    states: (u32, u32),
+    paths: (u32, u32),
+    exit: (u32, u32),
+}
+
+/// Witness value the loop carries from row to row. Its start is read
+/// on the rows of the loop's parent, or once where the loop has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct State {
+    node: u32,
+    start: Arg,
+}
+
+/// `recur` of the loop, which passes one value per state of the loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Path {
+    selector: Rows,
+    next: (u32, u32),
+}
+
+/// Fixed column over the rows of the loop `owner`.
+/// Its shape counts rows from the loop's first row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Column {
+    ty: Scalar,
+    owner: u32,
+    shape: Shape,
+}
+
+/// Call of the table `table`, whose results are consecutive nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Call {
+    table: u32,
+    args: (u32, u32),
+    results: (u32, u32),
+    selector: Rows,
+    span: Span,
+}
+
+/// Assertion or publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Effect {
+    kind: EffectKind,
+    args: (u32, u32),
+    selector: Rows,
+    span: Span,
+}
+
+/// The rows of its loop each path, call or effect runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rows {
+    /// Every row.
+    Every,
+
+    /// The rows this fixed column marks.
+    Marked(u32),
+
+    /// No row, its guards never holding.
+    Never,
+}
+
+/// Where the terms and loops of the check sit. Each term and loop
+/// belongs to the innermost loop of its own table, or to none.
+struct Plan {
+    table_of: Vec<u32>,
+    loop_of: Vec<u32>,
+    parents: Vec<Option<u32>>,
+    witness: Vec<bool>,
+    order: Vec<u32>,
+}
+
+impl Plan {
+    fn new(checked: &Checked) -> Self {
+        let len = checked.graph.len();
+        let loops = &checked.loops;
+
+        let mut table_of = vec![0; len];
+        for (at, tabled) in checked.tabled.iter().enumerate() {
+            table_of[tabled.range.0 as usize..tabled.range.1 as usize].fill(at as u32 + 1);
+        }
+
+        let mut order: Vec<u32> = (0..loops.len() as u32).collect();
+
+        order.sort_by_key(|&at| {
+            let (start, end) = loops[at as usize].range;
+
+            (start, Reverse(end))
+        });
+
+        let mut loop_of = vec![NONE; len];
+        let mut parents = vec![None; loops.len()];
+        let mut open: Vec<u32> = Vec::new();
+        let mut next = 0;
+
+        for id in 0..len {
+            while open
+                .last()
+                .is_some_and(|&top| loops[top as usize].range.1 as usize <= id)
+            {
+                open.pop();
+            }
+
+            let own = |top: &u32| table_of[loops[*top as usize].range.0 as usize] == table_of[id];
+
+            while let Some(&at) = order.get(next)
+                && loops[at as usize].range.0 as usize == id
+            {
+                parents[at as usize] = open.last().copied().filter(own);
+
+                open.push(at);
+
+                next += 1;
+            }
+
+            loop_of[id] = open.last().copied().filter(own).unwrap_or(NONE);
+        }
+
+        let witness = loops
+            .iter()
+            .map(|looped| {
+                looped
+                    .leaves
+                    .iter()
+                    .any(|leaf| leaf.phase == Phase::Witness)
+            })
+            .collect();
+
+        Self {
+            table_of,
+            loop_of,
+            parents,
+            witness,
+            order,
+        }
+    }
+
+    /// The loop right under `outer` that holds loop `inner`,
+    /// the outermost one holding it where `outer` is `NONE`.
+    fn child(&self, mut inner: u32, outer: u32) -> u32 {
+        while let Some(parent) = self.parents[inner as usize] {
+            if parent == outer {
+                break;
+            }
+
+            inner = parent;
+        }
+
+        inner
+    }
+
+    /// The loop whose rows each reader in loop `at` runs on, refusing
+    /// any loop with no witness state, which has no rows to run on.
+    fn rows(&self, checked: &Checked, at: u32) -> Result<u32> {
+        match at {
+            NONE => Ok(NONE),
+            _ if self.witness[at as usize] => Ok(at),
+            _ => Err(Error::from(Fault::SliceWitness).at(checked.loops[at as usize].span)),
+        }
+    }
+
+    fn holds(&self, outer: u32, mut inner: u32) -> bool {
+        loop {
+            if inner == outer {
+                return true;
+            }
+
+            match self.parents[inner as usize] {
+                Some(parent) => inner = parent,
+                None => return false,
+            }
+        }
+    }
+
+    fn common(&self, a: u32, b: u32) -> u32 {
+        if a == NONE || b == NONE {
+            return NONE;
+        }
+
+        let mut at = a;
+        loop {
+            if self.holds(at, b) {
+                return at;
+            }
+
+            match self.parents[at as usize] {
+                Some(parent) => at = parent,
+                None => return NONE,
+            }
+        }
+    }
+}
+
+/// Stages the finished check. The public slice runs every loop at
+/// compile time, and the witness computation is copied into one graph.
+pub(crate) fn stage(interp: &mut Interpreter, checked: &Checked) -> Result<Staged> {
+    let plan = Plan::new(checked);
+    let kept = slice::kept(checked, &plan)?;
+
+    let mut wants = slice::wants(checked, &plan, &kept)?;
+    let mut slice = Slice::new(checked, &plan, mem::take(&mut wants.requests))?;
+
+    slice.run(interp)?;
+
+    build::build(checked, &plan, &kept, &wants, slice)
+}
+
+fn range((start, len): (u32, u32)) -> Range<usize> {
+    start as usize..(start + len) as usize
+}
