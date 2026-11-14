@@ -10,6 +10,22 @@ use tempfile::TempDir;
 const LOOSE: &str = "(defn f [x]\n(g x))\n";
 const CANONICAL: &str = "(defn f [x]\n  (g x))\n";
 
+const FIB: &str = include_str!("programs/examples/fib.hk");
+
+const MANIFEST: &str =
+    "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
+
+const FIB_RECORDS: &str = "[:consts [(as u32 0) (as u32 1)]]\n\
+                           [:column bit 0 (cadence 1 10 0 [1])]\n\
+                           [:column bit 0 (sparse [10] [1])]\n\
+                           [:table examples.fib/fib]\n\
+                           [0 state u32 :witness [] [0 251 252] [:state a [0 251 252]]]\n\
+                           [1 state u32 :witness [] [0 261 262] [:state b [0 261 262]]]\n\
+                           [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
+                           [:loop [0 3] nil :every 10 1 [0 234 334] [[0 (c 0)] [1 (c 1)]] \
+                           [[(marked 0) [1 2]]] [1]]\n\
+                           [:effect :publish [1] (marked 1) [0 321 332]]\n";
+
 fn project(files: &[(&str, &str)]) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
 
@@ -19,6 +35,26 @@ fn project(files: &[(&str, &str)]) -> TempDir {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+
+    dir
+}
+
+fn fib_project() -> TempDir {
+    let dir = project(&[
+        ("Cargo.toml", MANIFEST),
+        ("src/lib.rs", ""),
+        ("hk/examples/fib.hk", FIB),
+    ]);
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+
+    let locked = Command::new(cargo)
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    assert!(locked.status.success(), "{}", stderr(&locked));
 
     dir
 }
@@ -174,4 +210,38 @@ fn fmt_writes_through_named_symlink() {
             .is_symlink()
     );
     assert_eq!(contents(&outside, "a.hk"), CANONICAL);
+}
+
+#[test]
+fn ir_prints_staged_fib_as_heka_data() {
+    let dir = fib_project();
+
+    let output = hkc(&dir, &["ir", "--pass", "stage", "examples.fib/fib", "10"]);
+    let (files, records) = stdout(&output).split_once('\n').unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(files.ends_with("/hk/examples/fib.hk\"]]"), "{files}");
+    assert_eq!(records, FIB_RECORDS);
+}
+
+#[test]
+fn ir_prints_checked_fib_loops() {
+    let dir = fib_project();
+
+    let output = hkc(&dir, &["ir", "--pass", "check", "examples.fib/fib", "10"]);
+    let text = stdout(&output);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(text.starts_with("table "), "{text}");
+    assert!(
+        text.contains(
+            "/hk/examples/fib.hk:8:3\n  i integer fixed\n  a u32 witness\n  b u32 witness\n  \
+             recur when "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("/hk/examples/fib.hk:9:9\n  exit u32\n"),
+        "{text}"
+    );
 }
