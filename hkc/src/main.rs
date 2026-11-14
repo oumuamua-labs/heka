@@ -7,8 +7,11 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use hkc::diag::Diagnostic;
+use hkc::eval::{Interpreter, Limits};
 use hkc::fmt::format;
+use hkc::project::Project;
 use hkc::source::SourceMap;
 use tempfile::NamedTempFile;
 
@@ -32,11 +35,45 @@ enum Command {
         #[arg(default_value = ".")]
         paths: Vec<PathBuf>,
     },
+
+    /// Prints the circuit `namespace/name` after one compiler pass.
+    Ir {
+        /// The pass whose result is printed.
+        #[arg(long, value_enum)]
+        pass: Pass,
+
+        /// The Cargo manifest of the package the circuit belongs to.
+        #[arg(long, default_value = "Cargo.toml")]
+        manifest_path: PathBuf,
+
+        /// The circuit, as `namespace/name`.
+        circuit: String,
+
+        /// Its static arguments in parameter order,
+        /// each evaluated as Heka source.
+        statics: Vec<String>,
+    },
+}
+
+/// The compiler pass `ir` prints.
+#[derive(Clone, Copy, ValueEnum)]
+enum Pass {
+    /// The loops the check found.
+    Check,
+
+    /// The staged graph.
+    Stage,
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Fmt { check, paths } => format_paths(check, &paths),
+        Command::Ir {
+            pass,
+            manifest_path,
+            circuit,
+            statics,
+        } => print_pass(pass, &manifest_path, &circuit, &statics),
     }
 }
 
@@ -183,4 +220,73 @@ fn walk(directory: &Path, files: &mut Vec<PathBuf>) -> bool {
     }
 
     complete
+}
+
+fn print_pass(pass: Pass, manifest: &Path, circuit: &str, statics: &[String]) -> ExitCode {
+    let text = match pass_text(pass, manifest, circuit, statics) {
+        Ok(text) => text,
+        Err(message) => {
+            eprint!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match io::stdout().lock().write_all(text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: cannot write to stdout: {error}");
+
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn pass_text(
+    pass: Pass,
+    manifest: &Path,
+    circuit: &str,
+    statics: &[String],
+) -> Result<String, String> {
+    let mut sources = SourceMap::default();
+
+    let shown =
+        |diagnostic: Diagnostic, sources: &SourceMap| diagnostic.display(sources).to_string();
+
+    let Some((namespace, _)) = circuit.split_once('/') else {
+        return Err(format!(
+            "error: circuit `{circuit}` needs its namespace, as `namespace/name`\n"
+        ));
+    };
+
+    let project = Project::discover(manifest).map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    let mut interp =
+        Interpreter::new(Limits::default()).map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    project
+        .load_namespace(&mut interp, &mut sources, namespace)
+        .map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    let mut values = Vec::with_capacity(statics.len());
+    for (at, text) in statics.iter().enumerate() {
+        let file = sources
+            .load(&format!("static {}", at + 1), text.as_bytes().to_vec())
+            .map_err(|diagnostic| shown(diagnostic, &sources))?;
+        let value = interp
+            .load(&sources, file)
+            .map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+        values.push(value);
+    }
+
+    let text = match pass {
+        Pass::Check => interp
+            .check(circuit, &values)
+            .map(|checked| checked.render(&sources).to_string()),
+        Pass::Stage => interp
+            .stage(circuit, &values)
+            .and_then(|staged| staged.render(&interp, &sources)),
+    };
+
+    text.map_err(|diagnostic| shown(diagnostic, &sources))
 }
