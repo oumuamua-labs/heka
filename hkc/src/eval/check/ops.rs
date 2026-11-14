@@ -5,12 +5,12 @@
 use crate::eval::Interpreter;
 use crate::eval::builtins::argument;
 use crate::eval::fault::{Fault, Result, Tag};
-use crate::eval::term::{Op, Phase, Scalar, Seed, SeedKind, Term};
+use crate::eval::term::{Arg, Op, Phase, Scalar, Seed, SeedKind, Term};
 use crate::eval::types;
 use crate::eval::value::{Kind, Repr, Value, pair};
 use crate::source::Span;
 
-use super::{derived, each_leaf, exposed, idle, note, rebuild, same_shape, scalar};
+use super::{EffectKind, derived, each_leaf, exposed, idle, note, rebuild, same_shape, scalar};
 
 /// Builds the term a pairwise operation computes on operands that meet
 /// at `kind`, one of them a term; on a witness operand `quot`, `rem` and
@@ -54,11 +54,11 @@ pub(crate) fn compare(
     derived(interp, Op::Prim(name), Scalar::Word(1), span, &[a, b])
 }
 
-/// Returns the terms of the secret or public parameter
-/// whose stand-in `term` is, by its type `ty`;
-/// `None` for a term that stands for no parameter.
+/// Returns the terms of the parameter `term` stands in for, built from
+/// its type `ty`, or `None` when `term` stands in for none. A table's
+/// parameter also records `ty`, which coerces the arguments of every call.
 pub(crate) fn input(interp: &mut Interpreter, ty: &Value, term: Term) -> Result<Option<Value>> {
-    let check = interp.check.as_deref().ok_or_else(idle)?;
+    let check = interp.check.as_deref_mut().ok_or_else(idle)?;
     let data = *check.graph.data(term.id);
 
     if data.op != Op::Placeholder {
@@ -66,6 +66,12 @@ pub(crate) fn input(interp: &mut Interpreter, ty: &Value, term: Term) -> Result<
     }
 
     let seed = data.seed;
+
+    if seed.kind == SeedKind::Argument
+        && let Some(open) = check.tabled.iter_mut().rev().find(|t| t.result.is_none())
+    {
+        open.types.push(ty.clone());
+    }
 
     let inputs = types::build(interp, ty, &mut |interp, scalar| {
         let check = interp.check.as_deref_mut().ok_or_else(idle)?;
@@ -163,7 +169,7 @@ pub(crate) fn stream(
 /// Takes a value a circuit publishes: every leaf
 /// must be witness, the verifier knowing any other,
 /// and each one becomes a sink a constraint reads.
-pub(crate) fn publish(interp: &mut Interpreter, value: &Value) -> Result<Value> {
+pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Result<Value> {
     exposed(interp, "publish")?;
 
     if !value.holds_term() {
@@ -172,6 +178,7 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value) -> Result<Value> 
 
     let Interpreter { check, meter, .. } = interp;
     let check = check.as_deref_mut().ok_or_else(idle)?;
+    let start = check.args.len();
 
     let mut known: Option<(Phase, Option<Term>)> = None;
 
@@ -183,6 +190,7 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value) -> Result<Value> 
                 }
 
                 check.sinks.push(term.id);
+                check.args.push(Arg::Term(term.id));
             }
             Some(term) => {
                 known.get_or_insert((term.phase, Some(term)));
@@ -203,7 +211,11 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value) -> Result<Value> 
 
             Err(Fault::Known(phase).into())
         }
-        None => Ok(value.clone()),
+        None => {
+            check.effect(EffectKind::Publish, start, span);
+
+            Ok(value.clone())
+        }
     }
 }
 
@@ -250,16 +262,20 @@ pub(crate) fn commit(interp: &mut Interpreter, value: &Value, span: Span) -> Res
     })
 }
 
-/// Marks `term` as read by a constraint, refusing a
-/// computation with no constraint form outside a `hint`.
-pub(crate) fn sink(interp: &mut Interpreter, term: Term) -> Result<()> {
+/// Holds the bit `term` at 1 by a constraint at `span`, refusing
+/// a computation with no constraint form outside a `hint`.
+pub(crate) fn sink(interp: &mut Interpreter, term: Term, span: Span) -> Result<()> {
     let check = interp.check.as_deref_mut().ok_or_else(idle)?;
 
     if let Op::Computed(name) = check.graph.data(term.id).op {
         return Err(Fault::HintOnly(name).into());
     }
 
+    let start = check.args.len();
+
     check.sinks.push(term.id);
+    check.args.push(Arg::Term(term.id));
+    check.effect(EffectKind::Assert, start, span);
 
     Ok(())
 }

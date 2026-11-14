@@ -262,6 +262,21 @@ pub(crate) enum Fault {
     /// A secret or public circuit parameter without a type.
     Untyped(Sym),
 
+    /// Parameter of table function without type.
+    TableParameter(Sym),
+
+    /// Loop in another loop's body whose trip count differs between rows.
+    TripChanges,
+
+    /// Loop with no witness binding whose body computes witness values.
+    SliceWitness,
+
+    /// Effect or table call in loop with no witness binding.
+    SliceEffect,
+
+    /// Assertion of fixed value that fails.
+    FixedAssertion,
+
     /// A check given a wrong count of static arguments.
     Statics { expected: u64, got: u64 },
 
@@ -527,6 +542,20 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
             "parameter `{}` needs a type: secret and public values enter the circuit as cells",
             name(sym)
         ),
+        Fault::TableParameter(sym) => format!(
+            "parameter `{}` of table must be typed: tables take their arguments over the bus",
+            name(sym)
+        ),
+        Fault::TripChanges => String::from(
+            "loop in another loop's body runs different numbers of rows from one row to the next",
+        ),
+        Fault::SliceWitness => String::from(
+            "loop with no witness binding computes witness values: type one of its bindings to give it rows",
+        ),
+        Fault::SliceEffect => String::from(
+            "effect or table call in loop with no witness binding: type one of its bindings to give it rows",
+        ),
+        Fault::FixedAssertion => String::from("assertion of fixed value fails at compile time"),
         Fault::Statics { expected, got } => format!(
             "circuit takes {}, got {got}",
             counted(expected, "static argument")
@@ -624,7 +653,7 @@ fn describe(interp: &Interpreter, tag: Tag) -> String {
         Tag::Record(..) => format!("{} record", type_word(interp, tag)),
         Tag::Term(phase, ty) => {
             let ty = match ty {
-                Scalar::Word(width) => uint_name(width),
+                Scalar::Word(width) => uint_name(width).into_owned(),
                 Scalar::Field(tower) => String::from(tower.name()),
                 Scalar::Int(_) => String::from("integer"),
             };
@@ -636,7 +665,7 @@ fn describe(interp: &Interpreter, tag: Tag) -> String {
 
 fn type_word(interp: &Interpreter, tag: Tag) -> String {
     match tag {
-        Tag::Word(width) => uint_name(width),
+        Tag::Word(width) => uint_name(width).into_owned(),
         Tag::Field(tower) => String::from(tower.name()),
         Tag::Record(ns, name) => format!("{}/{}", interp.forest.name(ns), interp.forest.name(name)),
         _ => describe(interp, tag),

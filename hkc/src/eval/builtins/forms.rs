@@ -258,7 +258,7 @@ fn macroexpand(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<S
     Expanding::begin(interp, &args[0], false, span)
 }
 
-fn assert(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn assert(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     check::exposed(interp, "assert")?;
 
     let message = match args.get(1) {
@@ -283,7 +283,7 @@ fn assert(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
                 },
             ),
         ) => {
-            check::ops::sink(interp, term)?;
+            check::ops::sink(interp, term, span)?;
 
             Ok(Value::NIL)
         }
@@ -299,7 +299,7 @@ fn assert_equal(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<
     match (same.word(), same.term()) {
         (Some((1, 1)), _) => Ok(Value::NIL),
         (_, Some(term)) => {
-            check::ops::sink(interp, term)?;
+            check::ops::sink(interp, term, span)?;
 
             Ok(Value::NIL)
         }
@@ -315,9 +315,9 @@ fn assert_equal(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<
     }
 }
 
-fn publish(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn publish(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     if interp.check.is_some() {
-        return check::ops::publish(interp, &args[0]);
+        return check::ops::publish(interp, &args[0], span);
     }
 
     let Some(published) = interp.published.as_mut() else {

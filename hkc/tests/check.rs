@@ -251,7 +251,7 @@ fn every_rule_rejects_its_program() {
              test.hk:1:58: note: witness: it reads `w`, secret parameter\n",
         ),
         (
-            "(defn ^:table f [x] x)\n\
+            "(defn ^:table f [^u32 x] x)\n\
              (defcircuit c [^:secret ^bit w ^:secret ^u32 x] (publish (if w (f x) x)))",
             &[],
             "test.hk:2:64: error: call of `user/f` under a witness condition: a secret would \
@@ -259,7 +259,7 @@ fn every_rule_rejects_its_program() {
              test.hk:2:30: note: witness: it reads `w`, secret parameter\n",
         ),
         (
-            "(defn ^:table f [x] x)\n\
+            "(defn ^:table f [^u32 x] x)\n\
              (defcircuit c [^:secret ^bit w ^:secret ^u32 x] (publish (if w (f x) (f (inc x)))))",
             &[],
             "test.hk:2:58: error: both arms of a witness `if` call `user/f`, doubling its table: \
@@ -486,6 +486,13 @@ fn every_rule_rejects_its_program() {
             &[],
             "test.hk:1:42: error: `assoc-in` needs a static key, got witness u32\n\
              test.hk:1:30: note: witness: it reads `x`, secret parameter\n",
+        ),
+        (
+            "(defn ^:table f [x] x)\n\
+             (defcircuit c [^:secret ^u32 x] (publish (f x)))",
+            &[],
+            "test.hk:1:18: error: parameter `x` of table must be typed: tables take their \
+             arguments over the bus\n",
         ),
     ]);
 }

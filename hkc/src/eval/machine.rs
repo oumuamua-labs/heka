@@ -10,7 +10,7 @@ use crate::syntax::forest::{Datum, Items, Kind, Sym};
 
 use super::analyze::{analyze_top, macro_head};
 use super::builtins::{Builtin, Driver, Expand, Op, Source, Step, bit, index, lookup, seq_items};
-use super::check::{self, Call, Checked, Entry, Finish, Recur};
+use super::check::{self, Call, Called, Checked, Entry, Finish, Recur};
 use super::data;
 use super::expr::{
     Bind, Binding, Capture, Clause, DefKind, ExprId, Lambda, LambdaId, Marks, Node, Shape, Slice,
@@ -182,6 +182,15 @@ pub(crate) enum Cont {
         body: ExprId,
     },
 
+    /// The body of a table function run as its own table, with
+    /// the caller's arguments and floor of conditions to take back.
+    Tabled {
+        table: usize,
+        args: Vec<Value>,
+        floor: usize,
+        span: Span,
+    },
+
     /// The values of a `recur` from `next`.
     Recur {
         args: Slice<ExprId>,
@@ -285,7 +294,7 @@ pub(crate) fn top(interp: &mut Interpreter, datum: Datum) -> Result<Value> {
 
 /// Runs the circuit `name` on `inputs`, bound to its parameters.
 pub(crate) fn run(interp: &mut Interpreter, name: &str, inputs: &[Value]) -> Result<Value> {
-    let (function, lambda) = circuit_named(interp, name)?;
+    let (_, function, lambda) = circuit_named(interp, name)?;
 
     launch(interp, function, inputs, lambda.span)
 }
@@ -293,9 +302,9 @@ pub(crate) fn run(interp: &mut Interpreter, name: &str, inputs: &[Value]) -> Res
 /// Checks the circuit `name` with its static parameters bound
 /// to `statics` in order, its secret and public ones to terms.
 pub(crate) fn check(interp: &mut Interpreter, name: &str, statics: &[Value]) -> Result<Checked> {
-    let (function, lambda) = circuit_named(interp, name)?;
+    let (var, function, lambda) = circuit_named(interp, name)?;
 
-    check::start(interp);
+    check::start(interp, var);
 
     let checked = parameters(interp, lambda, statics)
         .and_then(|inputs| launch(interp, function, &inputs, lambda.span))
@@ -408,7 +417,7 @@ pub(crate) fn constant(interp: &mut Interpreter, node: ExprId) -> Result<Value> 
     .map_err(|error| error.at(span))
 }
 
-fn circuit_named(interp: &mut Interpreter, name: &str) -> Result<(Rc<Function>, Lambda)> {
+fn circuit_named(interp: &mut Interpreter, name: &str) -> Result<(VarId, Rc<Function>, Lambda)> {
     let (ns, local) = match name.split_once('/') {
         Some((ns, local)) if !ns.is_empty() && !local.is_empty() => {
             (Some(interp.intern(ns)?), interp.intern(local)?)
@@ -443,7 +452,7 @@ fn circuit_named(interp: &mut Interpreter, name: &str) -> Result<(Rc<Function>, 
 
     interp.current = interp.namespace(interp.var(var).ns).unwrap_or(interp.user);
 
-    Ok((function.clone(), lambda))
+    Ok((var, function.clone(), lambda))
 }
 
 fn parameters(interp: &mut Interpreter, lambda: Lambda, statics: &[Value]) -> Result<Vec<Value>> {
@@ -770,6 +779,18 @@ fn resume(interp: &mut Interpreter, cont: Cont, value: Value) -> Result<Mode> {
             }
 
             Ok(Mode::Return(value))
+        }
+        Cont::Tabled {
+            table,
+            args,
+            floor,
+            span,
+        } => {
+            let results = check::tabled(interp, table, value, &args, floor, span);
+
+            give(interp, args);
+
+            results.map(Mode::Return).map_err(|error| error.at(span))
         }
         Cont::Recur { args, next, span } => {
             interp.stack.push(value);
@@ -1493,13 +1514,38 @@ fn call(interp: &mut Interpreter, f: &Value, start: usize, span: Span) -> Result
             if interp.check.is_some() {
                 let mut args = take(interp, start);
 
-                let called = check::called(interp, function, &args, span);
+                match check::called(interp, function, &args, span) {
+                    Ok(Called::Inline) => {
+                        interp.stack.append(&mut args);
 
-                interp.stack.append(&mut args);
+                        give(interp, args);
+                    }
+                    Ok(Called::First {
+                        table,
+                        params,
+                        floor,
+                    }) => {
+                        push(
+                            interp,
+                            Cont::Tabled {
+                                table,
+                                args,
+                                floor,
+                                span,
+                            },
+                        )?;
 
-                give(interp, args);
-
-                called?;
+                        interp.stack.extend(params);
+                    }
+                    Ok(Called::Done(results)) => {
+                        give(interp, args);
+                        return Ok(Mode::Return(results));
+                    }
+                    Err(error) => {
+                        give(interp, args);
+                        return Err(error);
+                    }
+                }
             }
 
             invoke(interp, function.clone(), start, span, Some(span))

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -229,10 +230,7 @@ impl<'a> Bits<'a> {
     ) -> Result<Value> {
         match self.term(interp, offset, Scalar::Word(width), u32::from(width), span) {
             Some(term) => term,
-            None => Ok(Value(Repr::Word(Word::new(
-                width,
-                self.take(offset, u32::from(width)) as u64,
-            )))),
+            None => of_bits(Scalar::Word(width), self.take(offset, u32::from(width))),
         }
     }
 
@@ -245,10 +243,7 @@ impl<'a> Bits<'a> {
     ) -> Result<Value> {
         match self.term(interp, offset, Scalar::Field(tower), tower.bits(), span) {
             Some(term) => term,
-            None => Ok(Value(Repr::Field(Field::from_coordinates(
-                tower,
-                self.take(offset, tower.bits()),
-            )))),
+            None => of_bits(Scalar::Field(tower), self.take(offset, tower.bits())),
         }
     }
 
@@ -526,10 +521,14 @@ pub(crate) fn slice(
     end: usize,
     span: Span,
 ) -> Result<Value> {
-    let width = match end.checked_sub(start).map(u8::try_from) {
-        Some(Ok(width @ 1..=64)) => width,
-        _ => return Err(Fault::WordWidth.into()),
-    };
+    let width = slice_width(start, end)?;
+
+    if let Repr::List(seq) | Repr::Vector(seq) = &value.0
+        && !value.holds_term()
+        && let Some(bits) = window(interp, seq.items(), start, u32::from(width))
+    {
+        return bits.and_then(|bits| of_bits(Scalar::Word(width), bits));
+    }
 
     match &value.0 {
         Repr::Word(word) if end <= usize::from(word.width()) => {
@@ -556,6 +555,76 @@ pub(crate) fn slice(
 
             face_bits.word(interp, start, width, span)
         }
+    }
+}
+
+/// Returns the width of the word that bits `start` to `end` slice
+/// to, refusing empty slices and ones wider than 64 bits.
+pub(crate) fn slice_width(start: usize, end: usize) -> Result<u8> {
+    match end.checked_sub(start).map(u8::try_from) {
+        Some(Ok(width @ 1..=64)) => Ok(width),
+        _ => Err(Fault::WordWidth.into()),
+    }
+}
+
+/// Reads `width` bits, at most 128, from bit `start` of `leaves` laid
+/// end to end, the first lowest, as the bit face of vectors lays them.
+/// Returns `None` at leaves before the end that are not words or fields.
+pub(crate) fn window(
+    interp: &mut Interpreter,
+    leaves: &[Value],
+    start: usize,
+    width: u32,
+) -> Option<Result<u128>> {
+    let end = start + width as usize;
+
+    let mut bits = 0u128;
+    let mut offset = 0;
+    let mut visited = 1;
+
+    for leaf in leaves {
+        if offset >= end {
+            break;
+        }
+
+        let (raw, size) = match &leaf.0 {
+            Repr::Word(word) => (u128::from(word.bits()), usize::from(word.width())),
+            Repr::Field(field) => (field.coordinates(), field.tower().bits() as usize),
+            _ => return None,
+        };
+
+        let (from, to) = (offset.max(start), (offset + size).min(end));
+
+        if from < to {
+            let chunk = (raw >> (from - offset)) & low_wide((to - from) as u32);
+            bits |= chunk << (from - start);
+        }
+
+        offset += size;
+        visited += 1;
+    }
+
+    if let Err(error) = interp.charge(visited) {
+        return Some(Err(error));
+    }
+
+    match offset >= end {
+        true => Some(Ok(bits)),
+        false => Some(Err(Fault::Index {
+            index: (end - 1) as u64,
+            count: offset as u64,
+        }
+        .into())),
+    }
+}
+
+/// Returns the value of type `ty` whose bit face is `bits`, the
+/// lowest first. Field elements read their bits as tower coordinates.
+pub(crate) fn of_bits(ty: Scalar, bits: u128) -> Result<Value> {
+    match ty {
+        Scalar::Word(width) => Ok(Value(Repr::Word(Word::new(width, bits as u64)))),
+        Scalar::Field(tower) => Ok(Value(Repr::Field(Field::from_coordinates(tower, bits)))),
+        Scalar::Int(_) => Err(Fault::NoBits(Tag::Int).into()),
     }
 }
 
@@ -621,11 +690,14 @@ pub(crate) fn array(ty: &Value) -> Option<(&Value, usize)> {
 }
 
 /// Names the word type of `width` bits as source writes it.
-pub(crate) fn uint_name(width: u8) -> String {
+pub(crate) fn uint_name(width: u8) -> Cow<'static, str> {
     match width {
-        1 => String::from("bit"),
-        8 | 16 | 32 | 64 => format!("u{width}"),
-        _ => format!("(u {width})"),
+        1 => Cow::Borrowed("bit"),
+        8 => Cow::Borrowed("u8"),
+        16 => Cow::Borrowed("u16"),
+        32 => Cow::Borrowed("u32"),
+        64 => Cow::Borrowed("u64"),
+        _ => Cow::Owned(format!("(u {width})")),
     }
 }
 
@@ -941,5 +1013,12 @@ fn low(width: u32) -> u64 {
     match width {
         64.. => u64::MAX,
         _ => (1u64 << width) - 1,
+    }
+}
+
+fn low_wide(width: u32) -> u128 {
+    match width {
+        128.. => u128::MAX,
+        _ => (1u128 << width) - 1,
     }
 }

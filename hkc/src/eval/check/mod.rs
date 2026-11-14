@@ -14,17 +14,24 @@ use crate::syntax::forest::{Forest, Sym};
 use super::expr::{Binding, Slice};
 use super::fault::{Error, Fault, Result, Tag};
 use super::term::{Arg, Graph, Mark, Op, Phase, Scalar, Seed, SeedKind, Term, TermId};
-use super::types::{Record, uint_name};
+use super::types::{self, Record, uint_name};
 use super::value::{Field, Function, Kind, Map, Repr, Static, Value, Word, key_eq, pair};
 use super::{Interpreter, Meter, VarId};
 
-/// What a check of one circuit found: each loop that runs
-/// over rows or per row, in the order its body settled,
-/// with its bindings, and the graph of its terms.
+/// The graph a check of one circuit built, and what its run recorded
+/// about loops, table calls and effects, which staging reads.
 #[derive(Debug)]
 pub struct Checked {
-    loops: Vec<Looped>,
-    graph: Graph,
+    pub(super) circuit: VarId,
+    pub(super) loops: Vec<Looped>,
+    pub(super) graph: Graph,
+    pub(super) arms: Vec<Arm>,
+    pub(super) live: Live,
+    pub(super) tabled: Vec<Tabled>,
+    pub(super) sites: Vec<Site>,
+    pub(super) effects: Vec<Effect>,
+    pub(super) args: Vec<Arg>,
+    pub(super) guards: Vec<(TermId, bool)>,
 }
 
 impl Checked {
@@ -176,18 +183,21 @@ impl fmt::Display for Terms<'_> {
     }
 }
 
-/// A loop a check saw: where it stands, its bindings, the state
-/// term of each leaf, each `recur` by the conditions on its path
-/// and the leaves it passes, and the leaves and type of its exit.
+/// A loop the check saw, as its final pass left it. Each leaf of its
+/// bindings has a phase, a start and, unless it stayed static, a state term.
 #[derive(Debug)]
-struct Looped {
-    span: Span,
+pub(super) struct Looped {
+    pub(super) span: Span,
+    pub(super) range: (u32, u32),
+    pub(super) leaves: Vec<Leaf>,
+    pub(super) starts: Vec<Arg>,
+    pub(super) states: Vec<Option<TermId>>,
+    pub(super) guards: Vec<(TermId, bool)>,
+    pub(super) ends: Vec<usize>,
+    pub(super) nexts: Vec<Arg>,
+    pub(super) exit: Vec<Arg>,
+
     bindings: Vec<Bound>,
-    states: Vec<Option<TermId>>,
-    guards: Vec<(TermId, bool)>,
-    ends: Vec<usize>,
-    nexts: Vec<Arg>,
-    exit: Vec<Arg>,
     exit_ty: String,
 }
 
@@ -218,10 +228,18 @@ struct Bound {
 pub(crate) struct Check {
     pub(crate) graph: Graph,
 
+    circuit: VarId,
     conditions: Vec<Condition>,
+    floor: usize,
+    arms: Vec<Arm>,
     calls: Vec<Call>,
     loops: Vec<Looping>,
     tables: Vec<(Rc<Function>, VarId)>,
+    tabled: Vec<Tabled>,
+    sites: Vec<Site>,
+    effects: Vec<Effect>,
+    args: Vec<Arg>,
+    guards: Vec<(TermId, bool)>,
     looped: Vec<Looped>,
     sinks: Vec<TermId>,
     hints: Vec<TermId>,
@@ -281,7 +299,13 @@ impl Check {
     fn restore(&self) -> Restore {
         Restore {
             graph: self.graph.mark(),
+            arms: self.arms.len(),
             calls: self.calls.len(),
+            tabled: self.tabled.len(),
+            sites: self.sites.len(),
+            effects: self.effects.len(),
+            args: self.args.len(),
+            guards: self.guards.len(),
             looped: self.looped.len(),
             sinks: self.sinks.len(),
             hints: self.hints.len(),
@@ -293,13 +317,53 @@ impl Check {
 
     fn roll_back(&mut self, restore: Restore) {
         self.graph.rollback(restore.graph);
+        self.arms.truncate(restore.arms);
         self.calls.truncate(restore.calls);
+        self.tabled.truncate(restore.tabled);
+        self.sites.truncate(restore.sites);
+        self.effects.truncate(restore.effects);
+        self.args.truncate(restore.args);
+        self.guards.truncate(restore.guards);
         self.looped.truncate(restore.looped);
         self.sinks.truncate(restore.sinks);
         self.hints.truncate(restore.hints);
         self.names.truncate(restore.names);
         self.links.truncate(restore.links);
         self.pending.truncate(restore.pending);
+    }
+
+    fn guarded(&mut self) -> (u32, u32) {
+        let start = self.guards.len() as u32;
+
+        let held = self.conditions[self.floor..]
+            .iter()
+            .map(|condition| (condition.test.id, condition.holds));
+
+        self.guards.extend(held);
+
+        (start, self.guards.len() as u32 - start)
+    }
+
+    fn effect(&mut self, kind: EffectKind, start: usize, span: Span) {
+        let table = self.open_table();
+        let args = (start as u32, (self.args.len() - start) as u32);
+        let guards = self.guarded();
+
+        self.effects.push(Effect {
+            kind,
+            table,
+            owner: None,
+            args,
+            guards,
+            span,
+        });
+    }
+
+    fn open_table(&self) -> u32 {
+        self.tabled
+            .iter()
+            .rposition(|table| table.result.is_none())
+            .map_or(0, |at| at as u32 + 1)
     }
 
     fn witness(&self, from: usize) -> Option<Term> {
@@ -312,13 +376,22 @@ impl Check {
 }
 
 /// An arm of a selecting `if` in progress: its test and whether
-/// the arm runs where it holds, the frame depth the arm began at,
-/// and where its table calls start in the check's list of calls.
+/// the arm runs where it holds, the frame depth and the term the arm
+/// began at, and where its table calls start in the check's list of calls.
 struct Condition {
     test: Term,
     holds: bool,
     frames: usize,
+    start: u32,
     calls: usize,
+}
+
+/// An arm of an `if` on a fixed test, with the range of terms the arm made.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Arm {
+    pub(super) test: TermId,
+    pub(super) holds: bool,
+    pub(super) range: (u32, u32),
 }
 
 /// A table call: the table function's var, and the
@@ -335,6 +408,9 @@ pub(crate) struct Call {
 struct Looping {
     bindings: Slice<Binding>,
     span: Span,
+    start: u32,
+    effects: usize,
+    sites: usize,
     conditions: usize,
     initials: Vec<Value>,
     symbolic: bool,
@@ -350,23 +426,77 @@ struct Looping {
 }
 
 /// What the passes of a loop know of one numeric leaf of a binding.
-#[derive(Clone, Copy)]
-struct Leaf {
-    phase: Phase,
-    kind: Kind,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Leaf {
+    pub(super) phase: Phase,
+    pub(super) kind: Kind,
 }
 
 /// The lengths of a check's lists, which a loop's passes roll back to.
 #[derive(Clone, Copy)]
 struct Restore {
     graph: Mark,
+    arms: usize,
     calls: usize,
+    tabled: usize,
+    sites: usize,
+    effects: usize,
+    args: usize,
+    guards: usize,
     looped: usize,
     sinks: usize,
     hints: usize,
     names: usize,
     links: usize,
     pending: usize,
+}
+
+/// A table function the check met, with the range of terms
+/// its body made. Its result stays empty until the body returns,
+/// which is how a call from inside its own body is caught.
+#[derive(Debug)]
+pub(super) struct Tabled {
+    pub(super) var: VarId,
+    pub(super) range: (u32, u32),
+
+    types: Vec<Value>,
+    result: Option<Value>,
+}
+
+/// A call of a table function and the table and loop
+/// it ran in. Its arguments are leaves in the check's
+/// argument list, and its results are consecutive terms.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Site {
+    pub(super) table: u32,
+    pub(super) caller: u32,
+    pub(super) owner: Option<u32>,
+    pub(super) args: (u32, u32),
+    pub(super) results: (u32, u32),
+    pub(super) guards: (u32, u32),
+    pub(super) span: Span,
+}
+
+/// An assertion or a publish, with the table and loop
+/// it ran in and the fixed conditions on its path.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Effect {
+    pub(super) kind: EffectKind,
+    pub(super) table: u32,
+    pub(super) owner: Option<u32>,
+    pub(super) args: (u32, u32),
+    pub(super) guards: (u32, u32),
+    pub(super) span: Span,
+}
+
+/// What an effect does with the leaves it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EffectKind {
+    /// Holds its one bit at 1.
+    Assert,
+
+    /// Makes each leaf public, in order.
+    Publish,
 }
 
 /// A static operand that met a term of open width: the width
@@ -389,9 +519,14 @@ enum Need {
 }
 
 /// A set of the terms of a graph, one bit per term.
-struct Live(Vec<u64>);
+#[derive(Debug)]
+pub(super) struct Live(Vec<u64>);
 
 impl Live {
+    pub(super) fn contains(&self, id: TermId) -> bool {
+        (self.0[id.index() / 64] >> (id.index() % 64)) & 1 == 1
+    }
+
     fn new(len: usize) -> Self {
         Self(vec![0; len.div_ceil(64)])
     }
@@ -403,10 +538,6 @@ impl Live {
         self.0[word] |= 1 << bit;
 
         fresh
-    }
-
-    fn contains(&self, id: TermId) -> bool {
-        (self.0[id.index() / 64] >> (id.index() % 64)) & 1 == 1
     }
 }
 
@@ -440,9 +571,27 @@ pub(crate) enum Finish {
     Done(Value),
 }
 
-/// Opens a check: the graph starts empty, and every var whose
-/// metadata says `:table` and holds a function is a table function.
-pub(crate) fn start(interp: &mut Interpreter) {
+/// What a call of a closure does under a check.
+pub(crate) enum Called {
+    /// The body, run in place on the call's arguments.
+    Inline,
+
+    /// The body of a table function met for the first time,
+    /// run as its own table on these parameters, with
+    /// the caller's floor of conditions to restore.
+    First {
+        table: usize,
+        params: Vec<Value>,
+        floor: usize,
+    },
+
+    /// The result of a table function checked before.
+    Done(Value),
+}
+
+/// Opens a check of the circuit `circuit`. Every var whose metadata
+/// says `:table` and holds a function becomes a table function.
+pub(crate) fn start(interp: &mut Interpreter, circuit: VarId) {
     let table = interp.known.table;
 
     let tables = interp
@@ -458,10 +607,18 @@ pub(crate) fn start(interp: &mut Interpreter) {
 
     interp.check = Some(Box::new(Check {
         graph: Graph::default(),
+        circuit,
         conditions: Vec::new(),
+        floor: 0,
+        arms: Vec::new(),
         calls: Vec::new(),
         loops: Vec::new(),
         tables,
+        tabled: Vec::new(),
+        sites: Vec::new(),
+        effects: Vec::new(),
+        args: Vec::new(),
+        guards: Vec::new(),
         looped: Vec::new(),
         sinks: Vec::new(),
         hints: Vec::new(),
@@ -472,9 +629,9 @@ pub(crate) fn start(interp: &mut Interpreter) {
     }));
 }
 
-/// Settles a finished run: refuses a `hint` no constraint reads,
-/// a static operand the width it met cannot hold, and a witness
-/// integer no width reached, and returns the loops it saw.
+/// Settles a finished run and returns what the check found,
+/// refusing a `hint` no constraint reads, a static operand its
+/// width cannot hold, and a witness integer no width reached.
 pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
     let check = interp.check.as_deref_mut().ok_or_else(idle)?;
 
@@ -560,8 +717,16 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
     }
 
     Ok(Checked {
+        circuit: check.circuit,
         loops: mem::take(&mut check.looped),
         graph: mem::take(&mut check.graph),
+        arms: mem::take(&mut check.arms),
+        live,
+        tabled: mem::take(&mut check.tabled),
+        sites: mem::take(&mut check.sites),
+        effects: mem::take(&mut check.effects),
+        args: mem::take(&mut check.args),
+        guards: mem::take(&mut check.guards),
     })
 }
 
@@ -601,18 +766,20 @@ pub(crate) fn enter_arm(interp: &mut Interpreter, test: Term, holds: bool) {
 
     if let Some(check) = interp.check.as_deref_mut() {
         let calls = check.calls.len();
+        let start = check.graph.len() as u32;
 
         check.conditions.push(Condition {
             test,
             holds,
             frames,
+            start,
             calls,
         });
     }
 }
 
-/// Closes the innermost arm and returns the table calls it made:
-/// a witness arm keeps every call since it opened, a fixed arm none.
+/// Closes the innermost arm and returns the table calls a witness arm made
+/// since it opened. A fixed arm keeps its range of terms for the slice.
 pub(crate) fn leave_arm(interp: &mut Interpreter) -> Vec<Call> {
     let Some(check) = interp.check.as_deref_mut() else {
         return Vec::new();
@@ -622,14 +789,27 @@ pub(crate) fn leave_arm(interp: &mut Interpreter) -> Vec<Call> {
         Some(condition) if condition.test.phase == Phase::Witness => {
             check.calls.split_off(condition.calls)
         }
-        _ => Vec::new(),
+        Some(condition) => {
+            check.arms.push(Arm {
+                test: condition.test.id,
+                holds: condition.holds,
+                range: (condition.start, check.graph.len() as u32),
+            });
+
+            Vec::new()
+        }
+        None => Vec::new(),
     }
 }
 
 /// Refuses `op` under a witness condition, with a note
 /// naming the witness value the condition reads.
 pub(crate) fn exposed(interp: &mut Interpreter, op: &'static str) -> Result<()> {
-    match interp.check.as_deref().and_then(|check| check.witness(0)) {
+    match interp
+        .check
+        .as_deref()
+        .and_then(|check| check.witness(check.floor))
+    {
         Some(test) => {
             note(interp, test);
 
@@ -653,6 +833,8 @@ pub(crate) fn note(interp: &mut Interpreter, term: Term) {
         SeedKind::State => "loop binding the circuit commits",
         SeedKind::Counter => "loop binding the public slice computes",
         SeedKind::Hint => "`hint`",
+        SeedKind::Argument => "table parameter",
+        SeedKind::Returned => "table result",
     };
 
     let reads = match (data.seed.kind, data.seed.name) {
@@ -726,15 +908,15 @@ pub(crate) fn derived(
     Ok(Value(Repr::Term(term)))
 }
 
-/// Records a call of `function` if it is a table function:
-/// a constraint reads its arguments, and the nearest witness
-/// condition keeps the call for the end of its `if`.
+/// Takes a call of `function` on `args`. A table function's body runs once,
+/// as its own table, on the first call; every call keeps its arguments as
+/// sinks, and one under a witness condition waits for the end of the `if`.
 pub(crate) fn called(
     interp: &mut Interpreter,
     function: &Rc<Function>,
     args: &[Value],
     span: Span,
-) -> Result<()> {
+) -> Result<Called> {
     let Interpreter {
         check,
         meter,
@@ -743,7 +925,7 @@ pub(crate) fn called(
     } = interp;
 
     let Some(check) = check.as_deref_mut() else {
-        return Ok(());
+        return Ok(Called::Inline);
     };
 
     let Some(var) = check
@@ -751,14 +933,16 @@ pub(crate) fn called(
         .iter()
         .find_map(|(table, var)| Rc::ptr_eq(table, function).then_some(*var))
     else {
-        return Ok(());
+        return Ok(Called::Inline);
     };
 
     let Check {
         graph,
         conditions,
+        floor,
         calls,
         sinks,
+        tabled,
         ..
     } = check;
 
@@ -777,7 +961,7 @@ pub(crate) fn called(
         }
     }
 
-    if let Some(condition) = conditions
+    if let Some(condition) = conditions[*floor..]
         .iter()
         .rev()
         .find(|condition| condition.test.phase == Phase::Witness)
@@ -790,7 +974,53 @@ pub(crate) fn called(
         calls.push(Call { var, span: site });
     }
 
-    Ok(())
+    let known = tabled
+        .iter()
+        .position(|table| table.var == var)
+        .map(|table| (table, tabled[table].result.is_some()));
+
+    match known {
+        Some((table, true)) => site(interp, table, args, span).map(Called::Done),
+        Some((_, false)) => Err(Fault::Form("table", "no call of itself from its own body").into()),
+        None => open(interp, var, function),
+    }
+}
+
+/// Closes the table its first call opened on the value its body returned,
+/// whose leaves stay live as sinks, and gives the caller back its floor.
+pub(crate) fn tabled(
+    interp: &mut Interpreter,
+    table: usize,
+    value: Value,
+    args: &[Value],
+    floor: usize,
+    span: Span,
+) -> Result<Value> {
+    let Interpreter { check, meter, .. } = interp;
+    let check = check.as_deref_mut().ok_or_else(idle)?;
+    let end = check.graph.len() as u32;
+
+    each_leaf(meter, &value, &mut |leaf| {
+        let Some(term) = leaf.term() else {
+            return Ok(());
+        };
+
+        if let Op::Computed(name) = check.graph.data(term.id).op {
+            return Err(Fault::HintOnly(name).into());
+        }
+
+        check.sinks.push(term.id);
+
+        Ok(())
+    })?;
+
+    let opened = &mut check.tabled[table];
+
+    opened.range.1 = end;
+    opened.result = Some(value);
+    check.floor = floor;
+
+    site(interp, table, args, span)
 }
 
 /// Refuses the table calls the arms of a witness `if` made: a call in
@@ -888,6 +1118,9 @@ pub(crate) fn enter(
     check.loops.push(Looping {
         bindings,
         span,
+        start: 0,
+        effects: 0,
+        sites: 0,
         conditions,
         initials,
         symbolic: false,
@@ -1135,6 +1368,124 @@ fn computed(meter: &mut Meter, graph: &Graph, value: &Value) -> Result<Option<&'
     })
 }
 
+fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result<Called> {
+    let Function::Closure(closure) = &**function else {
+        return Ok(Called::Inline);
+    };
+
+    let lambda = interp.code.lambda(closure.lambda);
+    let check = interp.check.as_deref_mut().ok_or_else(idle)?;
+    let start = check.graph.len() as u32;
+
+    check.tabled.push(Tabled {
+        var,
+        range: (start, start),
+        types: Vec::new(),
+        result: None,
+    });
+
+    let table = check.tabled.len() - 1;
+
+    let mut params = Vec::with_capacity(lambda.params.len());
+    for at in 0..lambda.params.len() {
+        let binding = interp.code.bindings(lambda.params)[at];
+
+        let name = match binding.name {
+            Some(name) => name,
+            None => interp.intern("_")?,
+        };
+
+        if binding.ty.is_none() {
+            return Err(Error::from(Fault::TableParameter(name)).at(binding.span));
+        }
+
+        params.push(placeholder(interp, SeedKind::Argument, name, binding.span)?);
+    }
+
+    let check = interp.check.as_deref_mut().ok_or_else(idle)?;
+    let floor = mem::replace(&mut check.floor, check.conditions.len());
+
+    Ok(Called::First {
+        table,
+        params,
+        floor,
+    })
+}
+
+fn site(interp: &mut Interpreter, table: usize, args: &[Value], span: Span) -> Result<Value> {
+    let check = interp.check.as_deref().ok_or_else(idle)?;
+    let count = check.tabled[table].types.len();
+    let start = check.args.len();
+
+    if args.len() != count {
+        return Err(Fault::Arity {
+            min: count as u32,
+            max: Some(count as u32),
+            got: args.len() as u32,
+        }
+        .into());
+    }
+
+    for (at, arg) in args.iter().enumerate() {
+        let check = interp.check.as_deref().ok_or_else(idle)?;
+        let ty = check.tabled[table].types[at].clone();
+        let coerced = types::coerce(interp, &ty, arg.clone())?;
+
+        let Interpreter { check, meter, .. } = interp;
+        let Check { graph, args, .. } = check.as_deref_mut().ok_or_else(idle)?;
+
+        each_leaf(meter, &coerced, &mut |leaf| {
+            args.push(graph.arg(leaf)?);
+            Ok(())
+        })?;
+    }
+
+    let check = interp.check.as_deref_mut().ok_or_else(idle)?;
+    let args = (start as u32, (check.args.len() - start) as u32);
+    let guards = check.guarded();
+    let at = check.sites.len() as u32;
+    let first = check.graph.len() as u32;
+    let var = check.tabled[table].var;
+    let result = check.tabled[table].result.clone().unwrap_or(Value::NIL);
+    let name = interp.var(var).name;
+
+    let results = rebuild(interp, &result, &mut |interp, leaf| {
+        let Some(term) = leaf.term() else {
+            return Ok(leaf.clone());
+        };
+
+        let check = interp.check.as_deref_mut().ok_or_else(idle)?;
+
+        let seed = Seed {
+            kind: SeedKind::Returned,
+            name: Some(name),
+            span,
+        };
+
+        let term = check
+            .graph
+            .add(Op::Returned(at), term.ty, Phase::Witness, span, seed, &[])?;
+
+        Ok(Value(Repr::Term(term)))
+    })?;
+
+    let check = interp.check.as_deref_mut().ok_or_else(idle)?;
+    let results_range = (first, check.graph.len() as u32 - first);
+    let caller = check.open_table();
+
+    check.sites.push(Site {
+        table: table as u32,
+        caller,
+        owner: None,
+        args,
+        results: results_range,
+        guards,
+        span,
+    });
+
+    Ok(results)
+}
+
 fn zip_leaves(
     meter: &mut Meter,
     a: &Value,
@@ -1377,14 +1728,19 @@ fn pass(interp: &mut Interpreter, index: usize) -> Result<Vec<Value>> {
         .graph
         .add(Op::Recurred, Scalar::Word(1), Phase::Fixed, span, seed, &[])?;
 
+    let (effects, sites) = (check.effects.len(), check.sites.len());
     let looping = &mut check.loops[index];
 
+    looping.start = marker.id.index() as u32;
+    looping.effects = effects;
+    looping.sites = sites;
     looping.marker = Some(marker);
+    looping.passes += 1;
+
     looping.recurs.clear();
     looping.guards.clear();
     looping.ends.clear();
     looping.states.clear();
-    looping.passes += 1;
 
     let bindings = looping.bindings;
     let initials = mem::take(&mut looping.initials);
@@ -1605,7 +1961,10 @@ fn report(interp: &mut Interpreter, index: usize, exit: &Value) -> Result<()> {
     };
 
     let bindings = code.bindings(looping.bindings);
+    let range = (looping.start, check.graph.len() as u32);
+
     let mut bounds = Vec::with_capacity(bindings.len());
+    let mut starts = Vec::with_capacity(looping.leaves.len());
 
     for (at, binding) in bindings.iter().enumerate() {
         let (from, to) = (looping.offsets[at], looping.offsets[at + 1]);
@@ -1622,6 +1981,8 @@ fn report(interp: &mut Interpreter, index: usize, exit: &Value) -> Result<()> {
             if let (Some(state), Some(term)) = (looping.states[leaf], start.term()) {
                 check.links.push((state, term.id));
             }
+
+            starts.push(check.graph.arg(start)?);
 
             leaf += 1;
 
@@ -1680,7 +2041,10 @@ fn report(interp: &mut Interpreter, index: usize, exit: &Value) -> Result<()> {
 
     check.looped.push(Looped {
         span: looping.span,
+        range,
         bindings: bounds,
+        leaves: looping.leaves,
+        starts,
         states: looping.states,
         guards: looping.guards,
         ends: looping.ends,
@@ -1688,6 +2052,20 @@ fn report(interp: &mut Interpreter, index: usize, exit: &Value) -> Result<()> {
         exit: leaves,
         exit_ty,
     });
+
+    let (owner, table) = (check.looped.len() as u32 - 1, check.open_table());
+
+    for effect in &mut check.effects[looping.effects..] {
+        if effect.owner.is_none() && effect.table == table {
+            effect.owner = Some(owner);
+        }
+    }
+
+    for site in &mut check.sites[looping.sites..] {
+        if site.owner.is_none() && site.caller == table {
+            site.owner = Some(owner);
+        }
+    }
 
     Ok(())
 }

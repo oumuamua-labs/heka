@@ -209,14 +209,7 @@ impl Source {
 }
 
 pub(crate) fn install(interp: &mut Interpreter) -> Result<()> {
-    let tables = [
-        arith::BUILTINS,
-        seq::BUILTINS,
-        forms::BUILTINS,
-        macros::BUILTINS,
-    ];
-
-    for builtin in tables.into_iter().flatten() {
+    for builtin in tables().into_iter().flatten() {
         let macro_ = matches!(builtin.op, Op::Macro(_));
         bind(
             interp,
@@ -365,6 +358,23 @@ pub(crate) fn bit(
     }
 }
 
+/// Returns the builtin of the prelude named `name`.
+pub(crate) fn named(name: &str) -> Option<&'static Builtin> {
+    tables()
+        .into_iter()
+        .flatten()
+        .find(|builtin| builtin.name == name)
+}
+
+/// Returns the name of the operation `name` that terms record, one
+/// of the builtins or `bit`, which the type `bit` reads when called.
+pub(crate) fn prim(name: &str) -> Option<&'static str> {
+    match name {
+        "bit" => Some("bit"),
+        _ => named(name).map(|builtin| builtin.name),
+    }
+}
+
 pub(crate) fn argument(op: &'static str, expected: &'static str, got: &Value) -> Error {
     Fault::Argument {
         op,
@@ -399,6 +409,15 @@ fn vector(interp: &mut Interpreter, items: Vec<Value>) -> Result<Value> {
     interp.allocate(items.len())?;
 
     Value::vector(items)
+}
+
+fn tables() -> [&'static [Builtin]; 4] {
+    [
+        arith::BUILTINS,
+        seq::BUILTINS,
+        forms::BUILTINS,
+        macros::BUILTINS,
+    ]
 }
 
 fn items_of(coll: &Value) -> &[Value] {

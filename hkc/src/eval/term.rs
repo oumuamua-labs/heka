@@ -37,6 +37,10 @@ impl Phase {
 pub(crate) struct TermId(u32);
 
 impl TermId {
+    pub(crate) fn new(index: u32) -> Self {
+        Self(index)
+    }
+
     pub(crate) fn index(self) -> usize {
         self.0 as usize
     }
@@ -88,17 +92,29 @@ pub(crate) enum Op {
     Select,
 
     /// The element a fixed index reads from a vector, one per row.
+    /// Staged graphs drop the index, which is the row there.
     Stream,
+
+    /// The element its fixed index, other than the row, reads
+    /// from the vector its loop carries, in staged graphs only.
+    Gather,
 
     /// A value forced into a column.
     Commit,
 
     /// The mark a `recur` leaves in an arm of a table's body.
     Recurred,
+
+    /// Leaf of the result of one table call, indexed by its site
+    /// in the check and by the call itself in staged graphs.
+    Returned(u32),
+
+    /// The value of this fixed column on the row, in staged graphs only.
+    Column(u32),
 }
 
 /// An operand of a term.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Arg {
     /// A term.
     Term(TermId),
@@ -109,7 +125,7 @@ pub(crate) enum Arg {
 
 /// What gave a term its phase: the parameter,
 /// loop binding or `hint` its operands come from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Seed {
     pub(crate) kind: SeedKind,
     pub(crate) name: Option<Sym>,
@@ -133,6 +149,12 @@ pub(crate) enum SeedKind {
 
     /// A `hint`.
     Hint,
+
+    /// Parameter of table function.
+    Argument,
+
+    /// Result of table call.
+    Returned,
 }
 
 /// A term's operation, type, phase, span, seed and operands.
