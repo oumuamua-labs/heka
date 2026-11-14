@@ -101,6 +101,22 @@ impl SourceMap {
         &self.files[file.0 as usize].name
     }
 
+    /// Returns the one file added under `name`,
+    /// `None` where none or several are.
+    pub fn file(&self, name: &str) -> Option<FileId> {
+        let mut found = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| &*file.name == name)
+            .map(|(at, _)| FileId(at as u32));
+
+        match (found.next(), found.next()) {
+            (Some(file), None) => Some(file),
+            _ => None,
+        }
+    }
+
     /// Returns the text of a file.
     pub fn text(&self, file: FileId) -> &str {
         &self.files[file.0 as usize].text

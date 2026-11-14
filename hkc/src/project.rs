@@ -191,6 +191,20 @@ impl Project {
         Ok(last)
     }
 
+    /// Loads the namespace `name`, found as the manifest's
+    /// package requires it, after every module it requires.
+    pub fn load_namespace(
+        &self,
+        interp: &mut Interpreter,
+        sources: &mut SourceMap,
+        name: &str,
+    ) -> Result<Value, Diagnostic> {
+        let visible = self.visible(self.main, true);
+        let (file, _) = self.locate(sources, name, self.main, &visible, None)?;
+
+        self.load(interp, sources, file)
+    }
+
     fn order(
         &self,
         interp: &Interpreter,
@@ -242,7 +256,7 @@ impl Project {
 
             let visible = self.visible(member, dev && path.len() == 1);
 
-            let (file, owner) = self.locate(&forest, sources, require, member, &visible)?;
+            let (file, owner) = self.locate(sources, name, member, &visible, Some(require.span))?;
 
             marks.insert(require.namespace, Mark::Open(path.len()));
             path.push(module(&mut forest, sources, file, owner, Some(require))?);
@@ -276,13 +290,12 @@ impl Project {
 
     fn locate(
         &self,
-        forest: &Forest,
         sources: &mut SourceMap,
-        require: Require,
+        name: &str,
         member: usize,
         visible: &[usize],
+        span: Option<Span>,
     ) -> Result<(FileId, usize), Diagnostic> {
-        let name = forest.name(require.namespace);
         let relative = module_path(name);
 
         let mut found = visible
@@ -294,13 +307,13 @@ impl Project {
             (Some(found), None) => found,
             (None, _) => {
                 return Err(Diagnostic::error(
-                    Some(require.span),
+                    span,
                     self.unreachable(name, &relative, member, visible),
                 ));
             }
             (Some((first, _)), Some((second, _))) => {
                 return Err(Diagnostic::error(
-                    Some(require.span),
+                    span,
                     format!(
                         "namespace `{name}` is in two roots: {} and {}",
                         first.display(),
@@ -311,10 +324,7 @@ impl Project {
         };
 
         let bytes = fs::read(&path).map_err(|error| {
-            Diagnostic::error(
-                Some(require.span),
-                format!("cannot read {}: {error}", path.display()),
-            )
+            Diagnostic::error(span, format!("cannot read {}: {error}", path.display()))
         })?;
 
         let file = sources.load(&path.display().to_string(), bytes)?;
