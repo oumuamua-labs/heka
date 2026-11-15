@@ -63,6 +63,9 @@ enum Pass {
 
     /// The staged graph.
     Stage,
+
+    /// The rows of every table and the ranks of every call.
+    Schedule,
 }
 
 fn main() -> ExitCode {
@@ -286,6 +289,9 @@ fn pass_text(
         Pass::Stage => interp
             .stage(circuit, &values)
             .and_then(|staged| staged.render(&interp, &sources)),
+        Pass::Schedule => interp
+            .schedule(circuit, &values)
+            .map(|schedule| schedule.render(&interp).to_string()),
     };
 
     text.map_err(|diagnostic| shown(diagnostic, &sources))
