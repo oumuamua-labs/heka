@@ -2165,14 +2165,24 @@ impl<'a> Analyzer<'a> {
 
         let mut meta = Vec::with_capacity(count);
         let mut private = false;
+        let mut table = false;
+        let mut protocol = None;
 
         for index in 0..count {
             let form = self.interp.forest.meta(name)[index];
 
             private |= self.flag(form, self.known.private, ":private")?;
+            table |= self.flag(form, self.known.table, ":table")?;
 
-            self.flag(form, self.known.table, ":table")?;
+            self.protocol(form, &mut protocol)?;
             meta.push(data::value(self.interp, form)?);
+        }
+
+        if let Some(key) = protocol.filter(|_| !table) {
+            return Err(fail(
+                Fault::Form(":protocol", "`^:table` on its definition"),
+                self.interp.forest.span(key),
+            ));
         }
 
         Ok((var, Value::vector(meta)?, ty, private))
@@ -2288,6 +2298,37 @@ impl<'a> Analyzer<'a> {
         }
 
         Ok(false)
+    }
+
+    fn protocol(&self, form: Datum, seen: &mut Option<Datum>) -> Result<()> {
+        let Kind::Map(items) = self.interp.forest.kind(form) else {
+            return Ok(());
+        };
+
+        for pair in self.interp.forest.items(items).chunks(2) {
+            if !self.is_keyword(pair[0], self.known.protocol) {
+                continue;
+            }
+
+            if seen.replace(pair[0]).is_some() {
+                return Err(fail(
+                    Fault::Form(":protocol", "one value per definition"),
+                    self.interp.forest.span(pair[0]),
+                ));
+            }
+
+            let named = self.is_keyword(pair[1], self.known.args)
+                || self.is_keyword(pair[1], self.known.pair);
+
+            if !named {
+                return Err(fail(
+                    Fault::Form(":protocol", "`:args` or `:pair`"),
+                    self.interp.forest.span(pair[1]),
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     fn split(&mut self, sym: Sym) -> Result<(Option<Sym>, Sym)> {
