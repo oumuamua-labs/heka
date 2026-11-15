@@ -277,6 +277,9 @@ pub(crate) enum Fault {
     /// Assertion of fixed value that fails.
     FixedAssertion,
 
+    /// Table that outgrows 2^31 rows.
+    TableRows,
+
     /// A check given a wrong count of static arguments.
     Statics { expected: u64, got: u64 },
 
@@ -556,6 +559,7 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
             "effect or table call in loop with no witness binding: type one of its bindings to give it rows",
         ),
         Fault::FixedAssertion => String::from("assertion of fixed value fails at compile time"),
+        Fault::TableRows => String::from("table outgrows 2^31 rows"),
         Fault::Statics { expected, got } => format!(
             "circuit takes {}, got {got}",
             counted(expected, "static argument")

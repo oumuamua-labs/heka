@@ -458,6 +458,7 @@ struct Restore {
 pub(super) struct Tabled {
     pub(super) var: VarId,
     pub(super) range: (u32, u32),
+    pub(super) protocol: Protocol,
 
     types: Vec<Value>,
     result: Option<Value>,
@@ -497,6 +498,16 @@ pub(super) enum EffectKind {
 
     /// Makes each leaf public, in order.
     Publish,
+}
+
+/// How the callers of table function reach it over the bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Protocol {
+    /// `args` and `ret` services, one caller row per call.
+    Args,
+
+    /// One service carrying input then output, two caller rows per call.
+    Pair,
 }
 
 /// A static operand that met a term of open width: the width
@@ -1374,12 +1385,15 @@ fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result
     };
 
     let lambda = interp.code.lambda(closure.lambda);
+    let known = &interp.known;
+    let protocol = protocol(&interp.var(var).meta, known.protocol, known.pair);
     let check = interp.check.as_deref_mut().ok_or_else(idle)?;
     let start = check.graph.len() as u32;
 
     check.tabled.push(Tabled {
         var,
         range: (start, start),
+        protocol,
         types: Vec::new(),
         result: None,
     });
@@ -2165,6 +2179,25 @@ fn marked(meta: &Value, table: Sym) -> bool {
         }),
         _ => false,
     })
+}
+
+fn protocol(meta: &Value, protocol: Sym, pair: Sym) -> Protocol {
+    let Repr::Vector(forms) = &meta.0 else {
+        return Protocol::Args;
+    };
+
+    let paired = forms.items().iter().any(|form| match &form.0 {
+        Repr::Map(map) => map.entries().iter().any(|(key, value)| {
+            matches!(key.0, Repr::Keyword(sym) if sym == protocol)
+                && matches!(value.0, Repr::Keyword(sym) if sym == pair)
+        }),
+        _ => false,
+    });
+
+    match paired {
+        true => Protocol::Pair,
+        false => Protocol::Args,
+    }
 }
 
 fn refuses_term(fault: Fault) -> bool {

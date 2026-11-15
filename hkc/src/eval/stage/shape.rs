@@ -157,6 +157,25 @@ impl Shape {
             Self::Dense(_) => true,
         }
     }
+
+    /// Counts the rows on which the shape of bit column holds 1.
+    pub(super) fn ones(self, store: &Store, ty: Scalar, runs: &[(u32, u32)]) -> u64 {
+        let sum = |(start, len): (u32, u32)| {
+            (start..start + len)
+                .map(|at| store.get(ty, at) as u64)
+                .sum::<u64>()
+        };
+
+        match self {
+            Self::Cadence { count, values, .. } => u64::from(count) * sum(values),
+            Self::Segments { runs: at, values } => runs[range(at)]
+                .iter()
+                .zip(values.0..)
+                .map(|(&(_, count), at)| u64::from(count) * store.get(ty, at) as u64)
+                .sum(),
+            Self::Sparse { values, .. } | Self::Dense(values) => sum(values),
+        }
+    }
 }
 
 /// What each fixed column settles to when its loop ends.

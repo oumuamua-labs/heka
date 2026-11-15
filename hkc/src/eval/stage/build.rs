@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
 
-use crate::eval::check::Checked;
+use crate::eval::check::{Checked, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::term::{Arg, Op, Phase, Scalar, TermId};
 use crate::eval::value::{Field, Repr, Static, Value, Word};
@@ -78,15 +78,20 @@ impl Builder<'_> {
 
         self.effects_of(table)?;
 
-        let var = match table {
-            0 => checked.circuit,
-            _ => checked.tabled[table as usize - 1].var,
+        let (var, protocol) = match table {
+            0 => (checked.circuit, Protocol::Args),
+            _ => {
+                let tabled = &checked.tabled[table as usize - 1];
+
+                (tabled.var, tabled.protocol)
+            }
         };
 
         let staged = &mut self.staged;
 
         staged.tables.push(Table {
             var,
+            protocol,
             nodes: (first_node, staged.nodes.len() as u32 - first_node),
             loops: (first_loop, last_loop - first_loop),
             calls: (first_call, staged.calls.len() as u32 - first_call),
@@ -170,7 +175,7 @@ impl Builder<'_> {
             let args = self.operands(&checked.args[range(site.args)], context.rows)?;
 
             let results = match site.results.1 {
-                0 => (0, 0),
+                0 => (self.staged.nodes.len() as u32, 0),
                 count => (self.nodes[site.results.0 as usize], count),
             };
 
@@ -178,6 +183,7 @@ impl Builder<'_> {
                 table: site.table + 1,
                 args,
                 results,
+                owner: (context.rows != NONE).then_some(context.rows),
                 selector,
                 span: site.span,
             });
@@ -638,6 +644,10 @@ pub(super) fn build(
 
     for column in &mut builder.staged.columns {
         column.owner = staged_of[column.owner as usize];
+    }
+
+    for call in &mut builder.staged.calls {
+        call.owner = call.owner.map(|at| staged_of[at as usize]);
     }
 
     Ok(builder.staged)

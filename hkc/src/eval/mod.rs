@@ -11,6 +11,7 @@ mod machine;
 mod types;
 
 pub mod check;
+pub mod schedule;
 pub mod stage;
 pub mod value;
 
@@ -109,6 +110,9 @@ struct Known {
     secret: Sym,
     public: Sym,
     table: Sym,
+    protocol: Sym,
+    args: Sym,
+    pair: Sym,
     core: Sym,
     user: Sym,
 }
@@ -143,6 +147,9 @@ impl Known {
             secret: forest.intern("secret")?,
             public: forest.intern("public")?,
             table: forest.intern("table")?,
+            protocol: forest.intern("protocol")?,
+            args: forest.intern("args")?,
+            pair: forest.intern("pair")?,
             core: forest.intern(CORE)?,
             user: forest.intern("user")?,
         })
@@ -447,6 +454,18 @@ impl Interpreter {
         self.current = self.user;
 
         result.map_err(|error| fault::diagnostic(self, error))
+    }
+
+    /// Schedules the circuit `name` for `statics` after staging it
+    /// as `stage` does, and returns the schedule with its staged graph.
+    pub fn schedule(
+        &mut self,
+        name: &str,
+        statics: &[Value],
+    ) -> core::result::Result<schedule::Schedule, Diagnostic> {
+        let staged = self.stage(name, statics)?;
+
+        schedule::schedule(staged).map_err(|error| fault::diagnostic(self, error))
     }
 
     /// Prints `value` as Heka data, writing words, field elements and

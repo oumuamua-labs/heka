@@ -1,0 +1,451 @@
+// SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+// SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::fmt;
+
+use crate::source::Span;
+
+use super::check::Protocol;
+use super::fault::{Error, Fault, Result};
+use super::stage::{Loop, Staged, Table, range};
+use super::term::{Arg, Op};
+use super::{Interpreter, VarId};
+
+/// The most rows heka gives any table, the largest power of two in `u32`.
+const MAX_ROWS: u32 = 1 << 31;
+
+/// The scope of table top, outside every loop.
+const TOP: u32 = u32::MAX;
+
+/// Staged graph with its rows. Each table stacks blocks of equal rows,
+/// and each loop, node and call counts its row from its scope's block.
+#[derive(Debug)]
+pub struct Schedule {
+    staged: Staged,
+    timeline: Timeline,
+}
+
+impl Schedule {
+    /// Shows the schedule as Heka data, one record per table
+    /// followed by one per loop and one per call of the table.
+    pub fn render<'a>(&'a self, interp: &'a Interpreter) -> Text<'a> {
+        Text {
+            schedule: self,
+            interp,
+        }
+    }
+}
+
+/// Row records of one staged graph, one per table, loop, call and node.
+#[derive(Debug)]
+struct Timeline {
+    tables: Vec<Height>,
+    loops: Vec<Placement>,
+    calls: Vec<Site>,
+    rows: Vec<u32>,
+}
+
+impl Timeline {
+    fn place(&mut self, staged: &Staged, table: &Table, scratch: &mut Scratch) -> Result<u32> {
+        let (loops, calls) = (staged.loops(), staged.calls());
+        let (first, count) = table.loops;
+        let top = count as usize;
+
+        let slot = |owner: Option<u32>| owner.map_or(top, |at| (at - first) as usize);
+
+        scratch
+            .children
+            .group(table.loops, top + 1, |at| slot(loops[at as usize].parent));
+
+        scratch
+            .calls
+            .group(table.calls, top + 1, |at| slot(calls[at as usize].owner));
+
+        for at in (first..first + count).rev() {
+            let looped = &loops[at as usize];
+            let index = (at - first) as usize;
+
+            let block = self.body(
+                staged,
+                at,
+                looped.nodes,
+                scratch.children.slot(index),
+                scratch.calls.slot(index),
+                &mut scratch.scopes,
+            )?;
+
+            let rows = looped
+                .trip
+                .checked_add(1)
+                .and_then(|rows| rows.checked_mul(block));
+
+            self.loops[at as usize] = Placement {
+                start: 0,
+                block,
+                rows: bounded(rows, looped.span)?,
+            };
+        }
+
+        self.body(
+            staged,
+            TOP,
+            table.nodes,
+            scratch.children.slot(top),
+            scratch.calls.slot(top),
+            &mut scratch.scopes,
+        )
+    }
+
+    fn body(
+        &mut self,
+        staged: &Staged,
+        scope: u32,
+        (start, len): (u32, u32),
+        children: &[u32],
+        calls: &[u32],
+        scopes: &mut [u32],
+    ) -> Result<u32> {
+        let (loops, nodes) = (staged.loops(), staged.nodes());
+        let end = start + len;
+
+        let mut block = 1;
+        let mut node = start;
+        let mut children = children.iter().peekable();
+
+        loop {
+            if let Some(&&at) = children.peek()
+                && loops[at as usize].nodes.0 <= node
+            {
+                children.next();
+
+                let looped = &loops[at as usize];
+                let row = self.start(staged, scopes, scope, looped);
+                let placed = &mut self.loops[at as usize];
+
+                placed.start = row;
+                block = block.max(bounded(row.checked_add(placed.rows), looped.span)?);
+                node = looped.nodes.0 + looped.nodes.1;
+
+                continue;
+            }
+
+            if node >= end {
+                break;
+            }
+
+            let data = &nodes[node as usize];
+
+            let row = match data.op {
+                Op::Returned(call) => {
+                    let call = &staged.calls()[call as usize];
+                    let callee = &staged.tables()[call.table as usize];
+
+                    self.latest(staged, scopes, scope, call.args) + caller_rows(callee.protocol) - 1
+                }
+                _ => self.latest(staged, scopes, scope, data.args),
+            };
+
+            scopes[node as usize] = scope;
+            self.rows[node as usize] = row;
+            block = block.max(bounded(row.checked_add(1), data.span)?);
+            node += 1;
+        }
+
+        for &at in calls {
+            let call = &staged.calls()[at as usize];
+            let callee = &staged.tables()[call.table as usize];
+            let row = self.latest(staged, scopes, scope, call.args);
+
+            self.calls[at as usize].row = row;
+            block = block.max(bounded(
+                row.checked_add(caller_rows(callee.protocol)),
+                call.span,
+            )?);
+        }
+
+        Ok(block)
+    }
+
+    fn start(&self, staged: &Staged, scopes: &[u32], scope: u32, looped: &Loop) -> u32 {
+        let inside = range(looped.nodes);
+
+        let states = staged.states()[range(looped.states)]
+            .iter()
+            .map(|state| state.start);
+
+        let streamed = staged.nodes()[inside.clone()]
+            .iter()
+            .filter(|node| node.op == Op::Stream)
+            .flat_map(|node| staged.args()[range(node.args)].iter().copied())
+            .filter(|arg| !matches!(arg, Arg::Term(term) if inside.contains(&term.index())));
+
+        states
+            .chain(streamed)
+            .map(|arg| self.ready(staged, scopes, scope, arg))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn latest(&self, staged: &Staged, scopes: &[u32], scope: u32, args: (u32, u32)) -> u32 {
+        staged.args()[range(args)]
+            .iter()
+            .map(|&arg| self.ready(staged, scopes, scope, arg))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn ready(&self, staged: &Staged, scopes: &[u32], scope: u32, arg: Arg) -> u32 {
+        let Arg::Term(term) = arg else {
+            return 0;
+        };
+
+        let node = term.index();
+        let mut at = scopes[node];
+
+        if at == scope {
+            return self.rows[node];
+        }
+
+        while at != TOP {
+            let parent = staged.loops()[at as usize].parent.unwrap_or(TOP);
+            if parent == scope {
+                let placed = self.loops[at as usize];
+                return placed.start + placed.rows - 1;
+            }
+
+            at = parent;
+        }
+
+        0
+    }
+
+    fn count(&mut self, staged: &Staged) -> Result<()> {
+        let (tables, calls) = (staged.tables(), staged.calls());
+
+        let mut degree = vec![0u32; tables.len()];
+        for call in calls {
+            degree[call.table as usize] += 1;
+        }
+
+        let mut queue: Vec<u32> = (0..tables.len() as u32)
+            .filter(|&at| degree[at as usize] == 0)
+            .collect();
+
+        self.tables[0].blocks = 1;
+
+        let mut next = 0;
+        while let Some(&at) = queue.get(next) {
+            next += 1;
+
+            let height = &mut self.tables[at as usize];
+            let blocks = height.blocks;
+
+            height.height = match blocks {
+                0 => 0,
+                _ => (blocks * height.block).next_power_of_two(),
+            };
+
+            for index in range(tables[at as usize].calls) {
+                let call = &calls[index];
+                let callee = call.table as usize;
+                let emits = staged.marked(call.owner, call.selector) * u64::from(blocks);
+                let rows = u64::from(caller_rows(tables[callee].protocol));
+                let target = &mut self.tables[callee];
+                let total = u64::from(target.blocks) + emits;
+
+                if total * u64::from(target.block) > u64::from(MAX_ROWS) {
+                    return Err(Error::from(Fault::TableRows).at(call.span));
+                }
+
+                target.blocks = total as u32;
+                self.calls[index].count = emits * rows;
+                degree[callee] -= 1;
+
+                if degree[callee] == 0 {
+                    queue.push(callee as u32);
+                }
+            }
+        }
+
+        match next == tables.len() {
+            true => Ok(()),
+            false => Err(Fault::Form("schedule", "acyclic table calls").into()),
+        }
+    }
+
+    fn rank(&mut self, staged: &Staged) {
+        let mut next = vec![0u64; staged.tables().len()];
+        for (site, call) in self.calls.iter_mut().zip(staged.calls()) {
+            site.first = next[call.table as usize];
+            next[call.table as usize] += site.count;
+        }
+    }
+}
+
+/// Blocks of one table, `block` rows each, padded to `height` rows.
+#[derive(Clone, Copy, Debug, Default)]
+struct Height {
+    block: u32,
+    blocks: u32,
+    height: u32,
+}
+
+/// Rows of one loop, from `start` rows into its scope's block,
+/// `block` per iteration and exit row, and `rows` in all.
+#[derive(Clone, Copy, Debug, Default)]
+struct Placement {
+    start: u32,
+    block: u32,
+    rows: u32,
+}
+
+/// Row of call in its scope's block, and its `count`
+/// ranks from `first` on each service of its callee.
+#[derive(Clone, Copy, Debug, Default)]
+struct Site {
+    row: u32,
+    first: u64,
+    count: u64,
+}
+
+/// Buffers the pass reuses over tables, the innermost loop of each
+/// node and the loops and calls of each scope, grouped by scope.
+struct Scratch {
+    scopes: Vec<u32>,
+    children: Grouped,
+    calls: Grouped,
+}
+
+/// Items grouped by slot, slot `s` holding `order[starts[s]..starts[s + 1]]`.
+#[derive(Default)]
+struct Grouped {
+    starts: Vec<u32>,
+    order: Vec<u32>,
+}
+
+impl Grouped {
+    fn group(&mut self, (start, len): (u32, u32), slots: usize, slot: impl Fn(u32) -> usize) {
+        let items = start..start + len;
+
+        self.starts.clear();
+        self.starts.resize(slots + 1, 0);
+
+        for item in items.clone() {
+            self.starts[slot(item) + 1] += 1;
+        }
+
+        for at in 1..self.starts.len() {
+            self.starts[at] += self.starts[at - 1];
+        }
+
+        self.order.clear();
+        self.order.resize(items.len(), 0);
+
+        for item in items {
+            let at = &mut self.starts[slot(item)];
+
+            self.order[*at as usize] = item;
+            *at += 1;
+        }
+
+        self.starts.copy_within(..slots, 1);
+        self.starts[0] = 0;
+    }
+
+    fn slot(&self, at: usize) -> &[u32] {
+        &self.order[self.starts[at] as usize..self.starts[at + 1] as usize]
+    }
+}
+
+/// Schedule shown as Heka data.
+pub struct Text<'a> {
+    schedule: &'a Schedule,
+    interp: &'a Interpreter,
+}
+
+impl Text<'_> {
+    fn name(&self, f: &mut fmt::Formatter<'_>, var: VarId) -> fmt::Result {
+        let var = self.interp.var(var);
+        let names = &self.interp.forest;
+
+        write!(f, "{}/{}", names.name(var.ns), names.name(var.name))
+    }
+}
+
+impl fmt::Display for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Schedule { staged, timeline } = self.schedule;
+        let (tables, calls) = (staged.tables(), staged.calls());
+
+        for (at, table) in tables.iter().enumerate() {
+            let height = timeline.tables[at];
+
+            f.write_str("[:table ")?;
+            self.name(f, table.var)?;
+            writeln!(f, " {} {} {}]", height.block, height.blocks, height.height)?;
+
+            for placed in &timeline.loops[range(table.loops)] {
+                writeln!(
+                    f,
+                    "[:loop {} {} {}]",
+                    placed.start, placed.block, placed.rows
+                )?;
+            }
+
+            for index in range(table.calls) {
+                let (call, site) = (&calls[index], timeline.calls[index]);
+
+                f.write_str("[:call ")?;
+                self.name(f, tables[call.table as usize].var)?;
+
+                match call.owner {
+                    Some(owner) => write!(f, " {owner}")?,
+                    None => f.write_str(" nil")?,
+                }
+
+                writeln!(f, " {} {} {}]", site.row, site.first, site.count)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Places each table's loops and nodes in one block, counts the
+/// blocks over the call graph, pads heights and ranks every call.
+pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
+    let mut timeline = Timeline {
+        tables: vec![Height::default(); staged.tables().len()],
+        loops: vec![Placement::default(); staged.loops().len()],
+        calls: vec![Site::default(); staged.calls().len()],
+        rows: vec![0; staged.nodes().len()],
+    };
+
+    let mut scratch = Scratch {
+        scopes: vec![TOP; staged.nodes().len()],
+        children: Grouped::default(),
+        calls: Grouped::default(),
+    };
+
+    for (at, table) in staged.tables().iter().enumerate() {
+        timeline.tables[at].block = timeline.place(&staged, table, &mut scratch)?;
+    }
+
+    timeline.count(&staged)?;
+    timeline.rank(&staged);
+
+    Ok(Schedule { staged, timeline })
+}
+
+fn caller_rows(protocol: Protocol) -> u32 {
+    match protocol {
+        Protocol::Args => 1,
+        Protocol::Pair => 2,
+    }
+}
+
+fn bounded(rows: Option<u32>, span: Span) -> Result<u32> {
+    rows.filter(|&rows| rows <= MAX_ROWS)
+        .ok_or_else(|| Error::from(Fault::TableRows).at(span))
+}

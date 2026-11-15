@@ -11,7 +11,7 @@ use crate::syntax::forest::{Datum, Forest, Kind};
 use crate::syntax::reader;
 
 use crate::eval::builtins;
-use crate::eval::check::EffectKind;
+use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::data;
 use crate::eval::fault;
 use crate::eval::term::{Arg, Op, Phase, Scalar, Seed, SeedKind, TermId};
@@ -45,9 +45,8 @@ const SEEDS: [SeedKind; 7] = [
 ];
 
 const EFFECTS: [EffectKind; 2] = [EffectKind::Assert, EffectKind::Publish];
-
+const PROTOCOLS: [Protocol; 2] = [Protocol::Args, Protocol::Pair];
 const PHASES: [Phase; 3] = [Phase::Static, Phase::Fixed, Phase::Witness];
-
 const TOWERS: [Tower; 5] = [Tower::B8, Tower::B16, Tower::B32, Tower::B64, Tower::B128];
 
 const WIDTHS: [u8; 5] = [1, 8, 16, 32, 64];
@@ -116,9 +115,10 @@ impl Text<'_> {
 
         writeln!(
             f,
-            "[:table {}/{}]",
+            "[:table {}/{} :{}]",
             names.name(var.ns),
-            names.name(var.name)
+            names.name(var.name),
+            protocol_word(table.protocol)
         )?;
 
         for at in range(table.nodes) {
@@ -133,6 +133,8 @@ impl Text<'_> {
             write!(f, "[:call {} ", call.table)?;
             self.operands(f, call.args)?;
             write!(f, " [{} {}] ", call.results.0, call.results.1)?;
+            optional(f, call.owner)?;
+            f.write_char(' ')?;
             rows(f, call.selector)?;
             f.write_char(' ')?;
             self.span(f, call.span)?;
@@ -187,11 +189,7 @@ impl Text<'_> {
 
         write!(f, "[:loop [{} {}] ", looped.nodes.0, looped.nodes.1)?;
 
-        match looped.parent {
-            Some(parent) => write!(f, "{parent}")?,
-            None => f.write_str("nil")?,
-        }
-
+        optional(f, looped.parent)?;
         f.write_char(' ')?;
         rows(f, looped.rows)?;
         write!(f, " {} {} ", looped.trip, looped.runs)?;
@@ -403,8 +401,14 @@ impl<'a> Reading<'a> {
     }
 
     fn table(&mut self, form: Datum) -> Result<(), Diagnostic> {
-        let [_, var] = self.tuple(form)?;
+        let [_, var, protocol] = self.tuple(form)?;
         let var = self.var(var)?;
+        let word = self.keyword(protocol)?;
+
+        let protocol = PROTOCOLS
+            .into_iter()
+            .find(|&protocol| protocol_word(protocol) == word)
+            .ok_or_else(|| self.expected(protocol, "`:args` or `:pair`"))?;
 
         self.close();
 
@@ -412,6 +416,7 @@ impl<'a> Reading<'a> {
 
         self.table = Some(Table {
             var,
+            protocol,
             nodes: (staged.nodes.len() as u32, 0),
             loops: (staged.loops.len() as u32, 0),
             calls: (staged.calls.len() as u32, 0),
@@ -460,15 +465,7 @@ impl<'a> Reading<'a> {
             exit,
         ] = self.tuple(form)?;
 
-        let parent = match self.forest.kind(parent) {
-            Kind::Nil => None,
-            _ => {
-                let first = self.table.map_or(0, |table| table.loops.0 as usize);
-                let loops = first..self.staged.loops.len();
-
-                Some(self.index_in(parent, loops, "loop of its table read before it")?)
-            }
-        };
+        let parent = self.table_loop(parent, "loop of its table read before it")?;
 
         let first_state = self.staged.states.len() as u32;
 
@@ -516,12 +513,13 @@ impl<'a> Reading<'a> {
     fn call(&mut self, form: Datum) -> Result<(), Diagnostic> {
         self.within(form)?;
 
-        let [_, table, args, results, selector, span] = self.tuple(form)?;
+        let [_, table, args, results, owner, selector, span] = self.tuple(form)?;
 
         let call = Call {
             table: self.forward_ref(table, |staged| staged.tables.len())?,
             args: self.operands(args)?,
             results: self.node_run(results)?,
+            owner: self.table_loop(owner, "loop of its table")?,
             selector: self.rows(selector)?,
             span: self.span(span)?,
         };
@@ -849,6 +847,18 @@ impl<'a> Reading<'a> {
         self.table.map_or(0, |table| table.nodes.0 as usize)..self.staged.nodes.len()
     }
 
+    fn table_loop(&self, datum: Datum, what: &str) -> Result<Option<u32>, Diagnostic> {
+        match self.forest.kind(datum) {
+            Kind::Nil => Ok(None),
+            _ => {
+                let first = self.table.map_or(0, |table| table.loops.0 as usize);
+
+                self.index_in(datum, first..self.staged.loops.len(), what)
+                    .map(Some)
+            }
+        }
+    }
+
     fn node_run(&self, datum: Datum) -> Result<(u32, u32), Diagnostic> {
         let [first, count] = self.tuple(datum)?;
         let (first, count) = (self.index(first)?, self.index(count)?);
@@ -1010,6 +1020,13 @@ fn rows(f: &mut fmt::Formatter<'_>, rows: Rows) -> fmt::Result {
     }
 }
 
+fn optional(f: &mut fmt::Formatter<'_>, index: Option<u32>) -> fmt::Result {
+    match index {
+        Some(index) => write!(f, "{index}"),
+        None => f.write_str("nil"),
+    }
+}
+
 fn stored(
     f: &mut fmt::Formatter<'_>,
     store: &Store,
@@ -1075,5 +1092,12 @@ fn effect_word(kind: EffectKind) -> &'static str {
     match kind {
         EffectKind::Assert => "assert",
         EffectKind::Publish => "publish",
+    }
+}
+
+fn protocol_word(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Args => "args",
+        Protocol::Pair => "pair",
     }
 }

@@ -14,7 +14,7 @@ use std::ops::Range;
 use crate::diag::Diagnostic;
 use crate::source::{SourceMap, Span};
 
-use super::check::{Checked, EffectKind};
+use super::check::{Checked, EffectKind, Protocol};
 use super::fault::{Error, Fault, Result};
 use super::term::{Arg, Op, Phase, Scalar, Seed};
 use super::value::{Field, Static, Word};
@@ -64,18 +64,61 @@ impl Staged {
     ) -> core::result::Result<Self, Diagnostic> {
         text::read(interp, sources, text)
     }
+
+    pub(super) fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub(super) fn args(&self) -> &[Arg] {
+        &self.args
+    }
+
+    pub(super) fn tables(&self) -> &[Table] {
+        &self.tables
+    }
+
+    pub(super) fn loops(&self) -> &[Loop] {
+        &self.loops
+    }
+
+    pub(super) fn states(&self) -> &[State] {
+        &self.states
+    }
+
+    pub(super) fn calls(&self) -> &[Call] {
+        &self.calls
+    }
+
+    /// Counts the rows of loop `owner` that `rows` marks over all
+    /// its runs, or the one row of table top where `owner` is none.
+    pub(super) fn marked(&self, owner: Option<u32>, rows: Rows) -> u64 {
+        match (rows, owner) {
+            (Rows::Never, _) => 0,
+            (Rows::Every, None) => 1,
+            (Rows::Every, Some(at)) => {
+                let looped = &self.loops[at as usize];
+
+                u64::from(looped.runs) * (u64::from(looped.trip) + 1)
+            }
+            (Rows::Marked(column), _) => {
+                let column = &self.columns[column as usize];
+
+                column.shape.ones(&self.store, column.ty, &self.runs)
+            }
+        }
+    }
 }
 
 /// Node of staged table. Most come from terms of the check, and staging
 /// adds one per fixed column each loop reads and value it carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Node {
-    op: Op,
-    ty: Scalar,
-    phase: Phase,
-    span: Span,
-    seed: Seed,
-    args: (u32, u32),
+pub(super) struct Node {
+    pub(super) op: Op,
+    pub(super) ty: Scalar,
+    pub(super) phase: Phase,
+    pub(super) span: Span,
+    pub(super) seed: Seed,
+    pub(super) args: (u32, u32),
 }
 
 /// Static operand of node.
@@ -93,36 +136,37 @@ enum Constant {
 
 /// Table, the circuit's or table function's, named by the var that holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Table {
-    var: VarId,
-    nodes: (u32, u32),
-    loops: (u32, u32),
-    calls: (u32, u32),
-    effects: (u32, u32),
+pub(super) struct Table {
+    pub(super) var: VarId,
+    pub(super) protocol: Protocol,
+    pub(super) nodes: (u32, u32),
+    pub(super) loops: (u32, u32),
+    pub(super) calls: (u32, u32),
+    pub(super) effects: (u32, u32),
 }
 
 /// Loop over rows. Each of its `runs` takes `trip` rows then
 /// one exit row, and each loop in another's body runs on the
 /// rows of its `parent` that `rows` marks, one run per row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Loop {
-    span: Span,
-    nodes: (u32, u32),
-    parent: Option<u32>,
-    rows: Rows,
-    trip: u32,
-    runs: u32,
-    states: (u32, u32),
-    paths: (u32, u32),
-    exit: (u32, u32),
+pub(super) struct Loop {
+    pub(super) span: Span,
+    pub(super) nodes: (u32, u32),
+    pub(super) parent: Option<u32>,
+    pub(super) rows: Rows,
+    pub(super) trip: u32,
+    pub(super) runs: u32,
+    pub(super) states: (u32, u32),
+    pub(super) paths: (u32, u32),
+    pub(super) exit: (u32, u32),
 }
 
 /// Witness value the loop carries from row to row. Its start is read
 /// on the rows of the loop's parent, or once where the loop has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct State {
-    node: u32,
-    start: Arg,
+pub(super) struct State {
+    pub(super) node: u32,
+    pub(super) start: Arg,
 }
 
 /// `recur` of the loop, which passes one value per state of the loop.
@@ -141,14 +185,16 @@ struct Column {
     shape: Shape,
 }
 
-/// Call of the table `table`, whose results are consecutive nodes.
+/// Call of the table `table` on the rows of loop `owner`,
+/// or at table top, whose results are consecutive nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Call {
-    table: u32,
-    args: (u32, u32),
-    results: (u32, u32),
-    selector: Rows,
-    span: Span,
+pub(super) struct Call {
+    pub(super) table: u32,
+    pub(super) args: (u32, u32),
+    pub(super) results: (u32, u32),
+    pub(super) owner: Option<u32>,
+    pub(super) selector: Rows,
+    pub(super) span: Span,
 }
 
 /// Assertion or publish.
@@ -162,7 +208,7 @@ struct Effect {
 
 /// The rows of its loop each path, call or effect runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rows {
+pub(super) enum Rows {
     /// Every row.
     Every,
 
@@ -318,6 +364,6 @@ pub(crate) fn stage(interp: &mut Interpreter, checked: &Checked) -> Result<Stage
     build::build(checked, &plan, &kept, &wants, slice)
 }
 
-fn range((start, len): (u32, u32)) -> Range<usize> {
+pub(super) fn range((start, len): (u32, u32)) -> Range<usize> {
     start as usize..(start + len) as usize
 }
