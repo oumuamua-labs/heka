@@ -18,7 +18,7 @@ const MANIFEST: &str =
 const FIB_RECORDS: &str = "[:consts [(as u32 0) (as u32 1)]]\n\
                            [:column bit 0 (cadence 1 10 0 [1])]\n\
                            [:column bit 0 (sparse [10] [1])]\n\
-                           [:table examples.fib/fib]\n\
+                           [:table examples.fib/fib :args]\n\
                            [0 state u32 :witness [] [0 251 252] [:state a [0 251 252]]]\n\
                            [1 state u32 :witness [] [0 261 262] [:state b [0 261 262]]]\n\
                            [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
@@ -243,5 +243,21 @@ fn ir_prints_checked_fib_loops() {
     assert!(
         text.ends_with("/hk/examples/fib.hk:9:9\n  exit u32\n"),
         "{text}"
+    );
+}
+
+#[test]
+fn ir_prints_fib_schedule() {
+    let dir = fib_project();
+
+    let output = hkc(
+        &dir,
+        &["ir", "--pass", "schedule", "examples.fib/fib", "10"],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "[:table examples.fib/fib 11 1 16]\n[:loop 0 1 11]\n"
     );
 }
