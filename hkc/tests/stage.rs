@@ -34,7 +34,7 @@ const FIB_STAGED: &str = "[:files [\"fib.hk\"]]\n\
                           [:consts [(as u32 0) (as u32 1)]]\n\
                           [:column bit 0 (cadence 1 10 0 [1])]\n\
                           [:column bit 0 (sparse [10] [1])]\n\
-                          [:table examples.fib/fib]\n\
+                          [:table examples.fib/fib :args]\n\
                           [0 state u32 :witness [] [0 251 252] [:state a [0 251 252]]]\n\
                           [1 state u32 :witness [] [0 261 262] [:state b [0 261 262]]]\n\
                           [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
@@ -233,7 +233,8 @@ fn merkle_root_stages_compress_once_with_one_call_per_level() {
         .collect();
 
     assert_eq!(
-        text.matches("[:table chiplets.blake3/compress]").count(),
+        text.matches("[:table chiplets.blake3/compress :args]")
+            .count(),
         1,
         "{text}"
     );
@@ -634,4 +635,21 @@ fn fixed_assertion_is_decided_only_where_its_guards_hold() {
     );
 
     assert!(text.starts_with("[:files "), "{text}");
+}
+
+#[test]
+fn zero_result_call_from_table_function_reads_back() {
+    let mut session = Session::new(&[]);
+    session.load(
+        "test.hk",
+        "(defn ^:table g [^u32 x ^u32 y] (assert (= x y)) nil)\n\
+         (defn ^:table f [^u32 x] (g x (+% x 1)) (+% x 2))\n\
+         (defcircuit c [^:secret ^u32 x] (publish (f x)))",
+    );
+
+    let text = session.stage("c", &[]);
+
+    assert!(text.contains(" 0] nil :every "), "{text}");
+
+    session.reads_back("c", &[]);
 }
