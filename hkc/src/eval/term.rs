@@ -48,7 +48,7 @@ impl TermId {
 
 /// The type of a term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Scalar {
+pub enum Scalar {
     /// A word of this width, a bit at width 1.
     Word(u8),
 
@@ -69,7 +69,7 @@ pub(crate) struct Term {
 
 /// What a term computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Op {
+pub enum Op {
     /// A parameter before its type made it a value of terms.
     Placeholder,
 

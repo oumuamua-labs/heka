@@ -367,7 +367,7 @@ impl Word {
 
 /// The fields of the binary tower, by their degree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Tower {
+pub enum Tower {
     /// GF(2^8), hekate-math's `Block8`.
     B8,
 
@@ -385,7 +385,7 @@ pub(crate) enum Tower {
 }
 
 impl Tower {
-    pub(crate) fn bits(self) -> u32 {
+    pub fn bits(self) -> u32 {
         match self {
             Self::B8 => 8,
             Self::B16 => 16,

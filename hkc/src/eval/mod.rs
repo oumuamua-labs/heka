@@ -11,11 +11,11 @@ mod machine;
 mod types;
 
 pub mod check;
+pub mod prim;
 pub mod schedule;
 pub mod stage;
+pub mod term;
 pub mod value;
-
-pub(crate) mod term;
 
 use std::collections::HashMap;
 
