@@ -1,0 +1,1554 @@
+// SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+// SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::collections::BTreeSet;
+
+use hekate_core::trace::{ColumnType, TraceBuilder};
+use hekate_math::{
+    Bit, Block8, Block16, Block32, Block64, Block128, Block256, Flat, HardwareField, TowerField,
+};
+use hekate_program::circuit::Circuit;
+use hekate_program::constraint::builder::{ConstraintSystem, Expr};
+use hekate_program::{ProgramInstance, ProgramWitness};
+use hekate_scribble::{MutationKind, ScribbleConfig, assert_all_caught};
+use hkc::eval::prim::{
+    Backend, Build, Cell, Entry, Faces, Input, Need, Operand, Out, Refusal, Schoolbook, entry,
+};
+use hkc::eval::term::{Op, Scalar};
+use hkc::eval::value::Tower;
+use hkc::eval::{Interpreter, Limits};
+use hkc::source::{FileId, SourceMap};
+
+type F = Block256;
+
+const DRAWS: usize = 6;
+
+const WIDTHS: [u8; 9] = [1, 2, 7, 8, 31, 32, 33, 63, 64];
+
+const TOWERS: [Tower; 5] = [Tower::B8, Tower::B16, Tower::B32, Tower::B64, Tower::B128];
+
+const CELL_MUTATIONS: [MutationKind; 6] = [
+    MutationKind::BitFlip,
+    MutationKind::OutOfBounds,
+    MutationKind::FlipSelector,
+    MutationKind::ColumnUniformWrite,
+    MutationKind::RowSegmentZero,
+    MutationKind::MonotonicReplace,
+];
+
+const WORD_BINARY: [&str; 19] = [
+    "+%", "+", "-%", "-", "*", "*%", "<", ">", "<=", ">=", "max", "min", "=", "and", "or", "xor",
+    "bit-and", "bit-or", "bit-xor",
+];
+
+const FIELD_BINARY: [&str; 10] = ["+", "-", "+%", "-%", "xor", "bit-xor", "*", "*%", "/", "="];
+
+const AMOUNTS: [&str; 6] = [
+    "shl",
+    "shr",
+    "bit-shift-left",
+    "bit-shift-right",
+    "rotl",
+    "rotr",
+];
+
+const COVERED: &str = "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y ^:secret ^gf64 f \
+                       ^:secret ^gf64 g ^:secret ^bit p ^:secret ^bit q]\n\
+                       (publish [(+% x y) (+ x y) (inc x) (-% x y) (- x y) (dec x) (-% x) (- x)\n\
+                       (* x y) (*% x y) (< x y) (> x y) (<= x y) (>= x y) (max x y) (min x y)\n\
+                       (= x y) (not= x y) (and p q) (or p q) (xor p q) (not p) (bit-and x y)\n\
+                       (bit-or x y) (bit-xor x y) (xor x y) (not x) (shl x 3) (shr x 3)\n\
+                       (bit-shift-left x 3) (bit-shift-right x 3) (rotl x 3) (rotr x 3) (bit x 3)\n\
+                       (slice x 3 9) (as u64 x) (as gf64 p) (if p x y) (+ f g) (- f g) (+% f g)\n\
+                       (xor f g) (* f g) (*% f g) (/ f g) (inv f) (= f g) (as gf128 f) (bit f 3)\n\
+                       (slice f 0 8) (inc f) (dec f) (* f p) (+ p f) (= f p) (/ f p)\n\
+                       (if q f p)]))";
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+
+        z ^ (z >> 31)
+    }
+
+    fn value(&mut self, width: u32) -> u128 {
+        let wide = (u128::from(self.next()) << 64) | u128::from(self.next());
+
+        match self.next() % 8 {
+            0 => 0,
+            1 => mask(width),
+            2 => 1 & mask(width),
+            _ => wide & mask(width),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Draw {
+    value: u128,
+    width: u8,
+    constant: bool,
+}
+
+struct Case {
+    entry: Entry,
+    operands: Vec<Scalar>,
+    result: Scalar,
+    draws: Vec<Draw>,
+    expected: Option<u128>,
+}
+
+struct Session {
+    interp: Interpreter,
+    sources: SourceMap,
+    files: usize,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            interp: Interpreter::new(Limits::default()).unwrap(),
+            sources: SourceMap::default(),
+            files: 0,
+        }
+    }
+
+    fn eval(&mut self, text: &str) -> Option<u128> {
+        let file = self.source(text);
+
+        let Ok(value) = self.interp.load(&self.sources, file) else {
+            let (_, operands) = text[1..text.len() - 1].split_once(' ').unwrap();
+            let file = self.source(&format!("[{operands}]"));
+
+            assert!(self.interp.load(&self.sources, file).is_ok(), "{text}");
+
+            return None;
+        };
+
+        let printed = self.interp.print(&value).unwrap();
+
+        Some(parse(&printed))
+    }
+
+    fn source(&mut self, text: &str) -> FileId {
+        self.files += 1;
+
+        let name = format!("case{}.hk", self.files);
+
+        self.sources.load(&name, text.as_bytes().to_vec()).unwrap()
+    }
+
+    fn binary(&mut self, name: &'static str, ty: Scalar, x: u128, y: u128) -> Case {
+        let result = match name {
+            "<" | ">" | "<=" | ">=" | "=" => Scalar::Word(1),
+            _ => ty,
+        };
+
+        Case {
+            entry: lookup(Op::Prim(name), result, &[Input::Term(ty), Input::Term(ty)]),
+            operands: vec![ty, ty],
+            result,
+            draws: vec![term(ty, x), term(ty, y)],
+            expected: self.eval(&format!("({name} {} {})", literal(ty, x), literal(ty, y))),
+        }
+    }
+
+    fn constant(&mut self, name: &'static str, ty: Scalar, x: u128, c: u128) -> Case {
+        let (input, c, text) = match name {
+            "inc" | "dec" => (Input::Int(1), 1, format!("({name} {})", literal(ty, x))),
+            _ => (
+                Input::Constant(ty),
+                c,
+                format!("({name} {} {})", literal(ty, x), literal(ty, c)),
+            ),
+        };
+
+        let result = match name {
+            "<" => Scalar::Word(1),
+            _ => ty,
+        };
+
+        let constant = Draw {
+            value: c,
+            width: width(ty),
+            constant: true,
+        };
+
+        Case {
+            entry: lookup(Op::Prim(name), result, &[Input::Term(ty), input]),
+            operands: vec![ty, ty],
+            result,
+            draws: vec![term(ty, x), constant],
+            expected: self.eval(&text),
+        }
+    }
+
+    fn unary(&mut self, name: &'static str, ty: Scalar, x: u128) -> Case {
+        Case {
+            entry: lookup(Op::Prim(name), ty, &[Input::Term(ty)]),
+            operands: vec![ty],
+            result: ty,
+            draws: vec![term(ty, x)],
+            expected: self.eval(&format!("({name} {})", literal(ty, x))),
+        }
+    }
+
+    fn amount(&mut self, name: &'static str, ty: Scalar, x: u128, by: u128) -> Case {
+        Case {
+            entry: lookup(Op::Prim(name), ty, &[Input::Term(ty), Input::Int(by)]),
+            operands: vec![ty],
+            result: ty,
+            draws: vec![term(ty, x)],
+            expected: self.eval(&format!("({name} {} {by})", literal(ty, x))),
+        }
+    }
+
+    fn bit(&mut self, ty: Scalar, x: u128, at: u128) -> Case {
+        let result = Scalar::Word(1);
+
+        Case {
+            entry: lookup(Op::Prim("bit"), result, &[Input::Term(ty), Input::Int(at)]),
+            operands: vec![ty],
+            result,
+            draws: vec![term(ty, x)],
+            expected: self.eval(&format!("(bit {} {at})", literal(ty, x))),
+        }
+    }
+
+    fn slice(&mut self, pieces: &[(Scalar, u128)], from: u128, to: u128, result: Scalar) -> Case {
+        let leaves: Vec<String> = pieces.iter().map(|&(ty, x)| literal(ty, x)).collect();
+
+        let whole = match leaves.as_slice() {
+            [leaf] => leaf.clone(),
+            _ => format!("[{}]", leaves.join(" ")),
+        };
+
+        let text = match result {
+            Scalar::Field(_) => format!("(as {} {whole})", type_text(result)),
+            _ => format!("(slice {whole} {from} {to})"),
+        };
+
+        let mut inputs: Vec<Input> = pieces.iter().map(|&(ty, _)| Input::Term(ty)).collect();
+        inputs.extend([Input::Int(from), Input::Int(to)]);
+
+        Case {
+            entry: lookup(Op::Prim("slice"), result, &inputs),
+            operands: pieces.iter().map(|&(ty, _)| ty).collect(),
+            result,
+            draws: pieces.iter().map(|&(ty, x)| term(ty, x)).collect(),
+            expected: self.eval(&text),
+        }
+    }
+
+    fn widen(&mut self, from: Scalar, to: Scalar, x: u128) -> Case {
+        Case {
+            entry: lookup(Op::Prim("as"), to, &[Input::Term(from)]),
+            operands: vec![from],
+            result: to,
+            draws: vec![term(from, x)],
+            expected: self.eval(&format!("(as {} {})", type_text(to), literal(from, x))),
+        }
+    }
+
+    fn select(&mut self, ty: Scalar, c: u128, x: u128, y: u128) -> Case {
+        let bit = Scalar::Word(1);
+        let inputs = [Input::Term(bit), Input::Term(ty), Input::Term(ty)];
+
+        let text = format!(
+            "(if {} {} {})",
+            literal(bit, c),
+            literal(ty, x),
+            literal(ty, y)
+        );
+
+        Case {
+            entry: lookup(Op::Select, ty, &inputs),
+            operands: vec![bit, ty, ty],
+            result: ty,
+            draws: vec![term(bit, c), term(ty, x), term(ty, y)],
+            expected: self.eval(&text),
+        }
+    }
+
+    fn int_arm(&mut self, ty: Scalar, c: u128, x: u128, k: u128) -> Case {
+        let bit = Scalar::Word(1);
+        let inputs = [Input::Term(bit), Input::Term(ty), Input::Int(k)];
+        let text = format!("(if {} {} {k})", literal(bit, c), literal(ty, x));
+
+        let constant = Draw {
+            value: k,
+            width: width(ty),
+            constant: true,
+        };
+
+        Case {
+            entry: lookup(Op::Select, ty, &inputs),
+            operands: vec![bit, ty, ty],
+            result: ty,
+            draws: vec![term(bit, c), term(ty, x), constant],
+            expected: self.eval(&text),
+        }
+    }
+
+    fn mixed(
+        &mut self,
+        name: &'static str,
+        ty: Scalar,
+        x: (Scalar, u128),
+        y: (Scalar, u128),
+    ) -> Case {
+        let result = match name {
+            "=" => Scalar::Word(1),
+            _ => ty,
+        };
+
+        let text = format!("({name} {} {})", literal(x.0, x.1), literal(y.0, y.1));
+
+        Case {
+            entry: lookup(
+                Op::Prim(name),
+                result,
+                &[Input::Term(x.0), Input::Term(y.0)],
+            ),
+            operands: vec![x.0, y.0],
+            result,
+            draws: vec![term(x.0, x.1), term(y.0, y.1)],
+            expected: self.eval(&text),
+        }
+    }
+
+    fn arms(&mut self, ty: Scalar, c: u128, x: (Scalar, u128), y: (Scalar, u128)) -> Case {
+        let bit = Scalar::Word(1);
+        let inputs = [Input::Term(bit), Input::Term(x.0), Input::Term(y.0)];
+
+        let text = format!(
+            "(if {} {} {})",
+            literal(bit, c),
+            literal(x.0, x.1),
+            literal(y.0, y.1)
+        );
+
+        Case {
+            entry: lookup(Op::Select, ty, &inputs),
+            operands: vec![bit, x.0, y.0],
+            result: ty,
+            draws: vec![term(bit, c), term(x.0, x.1), term(y.0, y.1)],
+            expected: self.eval(&text),
+        }
+    }
+}
+
+struct Quiet<'a>(Build<'a, F>);
+
+impl<'a> Backend for Quiet<'a> {
+    type Expr = Expr<'a, F>;
+
+    fn constant(&mut self, coordinates: u128) -> Self::Expr {
+        self.0.constant(coordinates)
+    }
+
+    fn add(&mut self, x: Self::Expr, y: Self::Expr) -> Self::Expr {
+        self.0.add(x, y)
+    }
+
+    fn mul(&mut self, x: Self::Expr, y: Self::Expr) -> Self::Expr {
+        self.0.mul(x, y)
+    }
+
+    fn scale(&mut self, coordinates: u128, x: Self::Expr) -> Self::Expr {
+        self.0.scale(coordinates, x)
+    }
+
+    fn sum(&mut self, terms: &[Self::Expr]) -> Self::Expr {
+        self.0.sum(terms)
+    }
+
+    fn carry_out(&mut self, x: Self::Expr, y: Self::Expr, carry: Option<Self::Expr>) -> Self::Expr {
+        self.0.carry_out(x, y, carry)
+    }
+
+    fn borrow_out(
+        &mut self,
+        x: Self::Expr,
+        y: Self::Expr,
+        borrow: Option<Self::Expr>,
+    ) -> Self::Expr {
+        self.0.borrow_out(x, y, borrow)
+    }
+
+    fn schoolbook_mul(
+        &mut self,
+        _: &[Self::Expr],
+        _: &[Self::Expr],
+        _: &[Self::Expr],
+        _: Schoolbook<'_, Self::Expr>,
+    ) {
+    }
+
+    fn constrain(&mut self, _: &'static str, _: Self::Expr) {}
+}
+
+fn lookup(op: Op, ty: Scalar, inputs: &[Input]) -> Entry {
+    entry(op, ty, inputs).unwrap_or_else(|| panic!("{op:?} {ty:?} {inputs:?}"))
+}
+
+fn width(ty: Scalar) -> u8 {
+    match ty {
+        Scalar::Word(width) => width,
+        Scalar::Field(tower) => tower.bits() as u8,
+        Scalar::Int(_) => unreachable!(),
+    }
+}
+
+fn mask(width: u32) -> u128 {
+    match width {
+        128.. => u128::MAX,
+        _ => (1 << width) - 1,
+    }
+}
+
+fn term(ty: Scalar, value: u128) -> Draw {
+    Draw {
+        value,
+        width: width(ty),
+        constant: false,
+    }
+}
+
+fn type_text(ty: Scalar) -> String {
+    match ty {
+        Scalar::Word(1) => String::from("bit"),
+        Scalar::Word(width @ (8 | 16 | 32 | 64)) => format!("u{width}"),
+        Scalar::Word(width) => format!("(u {width})"),
+        Scalar::Field(tower) => format!("gf{}", tower.bits()),
+        Scalar::Int(_) => unreachable!(),
+    }
+}
+
+fn literal(ty: Scalar, value: u128) -> String {
+    format!("(as {} {value})", type_text(ty))
+}
+
+fn parse(printed: &str) -> u128 {
+    match printed {
+        "true" => 1,
+        "false" => 0,
+        _ => {
+            let number = printed
+                .trim_end_matches(')')
+                .rsplit(' ')
+                .next()
+                .unwrap()
+                .replace('_', "");
+
+            match number.strip_prefix("0x") {
+                Some(hex) => u128::from_str_radix(hex, 16).unwrap(),
+                None => number.parse().unwrap(),
+            }
+        }
+    }
+}
+
+fn column<'a>(cs: &'a ConstraintSystem<F>, row: &mut Vec<Flat<F>>, value: u128) -> Expr<'a, F> {
+    row.push(F::from(value).to_hardware());
+
+    cs.col(row.len() - 1)
+}
+
+fn build<'a, B: Backend<Expr = Expr<'a, F>>>(
+    cs: &'a ConstraintSystem<F>,
+    backend: &mut B,
+    case: &Case,
+    groups: &[u128],
+    row: &mut Vec<Flat<F>>,
+    cells: &mut Vec<(usize, u128)>,
+) -> Out<Expr<'a, F>> {
+    let mut bits: Vec<Vec<Expr<'a, F>>> = Vec::new();
+    let mut words = Vec::new();
+
+    for draw in &case.draws {
+        let values: Vec<u128> = (0..draw.width).map(|k| (draw.value >> k) & 1).collect();
+
+        match draw.constant {
+            true => {
+                bits.push(values.iter().map(|&bit| backend.constant(bit)).collect());
+                words.push(backend.constant(draw.value));
+            }
+            false => {
+                bits.push(values.iter().map(|&bit| column(cs, row, bit)).collect());
+                words.push(column(cs, row, draw.value));
+            }
+        }
+    }
+
+    let need = case.entry.gives();
+
+    let faces: Vec<Faces<'_, Expr<'a, F>>> = bits
+        .iter()
+        .zip(&words)
+        .enumerate()
+        .map(|(at, (bits, &word))| {
+            let read = case.entry.reads(at, need);
+
+            Faces {
+                word: read.word.then_some(word),
+                bits: match read.bits {
+                    true => bits.as_slice(),
+                    false => &[],
+                },
+            }
+        })
+        .collect();
+
+    let mut exprs = Vec::new();
+    for (group, &value) in case.entry.cells().zip(groups) {
+        match group {
+            Cell::Bits(width) => {
+                for k in 0..width {
+                    let bit = (value >> k) & 1;
+
+                    cells.push((row.len(), bit));
+                    exprs.push(column(cs, row, bit));
+                }
+            }
+            Cell::Field(_) => {
+                cells.push((row.len(), value));
+                exprs.push(column(cs, row, value));
+            }
+        }
+    }
+
+    let mut out = Out::default();
+
+    case.entry
+        .constrain(backend, "prim", &faces, &exprs, need, &mut out)
+        .unwrap();
+
+    out
+}
+
+fn fill(case: &Case) -> (Vec<u128>, u128) {
+    let operands: Vec<Operand> = case
+        .draws
+        .iter()
+        .map(|draw| Operand {
+            value: draw.value,
+            width: draw.width,
+        })
+        .collect();
+
+    let mut groups = vec![0u128; case.entry.cells().count()];
+    let result = case.entry.fill(&operands, &mut groups);
+
+    (groups, result)
+}
+
+fn agree(case: &Case, mutate: bool) {
+    let (groups, result) = fill(case);
+    let (entry, draws) = (&case.entry, &case.draws);
+
+    let cs = ConstraintSystem::<F>::new();
+    let mut row = Vec::new();
+    let mut cells = Vec::new();
+
+    let roots = {
+        let mut backend = Build::new(&cs);
+        let out = build(&cs, &mut backend, case, &groups, &mut row, &mut cells);
+        let roots = cs.num_roots();
+
+        cs.constrain(out.word.unwrap());
+
+        for &bit in &out.bits {
+            cs.constrain(bit);
+        }
+
+        roots
+    };
+
+    let ast = cs.build();
+    let zero = F::ZERO.to_hardware();
+    let evals = ast.evaluate(&row, &row);
+    let holds = evals[..roots].iter().all(|eval| *eval == zero);
+
+    let Some(expected) = case.expected else {
+        assert!(!holds, "{entry:?} {draws:?}");
+
+        return;
+    };
+
+    assert!(holds, "{entry:?} {draws:?}");
+    assert_eq!(result, expected, "{entry:?} {draws:?}");
+    assert_eq!(
+        evals[roots],
+        F::from(expected).to_hardware(),
+        "{entry:?} {draws:?}"
+    );
+
+    for (k, eval) in evals[roots + 1..].iter().enumerate() {
+        assert_eq!(
+            *eval,
+            F::from((expected >> k) & 1).to_hardware(),
+            "{entry:?} {draws:?} bit {k}"
+        );
+    }
+
+    if !mutate {
+        return;
+    }
+
+    for &(at, value) in &cells {
+        let kept = row[at];
+
+        row[at] = F::from(value ^ 1).to_hardware();
+
+        let broken = ast.evaluate(&row, &row)[..roots]
+            .iter()
+            .any(|eval| *eval != zero);
+
+        row[at] = kept;
+
+        assert!(broken, "{entry:?} {draws:?} cell {at}");
+    }
+}
+
+fn degrees(case: &Case) {
+    let (groups, _) = fill(case);
+    let entry = &case.entry;
+
+    let operands: Vec<u32> = case
+        .draws
+        .iter()
+        .map(|draw| u32::from(!draw.constant))
+        .collect();
+
+    let declared = entry.degree(&operands).unwrap();
+
+    let constraints = {
+        let cs = ConstraintSystem::<F>::new();
+
+        {
+            let mut backend = Build::new(&cs);
+
+            build(
+                &cs,
+                &mut backend,
+                case,
+                &groups,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+        }
+
+        cs.build().max_degree() as u32
+    };
+
+    let result = {
+        let cs = ConstraintSystem::<F>::new();
+
+        {
+            let mut quiet = Quiet(Build::new(&cs));
+            let out = build(
+                &cs,
+                &mut quiet,
+                case,
+                &groups,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+
+            cs.constrain(out.word.unwrap());
+
+            for &bit in &out.bits {
+                cs.constrain(bit);
+            }
+        }
+
+        cs.build().max_degree() as u32
+    };
+
+    assert_eq!(constraints, declared.constraints, "{entry:?}");
+    assert!(
+        result == declared.result || result == 0,
+        "{entry:?} {result}"
+    );
+}
+
+fn rows(rng: &mut Rng, bits: u32, mut draw: impl FnMut(&mut Rng, u32) -> Case) -> Vec<Case> {
+    (0..16)
+        .map(|_| {
+            (0..=bits)
+                .map(|shift| draw(rng, shift))
+                .find(|case| case.expected.is_some())
+                .unwrap_or_else(|| panic!("no accepted draw"))
+        })
+        .collect()
+}
+
+fn scribble(rows: &[Case]) {
+    let (entry, types, result_ty) = (rows[0].entry, &rows[0].operands, rows[0].result);
+
+    let mut cx = Circuit::<F>::new("prim", 16).unwrap();
+    let mut layout = Vec::new();
+    let mut mutated = Vec::new();
+    let mut faces_at = Vec::new();
+    let mut spares = Vec::new();
+
+    for &ty in types {
+        let storage = operand_storage(ty);
+
+        layout.push(storage);
+
+        match storage {
+            ColumnType::B128 => {
+                let column = cx.column(storage);
+
+                faces_at.push((Vec::new(), column.index()));
+            }
+            _ => {
+                let packed = cx.expand_bits(1, storage);
+                let word = cx.reuse_pass_through(&packed);
+                let bits = packed.bits(0);
+
+                let at = (0..usize::from(width(ty)))
+                    .map(|k| bits.at(k).index())
+                    .collect();
+
+                faces_at.push((at, word.at(0).index()));
+
+                let spare: Vec<(usize, usize)> = (usize::from(width(ty))..bits.len())
+                    .map(|k| (k, bits.at(k).index()))
+                    .collect();
+
+                spares.push(spare);
+            }
+        }
+    }
+
+    let mut cells_at = Vec::new();
+    for group in entry.cells() {
+        match group {
+            Cell::Bits(width) => {
+                let columns = cx.columns(usize::from(width), ColumnType::Bit);
+
+                for k in 0..usize::from(width) {
+                    mutated.push(layout.len());
+                    cells_at.push((columns.at(k).index(), layout.len(), ColumnType::Bit));
+                    layout.push(ColumnType::Bit);
+                }
+            }
+            Cell::Field(tower) => {
+                let storage = operand_storage(Scalar::Field(tower));
+                let column = cx.column(storage);
+
+                mutated.push(layout.len());
+                cells_at.push((column.index(), layout.len(), storage));
+                layout.push(storage);
+            }
+        }
+    }
+
+    let result_storage = result_storage(result_ty);
+    let result = cx.column(result_storage);
+    let result_at = layout.len();
+
+    mutated.push(result_at);
+    layout.push(result_storage);
+
+    {
+        let cs = cx.cs();
+        let mut backend = Build::new(cs);
+
+        let bits: Vec<Vec<Expr<'_, F>>> = faces_at
+            .iter()
+            .map(|(at, _)| at.iter().map(|&at| cs.col(at)).collect())
+            .collect();
+
+        let faces: Vec<Faces<'_, Expr<'_, F>>> = bits
+            .iter()
+            .zip(&faces_at)
+            .map(|(bits, &(_, word))| Faces {
+                word: Some(cs.col(word)),
+                bits,
+            })
+            .collect();
+
+        let exprs: Vec<Expr<'_, F>> = cells_at.iter().map(|&(at, _, _)| cs.col(at)).collect();
+
+        let need = Need {
+            word: true,
+            bits: false,
+        };
+
+        let mut out = Out::default();
+
+        entry
+            .constrain(&mut backend, "prim", &faces, &exprs, need, &mut out)
+            .unwrap();
+
+        cs.constrain(cs.col(result.index()) + out.word.unwrap());
+
+        for spare in spares.iter().filter(|spare| !spare.is_empty()) {
+            let terms: Vec<Expr<'_, F>> = spare
+                .iter()
+                .map(|&(k, at)| cs.scale(F::from(1u128 << k), cs.col(at)))
+                .collect();
+
+            cs.constrain(cs.sum(&terms));
+        }
+    }
+
+    let program = cx.compile().unwrap();
+    let mut tb = TraceBuilder::new(&layout, 4).unwrap();
+
+    for (row, case) in rows.iter().enumerate() {
+        let (groups, value) = fill(case);
+
+        for (at, draw) in case.draws.iter().enumerate() {
+            set(&mut tb, layout[at], at, row, draw.value);
+        }
+
+        let mut at = 0;
+        for (group, &group_value) in entry.cells().zip(&groups) {
+            match group {
+                Cell::Bits(width) => {
+                    for k in 0..width {
+                        let (_, column, storage) = cells_at[at];
+
+                        set(&mut tb, storage, column, row, (group_value >> k) & 1);
+
+                        at += 1;
+                    }
+                }
+                Cell::Field(_) => {
+                    let (_, column, storage) = cells_at[at];
+
+                    set(&mut tb, storage, column, row, group_value);
+
+                    at += 1;
+                }
+            }
+        }
+
+        set(&mut tb, result_storage, result_at, row, value);
+    }
+
+    let witness = ProgramWitness::new(tb.build());
+    let instance = ProgramInstance::new(16, Vec::new());
+    let config = ScribbleConfig::default()
+        .include_cols(mutated)
+        .mutations(CELL_MUTATIONS)
+        .cases(64);
+
+    assert_all_caught(&program, &instance, &witness, config);
+}
+
+fn operand_storage(ty: Scalar) -> ColumnType {
+    match width(ty) {
+        0..=8 => ColumnType::B8,
+        9..=16 => ColumnType::B16,
+        17..=32 => ColumnType::B32,
+        33..=64 => ColumnType::B64,
+        _ => ColumnType::B128,
+    }
+}
+
+fn result_storage(ty: Scalar) -> ColumnType {
+    match ty {
+        Scalar::Word(1) => ColumnType::Bit,
+        _ => operand_storage(ty),
+    }
+}
+
+fn set(tb: &mut TraceBuilder, ty: ColumnType, column: usize, row: usize, value: u128) {
+    match ty {
+        ColumnType::Bit => tb.set_bit(column, row, Bit::from(value)),
+        ColumnType::B8 => tb.set_b8(column, row, Block8::from(value)),
+        ColumnType::B16 => tb.set_b16(column, row, Block16::from(value)),
+        ColumnType::B32 => tb.set_b32(column, row, Block32::from(value)),
+        ColumnType::B64 => tb.set_b64(column, row, Block64::from(value)),
+        _ => tb.set_b128(column, row, Block128::from(value)),
+    }
+    .unwrap();
+}
+
+fn witnesses(case: &Case, skip: Option<usize>, flat: &[Flat<F>]) -> (usize, usize) {
+    let (groups, _) = fill(case);
+
+    let cs = ConstraintSystem::<F>::new();
+
+    let mut row = Vec::new();
+    let mut cells = Vec::new();
+
+    let (roots, bit_faces) = {
+        let mut backend = Build::new(&cs);
+
+        let out = build(&cs, &mut backend, case, &groups, &mut row, &mut cells);
+        let roots = cs.num_roots();
+
+        cs.constrain(out.word.unwrap());
+
+        for &bit in &out.bits {
+            cs.constrain(bit);
+        }
+
+        (roots, out.bits.len())
+    };
+
+    let ast = cs.build();
+
+    let faces: Option<Vec<Flat<F>>> = case.expected.map(|value| {
+        let bits = (0..bit_faces).map(|k| flat[((value >> k) & 1) as usize]);
+
+        std::iter::once(flat[value as usize]).chain(bits).collect()
+    });
+
+    let radix: Vec<usize> = case
+        .entry
+        .cells()
+        .flat_map(|group| match group {
+            Cell::Bits(width) => vec![2; usize::from(width)],
+            Cell::Field(Tower::B8) => vec![256],
+            Cell::Field(tower) => panic!("{tower:?}"),
+        })
+        .collect();
+
+    let honest: Vec<usize> = cells.iter().map(|&(_, value)| value as usize).collect();
+
+    let mut digits = vec![0; radix.len()];
+    let (mut holding, mut extras) = (0, 0);
+
+    for index in 0..radix.iter().product::<usize>() {
+        let mut rest = index;
+        for ((digit, &base), &(at, _)) in digits.iter_mut().zip(&radix).zip(&cells) {
+            *digit = rest % base;
+            rest /= base;
+            row[at] = flat[*digit];
+        }
+
+        let evals = ast.evaluate(&row, &row);
+        let holds = evals[..roots]
+            .iter()
+            .enumerate()
+            .all(|(at, eval)| Some(at) == skip || *eval == flat[0]);
+
+        if holds {
+            let faithful = digits == honest && faces.as_deref() == Some(&evals[roots..]);
+
+            holding += 1;
+            extras += usize::from(!faithful);
+        }
+    }
+
+    (holding, extras)
+}
+
+#[test]
+fn every_witness_op_of_staged_circuit_has_entry() {
+    let mut sources = SourceMap::default();
+    let file = sources
+        .load("covered.hk", COVERED.as_bytes().to_vec())
+        .unwrap();
+
+    let mut interp = Interpreter::new(Limits::default()).unwrap();
+
+    interp
+        .load(&sources, file)
+        .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&sources)));
+
+    let text = interp
+        .stage("c", &[])
+        .and_then(|staged| staged.render(&interp, &sources))
+        .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&sources)));
+
+    let seen: BTreeSet<&str> = text
+        .match_indices("(prim ")
+        .map(|(at, opening)| {
+            let rest = &text[at + opening.len()..];
+
+            &rest[..rest.find(')').unwrap()]
+        })
+        .collect();
+
+    let covered: BTreeSet<&str> = WORD_BINARY
+        .into_iter()
+        .chain(FIELD_BINARY)
+        .chain(AMOUNTS)
+        .chain(["inc", "dec", "not", "bit", "slice", "as", "inv"])
+        .collect();
+
+    assert!(seen.is_subset(&covered), "{:?}", seen.difference(&covered));
+    assert!(!text.contains("(computed "), "{text}");
+}
+
+#[test]
+fn word_entries_agree_with_evaluator_at_every_width() {
+    let mut session = Session::new();
+    let mut rng = Rng(1);
+
+    for width in 1..=64u8 {
+        let ty = Scalar::Word(width);
+        let bits = u32::from(width);
+
+        for name in WORD_BINARY {
+            for _ in 0..DRAWS {
+                let case = session.binary(name, ty, rng.value(bits), rng.value(bits));
+
+                agree(&case, width <= 16 || !matches!(name, "*" | "*%"));
+            }
+        }
+
+        for name in ["-%", "-", "not"] {
+            for _ in 0..DRAWS {
+                agree(&session.unary(name, ty, rng.value(bits)), true);
+            }
+        }
+
+        for name in ["inc", "dec", "+%", "-", "<"] {
+            for _ in 0..DRAWS {
+                let case = session.constant(name, ty, rng.value(bits), rng.value(bits));
+
+                agree(&case, true);
+            }
+        }
+
+        for name in AMOUNTS {
+            for _ in 0..DRAWS {
+                let by = u128::from(rng.next() % (u64::from(width) + 3));
+
+                agree(&session.amount(name, ty, rng.value(bits), by), true);
+            }
+        }
+
+        for _ in 0..DRAWS {
+            let at = u128::from(rng.next() % u64::from(width));
+
+            agree(&session.bit(ty, rng.value(bits), at), true);
+        }
+
+        for _ in 0..DRAWS {
+            let from = rng.next() % u64::from(width);
+            let to = from + 1 + rng.next() % (u64::from(width) - from);
+            let result = Scalar::Word((to - from) as u8);
+
+            let case = session.slice(
+                &[(ty, rng.value(bits))],
+                u128::from(from),
+                u128::from(to),
+                result,
+            );
+
+            agree(&case, true);
+        }
+
+        for _ in 0..DRAWS {
+            let to = width + (rng.next() % (65 - u64::from(width))) as u8;
+
+            agree(&session.widen(ty, Scalar::Word(to), rng.value(bits)), true);
+        }
+
+        for _ in 0..DRAWS {
+            let case = session.select(ty, rng.value(1), rng.value(bits), rng.value(bits));
+
+            agree(&case, true);
+        }
+
+        for _ in 0..DRAWS {
+            let case = session.int_arm(ty, rng.value(1), rng.value(bits), rng.value(bits));
+
+            agree(&case, true);
+        }
+    }
+}
+
+#[test]
+fn slices_across_pieces_agree_with_evaluator() {
+    let mut session = Session::new();
+    let mut rng = Rng(2);
+
+    for _ in 0..256 {
+        let widths: Vec<u8> = (0..2 + rng.next() % 3)
+            .map(|_| 1 + (rng.next() % 64) as u8)
+            .collect();
+
+        let total: u64 = widths.iter().map(|&width| u64::from(width)).sum();
+        let from = rng.next() % total;
+        let to = from + 1 + rng.next() % (total - from).min(64);
+
+        let pieces: Vec<(Scalar, u128)> = widths
+            .iter()
+            .map(|&width| (Scalar::Word(width), rng.value(u32::from(width))))
+            .collect();
+
+        let result = Scalar::Word((to - from) as u8);
+        let case = session.slice(&pieces, u128::from(from), u128::from(to), result);
+
+        agree(&case, true);
+    }
+
+    for tower in TOWERS {
+        let pieces: Vec<(Scalar, u128)> = (0..tower.bits() / 8)
+            .map(|_| (Scalar::Word(8), rng.value(8)))
+            .collect();
+
+        let to = u128::from(tower.bits());
+        let case = session.slice(&pieces, 0, to, Scalar::Field(tower));
+
+        agree(&case, true);
+    }
+}
+
+#[test]
+fn field_entries_agree_with_evaluator_at_every_tower() {
+    let mut session = Session::new();
+    let mut rng = Rng(3);
+
+    for tower in TOWERS {
+        let ty = Scalar::Field(tower);
+        let bits = tower.bits();
+
+        for name in FIELD_BINARY {
+            for _ in 0..DRAWS {
+                agree(
+                    &session.binary(name, ty, rng.value(bits), rng.value(bits)),
+                    true,
+                );
+            }
+        }
+
+        for _ in 0..DRAWS {
+            agree(&session.unary("inv", ty, rng.value(bits)), true);
+        }
+
+        agree(&session.unary("inv", ty, 0), true);
+        agree(&session.binary("/", ty, rng.value(bits), 0), true);
+
+        for name in ["inc", "dec"] {
+            for _ in 0..DRAWS {
+                agree(&session.constant(name, ty, rng.value(bits), 1), true);
+            }
+        }
+
+        for wider in TOWERS.into_iter().filter(|wider| wider.bits() >= bits) {
+            for _ in 0..DRAWS {
+                agree(
+                    &session.widen(ty, Scalar::Field(wider), rng.value(bits)),
+                    true,
+                );
+            }
+        }
+
+        for _ in 0..DRAWS {
+            agree(&session.widen(Scalar::Word(1), ty, rng.value(1)), true);
+        }
+
+        for _ in 0..DRAWS {
+            let at = u128::from(rng.next() % u64::from(bits));
+
+            agree(&session.bit(ty, rng.value(bits), at), true);
+        }
+
+        for _ in 0..DRAWS {
+            let from = rng.next() % u64::from(bits);
+            let to = from + 1 + rng.next() % (u64::from(bits) - from).min(64);
+            let result = Scalar::Word((to - from) as u8);
+
+            let case = session.slice(
+                &[(ty, rng.value(bits))],
+                u128::from(from),
+                u128::from(to),
+                result,
+            );
+
+            agree(&case, true);
+        }
+
+        for _ in 0..DRAWS {
+            let case = session.select(ty, rng.value(1), rng.value(bits), rng.value(bits));
+
+            agree(&case, true);
+        }
+    }
+}
+
+#[test]
+fn declared_degrees_match_constraints_and_results() {
+    let mut session = Session::new();
+    let mut rng = Rng(4);
+
+    for width in [1u8, 2, 3, 8, 32, 64] {
+        let ty = Scalar::Word(width);
+        let bits = u32::from(width);
+
+        for name in WORD_BINARY {
+            degrees(&session.binary(name, ty, rng.value(bits), rng.value(bits)));
+        }
+
+        for name in ["-%", "-", "not"] {
+            degrees(&session.unary(name, ty, rng.value(bits)));
+        }
+
+        for name in AMOUNTS {
+            degrees(&session.amount(name, ty, rng.value(bits), 1));
+        }
+
+        degrees(&session.bit(ty, rng.value(bits), 0));
+        degrees(&session.widen(ty, Scalar::Word(64), rng.value(bits)));
+        degrees(&session.select(ty, 1, rng.value(bits), rng.value(bits)));
+    }
+
+    for tower in TOWERS {
+        let ty = Scalar::Field(tower);
+        let bits = tower.bits();
+
+        for name in FIELD_BINARY {
+            degrees(&session.binary(name, ty, rng.value(bits), rng.value(bits)));
+        }
+
+        degrees(&session.unary("inv", ty, rng.value(bits)));
+        degrees(&session.select(ty, 0, rng.value(bits), rng.value(bits)));
+    }
+}
+
+#[test]
+fn word_entries_catch_every_scribbled_cell() {
+    let mut session = Session::new();
+    let mut rng = Rng(5);
+
+    for width in WIDTHS {
+        let ty = Scalar::Word(width);
+        let bits = u32::from(width);
+
+        for name in WORD_BINARY {
+            if matches!(name, "*" | "*%") && width > 33 {
+                continue;
+            }
+
+            let cases = rows(&mut rng, bits, |rng, shift| {
+                let (x, y) = (rng.value(bits) >> shift, rng.value(bits) >> shift);
+
+                session.binary(name, ty, x, y)
+            });
+
+            scribble(&cases);
+        }
+
+        for name in ["-%", "-", "not"] {
+            let cases = rows(&mut rng, bits, |rng, shift| {
+                session.unary(name, ty, rng.value(bits) >> shift)
+            });
+
+            scribble(&cases);
+        }
+
+        for name in AMOUNTS {
+            let by = u128::from(rng.next() % (u64::from(width) + 1));
+
+            let cases = rows(&mut rng, bits, |rng, _| {
+                session.amount(name, ty, rng.value(bits), by)
+            });
+
+            scribble(&cases);
+        }
+
+        let at = u128::from(rng.next() % u64::from(width));
+        let cases = rows(&mut rng, bits, |rng, _| {
+            session.bit(ty, rng.value(bits), at)
+        });
+
+        scribble(&cases);
+
+        let cases = rows(&mut rng, bits, |rng, _| {
+            session.widen(ty, Scalar::Word(64), rng.value(bits))
+        });
+
+        scribble(&cases);
+
+        let cases = rows(&mut rng, bits, |rng, _| {
+            session.select(ty, rng.value(1), rng.value(bits), rng.value(bits))
+        });
+
+        scribble(&cases);
+    }
+}
+
+#[test]
+fn field_entries_catch_every_scribbled_cell() {
+    let mut session = Session::new();
+    let mut rng = Rng(6);
+
+    for tower in TOWERS {
+        let ty = Scalar::Field(tower);
+        let bits = tower.bits();
+
+        for name in FIELD_BINARY {
+            let cases = rows(&mut rng, bits, |rng, _| {
+                session.binary(name, ty, rng.value(bits), rng.value(bits))
+            });
+
+            scribble(&cases);
+        }
+
+        let cases = rows(&mut rng, bits, |rng, _| {
+            session.unary("inv", ty, rng.value(bits))
+        });
+
+        scribble(&cases);
+
+        let cases = rows(&mut rng, bits, |rng, _| {
+            session.select(ty, rng.value(1), rng.value(bits), rng.value(bits))
+        });
+
+        scribble(&cases);
+    }
+}
+
+#[test]
+fn bit_beside_field_agrees_with_evaluator_at_every_tower() {
+    let mut session = Session::new();
+    let mut rng = Rng(7);
+
+    let bit = Scalar::Word(1);
+
+    for tower in TOWERS {
+        let ty = Scalar::Field(tower);
+        let bits = tower.bits();
+
+        for name in FIELD_BINARY {
+            for _ in 0..DRAWS {
+                let (x, b) = ((ty, rng.value(bits)), (bit, rng.value(1)));
+                for case in [session.mixed(name, ty, x, b), session.mixed(name, ty, b, x)] {
+                    agree(&case, true);
+                    degrees(&case);
+                }
+            }
+        }
+
+        for _ in 0..DRAWS {
+            let (c, x, b) = (rng.value(1), (ty, rng.value(bits)), (bit, rng.value(1)));
+            for case in [session.arms(ty, c, x, b), session.arms(ty, c, b, x)] {
+                agree(&case, true);
+                degrees(&case);
+            }
+        }
+    }
+}
+
+#[test]
+fn entries_refuse_short_faces_and_counts() {
+    let ty = Scalar::Word(8);
+    let pair = [Input::Term(ty), Input::Term(ty)];
+
+    let add = lookup(Op::Prim("+"), ty, &pair);
+    let equal = lookup(Op::Prim("="), Scalar::Word(1), &pair);
+    let gf8 = Scalar::Field(Tower::B8);
+    let product = lookup(Op::Prim("*"), gf8, &[Input::Term(gf8), Input::Term(gf8)]);
+    let slice = lookup(
+        Op::Prim("slice"),
+        ty,
+        &[
+            Input::Term(ty),
+            Input::Term(ty),
+            Input::Int(4),
+            Input::Int(12),
+        ],
+    );
+
+    let cs = ConstraintSystem::<F>::new();
+
+    let mut backend = Build::new(&cs);
+    let mut out = Out::default();
+
+    let bits: Vec<Expr<'_, F>> = (0..8).map(|at| cs.col(at)).collect();
+    let whole = Faces {
+        word: None,
+        bits: &bits,
+    };
+    let short = Faces {
+        word: None,
+        bits: &bits[..7],
+    };
+    let empty = Faces {
+        word: None,
+        bits: &[],
+    };
+    let field = Faces {
+        word: Some(bits[0]),
+        bits: &[],
+    };
+
+    assert_eq!(
+        add.constrain(
+            &mut backend,
+            "prim",
+            &[whole, short],
+            &[],
+            add.gives(),
+            &mut out
+        ),
+        Err(Refusal::Face { operand: 1 })
+    );
+    assert_eq!(
+        equal.constrain(
+            &mut backend,
+            "prim",
+            &[empty, whole],
+            &[],
+            equal.gives(),
+            &mut out
+        ),
+        Err(Refusal::Face { operand: 0 })
+    );
+    assert_eq!(
+        add.constrain(&mut backend, "prim", &[whole], &[], add.gives(), &mut out),
+        Err(Refusal::Count {
+            expected: 2,
+            got: 1
+        })
+    );
+    assert_eq!(
+        slice.constrain(
+            &mut backend,
+            "prim",
+            &[whole, short],
+            &[],
+            slice.gives(),
+            &mut out
+        ),
+        Err(Refusal::Pieces {
+            expected: 16,
+            got: 15
+        })
+    );
+    assert_eq!(
+        product.constrain(
+            &mut backend,
+            "prim",
+            &[field, field],
+            &[],
+            Need {
+                word: true,
+                bits: true
+            },
+            &mut out
+        ),
+        Err(Refusal::Need)
+    );
+    assert_eq!(
+        add.constrain(
+            &mut backend,
+            "prim",
+            &[whole, whole],
+            &bits[..6],
+            add.gives(),
+            &mut out
+        ),
+        Err(Refusal::Cells {
+            expected: 7,
+            got: 6
+        })
+    );
+    assert_eq!(
+        add.degree(&[1]),
+        Err(Refusal::Count {
+            expected: 2,
+            got: 1
+        })
+    );
+}
+
+#[test]
+fn entries_refuse_widths_past_table() {
+    for ty in [Scalar::Word(0), Scalar::Word(65), Scalar::Int(0)] {
+        assert_eq!(
+            entry(Op::Prim("+"), ty, &[Input::Term(ty), Input::Term(ty)]),
+            None
+        );
+        assert_eq!(
+            entry(Op::Prim("rotl"), ty, &[Input::Term(ty), Input::Int(1)]),
+            None
+        );
+    }
+
+    let widened = entry(
+        Op::Prim("as"),
+        Scalar::Word(65),
+        &[Input::Term(Scalar::Word(8))],
+    );
+
+    assert_eq!(widened, None);
+}
+
+#[test]
+fn entries_admit_only_their_fill() {
+    let mut session = Session::new();
+    let flat: Vec<Flat<F>> = (0..256u128)
+        .map(|value| F::from(value).to_hardware())
+        .collect();
+
+    let unique = |case: &Case| {
+        let accepted = usize::from(case.expected.is_some());
+        assert_eq!(
+            witnesses(case, None, &flat),
+            (accepted, 0),
+            "{:?} {:?}",
+            case.entry,
+            case.draws
+        );
+    };
+
+    for width in 1..=4u8 {
+        let ty = Scalar::Word(width);
+        let values = 1u128 << width;
+
+        for x in 0..values {
+            for name in ["-%", "-", "not"] {
+                unique(&session.unary(name, ty, x));
+            }
+
+            for name in ["inc", "dec"] {
+                unique(&session.constant(name, ty, x, 1));
+            }
+
+            for y in 0..values {
+                for name in WORD_BINARY {
+                    match (name, width) {
+                        ("*", 3..) => {}
+                        _ => unique(&session.binary(name, ty, x, y)),
+                    }
+                }
+
+                for name in ["+%", "-", "<"] {
+                    unique(&session.constant(name, ty, x, y));
+                }
+            }
+        }
+    }
+
+    let gf8 = Scalar::Field(Tower::B8);
+
+    for x in 0..256 {
+        unique(&session.unary("inv", gf8, x));
+        unique(&session.binary("/", gf8, 0x35, x));
+
+        for y in [0, 0x53] {
+            unique(&session.binary("=", gf8, x, y));
+        }
+    }
+
+    let freed = [
+        (session.binary("=", gf8, 0x35, 0x35), 2),
+        (session.binary("+", Scalar::Word(4), 5, 6), 0),
+    ];
+
+    for (case, root) in &freed {
+        let (_, extras) = witnesses(case, Some(*root), &flat);
+        assert!(extras > 0, "{:?} {root}", case.entry);
+    }
+}
