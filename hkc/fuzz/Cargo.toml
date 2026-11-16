@@ -9,7 +9,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-hkc = { path = "..", default-features = false }
+hkc = { path = "..", default-features = false, features = ["blake3"] }
 libfuzzer-sys = "0.4"
 
 [[bin]]

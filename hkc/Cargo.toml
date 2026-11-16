@@ -10,8 +10,12 @@ authors.workspace = true
 description = "The Heka compiler: a Lisp that compiles to Hekate circuits."
 
 [features]
-default = ["cli"]
+default = ["cli", "blake3"]
 cli = ["dep:clap", "dep:tempfile"]
+blake3 = ["hekate-program/blake3"]
+sha2 = ["hekate-program/sha2"]
+sha3 = ["hekate-program/sha3"]
+shake256 = ["hekate-program/shake256"]
 
 [[bin]]
 name = "hkc"
@@ -20,12 +24,16 @@ required-features = ["cli"]
 
 [dependencies]
 hekate-math.workspace = true
+hekate-gadgets.workspace = true
+hekate-program.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+hekate-core.workspace = true
+hekate-scribble.workspace = true
 blake3.workspace = true
 keccak.workspace = true
 proptest.workspace = true
