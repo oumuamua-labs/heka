@@ -261,3 +261,20 @@ fn ir_prints_fib_schedule() {
         "[:table examples.fib/fib 11 1 16]\n[:loop 0 1 11]\n"
     );
 }
+
+#[test]
+fn ir_prints_fib_layout() {
+    let dir = fib_project();
+
+    let output = hkc(&dir, &["ir", "--pass", "layout", "examples.fib/fib", "10"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "[:table examples.fib/fib 13 4 99]\n\
+         [:expand-bits 2 b32 [0 u32 :both] [1 u32 :both]]\n\
+         [:expand-bits 1 b32 [2 :cells 31] [:tail 1]]\n\
+         [:reuse-pass-through 0 2]\n\
+         [:control-bits 1 [:column 0 :row 0]]\n"
+    );
+}
