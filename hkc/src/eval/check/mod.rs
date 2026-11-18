@@ -13,6 +13,7 @@ use crate::syntax::forest::{Forest, Sym};
 
 use super::expr::{Binding, Slice};
 use super::fault::{Error, Fault, Result, Tag};
+use super::layout::WITNESS;
 use super::term::{Arg, Graph, Mark, Op, Phase, Scalar, Seed, SeedKind, Term, TermId};
 use super::types::{self, Record, uint_name};
 use super::value::{Field, Function, Kind, Map, Repr, Static, Value, Word, key_eq, pair};
@@ -1220,7 +1221,19 @@ pub(crate) fn finish(interp: &mut Interpreter, index: usize, value: Value) -> Re
     let looping = &check.loops[index];
 
     if !looping.symbolic {
+        let bindings = looping.bindings;
+
         check.loops.truncate(index);
+
+        let pinned = interp
+            .code
+            .bindings(bindings)
+            .iter()
+            .find_map(|binding| interp.pinned(binding.span));
+
+        if let Some(pin) = pinned {
+            return Err(Error::from(Fault::Form(pin.key, WITNESS)).at(pin.at));
+        }
 
         return Ok(Finish::Done(value));
     }
@@ -1235,6 +1248,7 @@ pub(crate) fn finish(interp: &mut Interpreter, index: usize, value: Value) -> Re
         return Err(Error::from(Fault::NoExit).at(span));
     }
 
+    pinned_states(interp, index)?;
     report(interp, index, &value)?;
 
     Ok(Finish::Done(value))
@@ -1836,6 +1850,32 @@ fn states(
     }
 
     Ok(states)
+}
+
+/// Refuses the `^{:store :views}` on each binding of loop `index`
+/// that settled below witness phase, which no column holds.
+fn pinned_states(interp: &Interpreter, index: usize) -> Result<()> {
+    let check = interp.check.as_deref().ok_or_else(idle)?;
+    let looping = &check.loops[index];
+
+    for (at, binding) in interp.code.bindings(looping.bindings).iter().enumerate() {
+        let Some(pin) = interp.pinned(binding.span) else {
+            continue;
+        };
+
+        let end = looping
+            .offsets
+            .get(at + 1)
+            .copied()
+            .unwrap_or(looping.leaves.len());
+        let leaves = &looping.leaves[looping.offsets[at]..end];
+
+        if leaves.iter().any(|leaf| leaf.phase != Phase::Witness) {
+            return Err(Error::from(Fault::Form(pin.key, WITNESS)).at(pin.at));
+        }
+    }
+
+    Ok(())
 }
 
 /// Joins the `recur` values of the pass of loop `index` into its

@@ -280,6 +280,13 @@ pub(crate) enum Fault {
     /// Table that outgrows 2^31 rows.
     TableRows,
 
+    /// Witness op with no constraint form on its operand types.
+    Lowering(&'static str),
+
+    /// Entry of witness op that counts the op's
+    /// arguments differently, compiler fault.
+    Miscount(&'static str),
+
     /// A check given a wrong count of static arguments.
     Statics { expected: u64, got: u64 },
 
@@ -560,6 +567,10 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         ),
         Fault::FixedAssertion => String::from("assertion of fixed value fails at compile time"),
         Fault::TableRows => String::from("table outgrows 2^31 rows"),
+        Fault::Lowering(op) => format!("`{op}` has no constraint form on these operand types"),
+        Fault::Miscount(op) => {
+            format!("internal: entry of `{op}` counts its arguments other than its node does")
+        }
         Fault::Statics { expected, got } => format!(
             "circuit takes {}, got {got}",
             counted(expected, "static argument")

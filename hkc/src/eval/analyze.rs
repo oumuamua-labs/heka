@@ -11,7 +11,9 @@ use super::expr::{
     Slice, StructDef,
 };
 use super::fault::{Error, Fault, Result};
+use super::layout::{Override, PINNED, Storage};
 use super::machine::{apply, constant, expand_macro};
+use super::prim::Need;
 use super::value::{Function, Repr, Seq, Symbol, Value};
 use super::{Interpreter, Known, VarId};
 
@@ -1868,6 +1870,8 @@ impl<'a> Analyzer<'a> {
 
         let slot = match fill {
             Fill::Node(value) => {
+                self.store(pattern, false)?;
+
                 let slot = self.temp()?;
 
                 self.binds.push(Bind {
@@ -1880,6 +1884,8 @@ impl<'a> Analyzer<'a> {
                 slot
             }
             Fill::Param(slot, target) => {
+                self.store(pattern, !matches!(target, Target::Each(_)))?;
+
                 let slot = match slot {
                     Some(slot) => slot,
                     None => self.temp()?,
@@ -1911,6 +1917,126 @@ impl<'a> Analyzer<'a> {
             (Kind::Vector(items), _) => self.vector_pattern(items, slot, span),
             (Kind::Map(items), _) => self.map_pattern(items, slot, span),
             _ => Err(fail(Fault::Form("binding", "symbol, vector or map"), span)),
+        }
+    }
+
+    /// Records the `^{:store :views}` on `pattern`, refusing it
+    /// on `let` binding, `for` clause and destructuring pattern,
+    /// which no column holds whole and where `columned` is false.
+    fn store(&mut self, pattern: Datum, columned: bool) -> Result<()> {
+        let forest = &self.interp.forest;
+
+        let mut pin = Override {
+            binding: forest.span(pattern),
+            at: forest.span(pattern),
+            key: "",
+            store: None,
+            views: None,
+        };
+
+        for &form in forest.meta(pattern) {
+            let Kind::Map(items) = forest.kind(form) else {
+                continue;
+            };
+
+            for pair in forest.items(items).chunks(2) {
+                let key = match self.keyword(pair[0]) {
+                    Some("store") if pin.store.is_some() => {
+                        let fault = Fault::Form(":store", "one value per binding");
+                        return Err(fail(fault, forest.span(pair[0])));
+                    }
+                    Some("views") if pin.views.is_some() => {
+                        let fault = Fault::Form(":views", "one value per binding");
+                        return Err(fail(fault, forest.span(pair[0])));
+                    }
+                    Some("store") => {
+                        pin.store = Some((self.storage(pair[1])?, forest.span(pair[0])));
+
+                        ":store"
+                    }
+                    Some("views") => {
+                        pin.views = Some((self.views(pair[1])?, forest.span(pair[0])));
+
+                        ":views"
+                    }
+                    _ => continue,
+                };
+
+                if pin.key.is_empty() {
+                    pin.key = key;
+                    pin.at = forest.span(pair[0]);
+                }
+            }
+        }
+
+        if pin.key.is_empty() {
+            return Ok(());
+        }
+
+        if !columned || !matches!(forest.kind(pattern), Kind::Symbol(_)) {
+            let fault = Fault::Form(pin.key, PINNED);
+            return Err(fail(fault, pin.at));
+        }
+
+        self.interp.overrides.push(pin);
+
+        Ok(())
+    }
+
+    fn storage(&self, datum: Datum) -> Result<Storage> {
+        let forest = &self.interp.forest;
+
+        let name = match forest.kind(datum) {
+            Kind::Symbol(sym) => forest.name(sym),
+            _ => "",
+        };
+
+        match name {
+            "b8" => Ok(Storage::B8),
+            "b16" => Ok(Storage::B16),
+            "b32" => Ok(Storage::B32),
+            "b64" => Ok(Storage::B64),
+            "b128" => Ok(Storage::B128),
+            _ => Err(fail(
+                Fault::Form(":store", "b8, b16, b32, b64 or b128"),
+                forest.span(datum),
+            )),
+        }
+    }
+
+    fn views(&self, datum: Datum) -> Result<Need> {
+        let forest = &self.interp.forest;
+        let refused = || {
+            fail(
+                Fault::Form(":views", "set of `:bits` and `:word`"),
+                forest.span(datum),
+            )
+        };
+
+        let Kind::Set(items) = forest.kind(datum) else {
+            return Err(refused());
+        };
+
+        let mut need = Need::default();
+        for &item in forest.items(items) {
+            match self.keyword(item) {
+                Some("bits") => need.bits = true,
+                Some("word") => need.word = true,
+                _ => return Err(refused()),
+            }
+        }
+
+        if need == Need::default() {
+            return Err(refused());
+        }
+
+        Ok(need)
+    }
+
+    fn keyword(&self, datum: Datum) -> Option<&str> {
+        match self.interp.forest.kind(datum) {
+            Kind::Keyword(sym) => Some(self.interp.forest.name(sym)),
+            _ => None,
         }
     }
 

@@ -11,6 +11,7 @@ mod machine;
 mod types;
 
 pub mod check;
+pub mod layout;
 pub mod prim;
 pub mod schedule;
 pub mod stage;
@@ -298,6 +299,7 @@ pub struct Interpreter {
     trace: Vec<Span>,
     detail: Vec<String>,
     notes: Vec<(Span, String)>,
+    overrides: Vec<layout::Override>,
     check: Option<Box<check::Check>>,
 }
 
@@ -334,6 +336,7 @@ impl Interpreter {
             trace: Vec::new(),
             detail: Vec::new(),
             notes: Vec::new(),
+            overrides: Vec::new(),
             check: None,
         };
 
@@ -466,6 +469,26 @@ impl Interpreter {
         let staged = self.stage(name, statics)?;
 
         schedule::schedule(staged).map_err(|error| fault::diagnostic(self, error))
+    }
+
+    /// Lays out the circuit `name` for `statics` after scheduling it
+    /// as `schedule` does, and returns the layout with its schedule.
+    pub fn layout(
+        &mut self,
+        name: &str,
+        statics: &[Value],
+    ) -> core::result::Result<layout::Layout, Diagnostic> {
+        let schedule = self.schedule(name, statics)?;
+
+        layout::layout(schedule, &self.overrides).map_err(|error| fault::diagnostic(self, error))
+    }
+
+    /// The `^{:store :views}` that the binding named at `span` carries.
+    pub(crate) fn pinned(&self, span: Span) -> Option<layout::Override> {
+        self.overrides
+            .iter()
+            .find(|pin| pin.binding == span)
+            .copied()
     }
 
     /// Prints `value` as Heka data, writing words, field elements and

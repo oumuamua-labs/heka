@@ -35,6 +35,44 @@ impl Schedule {
             interp,
         }
     }
+
+    pub(super) fn staged(&self) -> &Staged {
+        &self.staged
+    }
+
+    /// Row node `node` lands on, counted from its scope's block.
+    pub(super) fn row(&self, node: u32) -> u32 {
+        self.timeline.rows[node as usize]
+    }
+
+    /// First row of loop `looped` in its scope's block.
+    pub(super) fn start(&self, looped: u32) -> u32 {
+        self.timeline.loops[looped as usize].start
+    }
+
+    /// Rows one iteration of loop `looped` takes.
+    pub(super) fn block(&self, looped: u32) -> u32 {
+        self.timeline.loops[looped as usize].block
+    }
+
+    /// Row of call `call` in its scope's block.
+    pub(super) fn call_row(&self, call: u32) -> u32 {
+        self.timeline.calls[call as usize].row
+    }
+
+    /// Innermost loop holding node `node`, `None` at table top.
+    pub(super) fn scope(&self, node: u32) -> Option<u32> {
+        let scope = self.timeline.scopes[node as usize];
+
+        (scope != TOP).then_some(scope)
+    }
+
+    /// Row where node `node` is ready to readers in loop `scope`, table
+    /// top for `None`, and `None` where the node lives outside `scope`.
+    pub(super) fn ready_in(&self, node: u32, scope: Option<u32>) -> Option<u32> {
+        self.timeline
+            .reach(&self.staged, scope.unwrap_or(TOP), node as usize)
+    }
 }
 
 /// Row records of one staged graph, one per table, loop, call and node.
@@ -44,6 +82,7 @@ struct Timeline {
     loops: Vec<Placement>,
     calls: Vec<Site>,
     rows: Vec<u32>,
+    scopes: Vec<u32>,
 }
 
 impl Timeline {
@@ -72,7 +111,6 @@ impl Timeline {
                 looped.nodes,
                 scratch.children.slot(index),
                 scratch.calls.slot(index),
-                &mut scratch.scopes,
             )?;
 
             let rows = looped
@@ -93,7 +131,6 @@ impl Timeline {
             table.nodes,
             scratch.children.slot(top),
             scratch.calls.slot(top),
-            &mut scratch.scopes,
         )
     }
 
@@ -104,7 +141,6 @@ impl Timeline {
         (start, len): (u32, u32),
         children: &[u32],
         calls: &[u32],
-        scopes: &mut [u32],
     ) -> Result<u32> {
         let (loops, nodes) = (staged.loops(), staged.nodes());
         let end = start + len;
@@ -120,7 +156,7 @@ impl Timeline {
                 children.next();
 
                 let looped = &loops[at as usize];
-                let row = self.start(staged, scopes, scope, looped);
+                let row = self.start(staged, scope, looped);
                 let placed = &mut self.loops[at as usize];
 
                 placed.start = row;
@@ -141,12 +177,12 @@ impl Timeline {
                     let call = &staged.calls()[call as usize];
                     let callee = &staged.tables()[call.table as usize];
 
-                    self.latest(staged, scopes, scope, call.args) + caller_rows(callee.protocol) - 1
+                    self.latest(staged, scope, call.args) + caller_rows(callee.protocol) - 1
                 }
-                _ => self.latest(staged, scopes, scope, data.args),
+                _ => self.latest(staged, scope, data.args),
             };
 
-            scopes[node as usize] = scope;
+            self.scopes[node as usize] = scope;
             self.rows[node as usize] = row;
             block = block.max(bounded(row.checked_add(1), data.span)?);
             node += 1;
@@ -155,7 +191,7 @@ impl Timeline {
         for &at in calls {
             let call = &staged.calls()[at as usize];
             let callee = &staged.tables()[call.table as usize];
-            let row = self.latest(staged, scopes, scope, call.args);
+            let row = self.latest(staged, scope, call.args);
 
             self.calls[at as usize].row = row;
             block = block.max(bounded(
@@ -167,7 +203,7 @@ impl Timeline {
         Ok(block)
     }
 
-    fn start(&self, staged: &Staged, scopes: &[u32], scope: u32, looped: &Loop) -> u32 {
+    fn start(&self, staged: &Staged, scope: u32, looped: &Loop) -> u32 {
         let inside = range(looped.nodes);
 
         let states = staged.states()[range(looped.states)]
@@ -182,42 +218,48 @@ impl Timeline {
 
         states
             .chain(streamed)
-            .map(|arg| self.ready(staged, scopes, scope, arg))
+            .map(|arg| self.ready(staged, scope, arg))
             .max()
             .unwrap_or(0)
     }
 
-    fn latest(&self, staged: &Staged, scopes: &[u32], scope: u32, args: (u32, u32)) -> u32 {
+    fn latest(&self, staged: &Staged, scope: u32, args: (u32, u32)) -> u32 {
         staged.args()[range(args)]
             .iter()
-            .map(|&arg| self.ready(staged, scopes, scope, arg))
+            .map(|&arg| self.ready(staged, scope, arg))
             .max()
             .unwrap_or(0)
     }
 
-    fn ready(&self, staged: &Staged, scopes: &[u32], scope: u32, arg: Arg) -> u32 {
+    fn ready(&self, staged: &Staged, scope: u32, arg: Arg) -> u32 {
         let Arg::Term(term) = arg else {
             return 0;
         };
 
-        let node = term.index();
-        let mut at = scopes[node];
+        self.reach(staged, scope, term.index()).unwrap_or(0)
+    }
+
+    /// Row where node `node` is ready to readers in scope `scope`,
+    /// its own row there or the exit row of the loop holding it,
+    /// and `None` where the node lives outside `scope`.
+    fn reach(&self, staged: &Staged, scope: u32, node: usize) -> Option<u32> {
+        let mut at = self.scopes[node];
 
         if at == scope {
-            return self.rows[node];
+            return Some(self.rows[node]);
         }
 
         while at != TOP {
             let parent = staged.loops()[at as usize].parent.unwrap_or(TOP);
             if parent == scope {
                 let placed = self.loops[at as usize];
-                return placed.start + placed.rows - 1;
+                return Some(placed.start + placed.rows - 1);
             }
 
             at = parent;
         }
 
-        0
+        None
     }
 
     fn count(&mut self, staged: &Staged) -> Result<()> {
@@ -309,10 +351,9 @@ struct Site {
     count: u64,
 }
 
-/// Buffers the pass reuses over tables, the innermost loop of each
-/// node and the loops and calls of each scope, grouped by scope.
+/// Buffers the pass reuses over tables, the loops
+/// and calls of each scope, grouped by scope.
 struct Scratch {
-    scopes: Vec<u32>,
     children: Grouped,
     calls: Grouped,
 }
@@ -420,10 +461,10 @@ pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
         loops: vec![Placement::default(); staged.loops().len()],
         calls: vec![Site::default(); staged.calls().len()],
         rows: vec![0; staged.nodes().len()],
+        scopes: vec![TOP; staged.nodes().len()],
     };
 
     let mut scratch = Scratch {
-        scopes: vec![TOP; staged.nodes().len()],
         children: Grouped::default(),
         calls: Grouped::default(),
     };

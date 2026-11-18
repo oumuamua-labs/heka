@@ -16,6 +16,7 @@ use super::expr::{
     Bind, Binding, Capture, Clause, DefKind, ExprId, Lambda, LambdaId, Marks, Node, Shape, Slice,
 };
 use super::fault::{Error, Fault, Result, Tag};
+use super::layout::{PINNED, WITNESS};
 use super::term::{SeedKind, Term};
 use super::types::{Family, Type, coerce, struct_type};
 use super::value::{Closure, Function, Map, Repr, Set, Truth, Value, depth_over, key_eq};
@@ -1042,16 +1043,46 @@ fn fill_params(
 
         next += 1;
 
+        let at = frame(interp).base + binding.slot as usize;
+
+        pinned_leaf(interp, binding, &interp.stack[at])?;
+
         if binding.ty.is_none() && binding.destructure.is_empty() {
             continue;
         }
 
-        let at = frame(interp).base + binding.slot as usize;
         let value = mem::replace(&mut interp.stack[at], Value::NIL);
 
         push(interp, Cont::Params { params, next, body })?;
 
         return fill(interp, binding, value);
+    }
+}
+
+/// Refuses the `^{:store :views}` on `binding` while check
+/// runs unless `value` is the leaf the check seeds at it,
+/// which only circuit and table parameters are.
+fn pinned_leaf(interp: &Interpreter, binding: Binding, value: &Value) -> Result<()> {
+    let Some(check) = interp.check.as_deref() else {
+        return Ok(());
+    };
+
+    let Some(pin) = interp.pinned(binding.span) else {
+        return Ok(());
+    };
+
+    let seeded = value
+        .term()
+        .is_some_and(|term| check.graph.data(term.id).seed.span == binding.span);
+
+    let expects = match binding.marks {
+        Marks::STATIC => WITNESS,
+        _ => PINNED,
+    };
+
+    match seeded {
+        true => Ok(()),
+        false => Err(Error::from(Fault::Form(pin.key, expects)).at(pin.at)),
     }
 }
 

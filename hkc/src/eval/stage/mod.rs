@@ -89,6 +89,35 @@ impl Staged {
         &self.calls
     }
 
+    pub(super) fn consts(&self) -> &[Constant] {
+        &self.consts
+    }
+
+    pub(super) fn paths(&self) -> &[Path] {
+        &self.paths
+    }
+
+    pub(super) fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    pub(super) fn effects(&self) -> &[Effect] {
+        &self.effects
+    }
+
+    /// Values fixed column `column` stores for the rows its shape
+    /// names, which every other row of its loop holds at zero.
+    pub(super) fn values(&self, column: u32) -> impl Iterator<Item = u128> + '_ {
+        let column = &self.columns[column as usize];
+
+        let (Shape::Cadence { values, .. }
+        | Shape::Segments { values, .. }
+        | Shape::Sparse { values, .. }
+        | Shape::Dense(values)) = column.shape;
+
+        range(values).map(move |at| self.store.get(column.ty, at as u32))
+    }
+
     /// Counts the rows of loop `owner` that `rows` marks over all
     /// its runs, or the one row of table top where `owner` is none.
     pub(super) fn marked(&self, owner: Option<u32>, rows: Rows) -> u64 {
@@ -123,7 +152,7 @@ pub(super) struct Node {
 
 /// Static operand of node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Constant {
+pub(super) enum Constant {
     /// Static integer.
     Int(Static),
 
@@ -171,17 +200,18 @@ pub(super) struct State {
 
 /// `recur` of the loop, which passes one value per state of the loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Path {
-    selector: Rows,
-    next: (u32, u32),
+pub(super) struct Path {
+    pub(super) selector: Rows,
+    pub(super) next: (u32, u32),
 }
 
 /// Fixed column over the rows of the loop `owner`.
 /// Its shape counts rows from the loop's first row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Column {
-    ty: Scalar,
-    owner: u32,
+pub(super) struct Column {
+    pub(super) ty: Scalar,
+    pub(super) owner: u32,
+
     shape: Shape,
 }
 
@@ -199,10 +229,11 @@ pub(super) struct Call {
 
 /// Assertion or publish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Effect {
-    kind: EffectKind,
-    args: (u32, u32),
-    selector: Rows,
+pub(super) struct Effect {
+    pub(super) kind: EffectKind,
+    pub(super) args: (u32, u32),
+    pub(super) selector: Rows,
+
     span: Span,
 }
 

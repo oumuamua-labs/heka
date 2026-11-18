@@ -308,7 +308,7 @@ impl Entry {
     }
 
     /// Result faces this entry builds from its operands. Computed field
-    /// elements get their bit face from layout, which expands their cell.
+    /// elements read through bits commit, and layout expands their value.
     pub fn gives(self) -> Need {
         let bits = !matches!(
             self.lowering,
@@ -316,6 +316,12 @@ impl Entry {
         );
 
         Need { word: true, bits }
+    }
+
+    /// Whether the result is this entry's one committed cell,
+    /// as `inv`'s is, which lets layout place the value in that cell.
+    pub fn result_cell(self) -> bool {
+        matches!(self.lowering, Lowering::Inverse)
     }
 
     /// Cell groups this entry commits, in the order `constrain`
