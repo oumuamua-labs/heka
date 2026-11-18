@@ -66,6 +66,10 @@ enum Pass {
 
     /// The rows of every table and the ranks of every call.
     Schedule,
+
+    /// The columns of every table and the
+    /// expander entries that commit them.
+    Layout,
 }
 
 fn main() -> ExitCode {
@@ -292,6 +296,9 @@ fn pass_text(
         Pass::Schedule => interp
             .schedule(circuit, &values)
             .map(|schedule| schedule.render(&interp).to_string()),
+        Pass::Layout => interp
+            .layout(circuit, &values)
+            .map(|layout| layout.render(&interp).to_string()),
     };
 
     text.map_err(|diagnostic| shown(diagnostic, &sources))
