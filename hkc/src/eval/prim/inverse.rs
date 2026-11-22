@@ -40,7 +40,8 @@ pub(super) fn equal<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
     site.give_bit(bit);
 }
 
-/// Commits the inverse of the operand, held by `x·y = 1`, which no cell meets for zero `x`.
+/// Commits the inverse of the operand, held by `x·y = 1`, which
+/// no cell meets for zero `x`, and at zero where its gate is off.
 pub(super) fn inverse<B: Backend>(site: &mut Site<'_, '_, B>) {
     let x = word_of(site.backend, site.operands[0]);
     let inverse = site.cells[0];
@@ -49,15 +50,16 @@ pub(super) fn inverse<B: Backend>(site: &mut Site<'_, '_, B>) {
     let product = site.backend.mul(x, inverse);
     let held = site.backend.add(product, one);
 
-    site.hold(held);
+    site.check(held);
+    site.zero_off(inverse);
 
     if site.need.word {
         site.out.word = Some(inverse);
     }
 }
 
-/// Divides `x` by `y` through the committed inverse of `y`,
-/// held by `y·inv = 1`, which no cell meets for zero `y`.
+/// Divides `x` by `y` through the committed inverse of `y`, held by `y·inv = 1`,
+/// which no cell meets for zero `y`, and at zero where its gate is off.
 pub(super) fn divide<B: Backend>(site: &mut Site<'_, '_, B>) {
     let (x, y) = (site.operands[0], site.operands[1]);
 
@@ -68,7 +70,8 @@ pub(super) fn divide<B: Backend>(site: &mut Site<'_, '_, B>) {
     let product = site.backend.mul(words.1, inverse);
     let held = site.backend.add(product, one);
 
-    site.hold(held);
+    site.check(held);
+    site.zero_off(inverse);
 
     if site.need.word {
         site.out.word = Some(site.backend.mul(words.0, inverse));

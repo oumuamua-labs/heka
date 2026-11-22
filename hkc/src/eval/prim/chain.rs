@@ -15,7 +15,7 @@ pub(super) fn sum<B: Backend>(site: &mut Site<'_, '_, B>, borrow: bool, checked:
 
     if checked {
         let overflow = top(site, x.bits, y.bits, cells, borrow);
-        site.hold(overflow);
+        site.check(overflow);
     }
 
     if site.need.bits {
@@ -54,7 +54,7 @@ pub(super) fn negate<B: Backend>(site: &mut Site<'_, '_, B>) {
 pub(super) fn zero<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
     let word = word_of(site.backend, site.operands[0]);
 
-    site.hold(word);
+    site.check(word);
 
     let zero = site.backend.constant(0);
 
@@ -157,7 +157,7 @@ pub(super) fn schoolbook<B: Backend>(site: &mut Site<'_, '_, B>) {
     site.backend.schoolbook_mul(x.bits, y.bits, rest, scratch);
 
     for &high in &rest[n..] {
-        site.hold(high);
+        site.check(high);
     }
 
     site.give(&rest[..n]);

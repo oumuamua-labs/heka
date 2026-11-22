@@ -8,6 +8,7 @@ use std::rc::Rc;
 use crate::eval::Interpreter;
 use crate::eval::check;
 use crate::eval::fault::{Error, Fault, Result};
+use crate::eval::prim::divide;
 use crate::eval::term::{Op, Scalar, Term};
 use crate::eval::types;
 use crate::eval::value::{Kind, Map, Pair, Repr, Static, Value, Word, key_eq, pair};
@@ -396,9 +397,10 @@ fn arith(
             | Arith::Or,
             Pair::Fields(..) | Pair::Terms(Kind::Field(_)),
         ) => Err(refused(name, "integers or words", pair)),
-        (Arith::Quot | Arith::Rem | Arith::Mod | Arith::Div, _) if zero(b) => {
-            Err(Fault::DivideByZero.into())
-        }
+        (
+            Arith::Quot | Arith::Rem | Arith::Mod | Arith::Div,
+            Pair::Ints(..) | Pair::Fields(..) | Pair::Terms(Kind::Int | Kind::Field(_)),
+        ) if zero(b) => Err(Fault::DivideByZero.into()),
         (_, Pair::Terms(kind)) => check::ops::binary(interp, name, kind, a, b, span),
         (Arith::Add | Arith::AddWrapping, Pair::Ints(x, y)) => int(name, x.add(y)),
         (Arith::Sub | Arith::SubWrapping, Pair::Ints(x, y)) => int(name, x.sub(y)),
@@ -417,8 +419,10 @@ fn arith(
         (Arith::AddWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_add(y))),
         (Arith::SubWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_sub(y))),
         (Arith::MulWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_mul(y))),
-        (Arith::Quot, Pair::Words(width, x, y)) => divided(width, x.checked_div(y)),
-        (Arith::Rem | Arith::Mod, Pair::Words(width, x, y)) => divided(width, x.checked_rem(y)),
+        (Arith::Quot, Pair::Words(width, x, y)) => Ok(word(width, divide::words(width, x, y).0)),
+        (Arith::Rem | Arith::Mod, Pair::Words(width, x, y)) => {
+            Ok(word(width, divide::words(width, x, y).1))
+        }
         (Arith::Max, Pair::Words(width, x, y)) => Ok(word(width, x.max(y))),
         (Arith::Min, Pair::Words(width, x, y)) => Ok(word(width, x.min(y))),
         (Arith::And, Pair::Words(width, x, y)) => Ok(word(width, x & y)),
@@ -707,11 +711,6 @@ fn checked(
             }
             .into()
         })
-}
-
-fn divided(width: u8, bits: Option<u64>) -> Result<Value> {
-    bits.map(|bits| word(width, bits))
-        .ok_or_else(|| Fault::DivideByZero.into())
 }
 
 fn word(width: u8, bits: u64) -> Value {

@@ -6,9 +6,12 @@ mod chain;
 mod inverse;
 mod linear;
 
+pub mod divide;
+
 use hekate_gadgets::atoms::int_arith::{self, SchoolbookMulWitness};
 use hekate_math::TowerField;
 use hekate_program::constraint::builder::{ConstraintSystem, Expr};
+use zeroize::Zeroize;
 
 use super::term::{Op, Scalar};
 use super::value::Tower;
@@ -68,6 +71,20 @@ pub trait Backend {
     /// Adds constraint `x = 0`. When it fails, preflight names it
     /// by `label`, which leads the report back to the `.hk` source.
     fn constrain(&mut self, label: &'static str, x: Self::Expr);
+}
+
+/// Backend that assembly writes whole tables into, reading
+/// each trace column on the row a constraint holds on and
+/// on the row after it, the last row's next being row 0.
+pub trait Trace: Backend {
+    /// Reads virtual column `column` on the constraint's row.
+    fn col(&mut self, column: usize) -> Self::Expr;
+
+    /// Reads virtual column `column` on the row after it.
+    fn next(&mut self, column: usize) -> Self::Expr;
+
+    /// Counts the constraints written into the backend until now.
+    fn roots(&self) -> usize;
 }
 
 /// Stage cells `schoolbook_mul` commits on its way to the
@@ -153,6 +170,20 @@ impl<'a, F: TowerField> Backend for Build<'a, F> {
     }
 }
 
+impl<'a, F: TowerField> Trace for Build<'a, F> {
+    fn col(&mut self, column: usize) -> Expr<'a, F> {
+        self.cs.col(column)
+    }
+
+    fn next(&mut self, column: usize) -> Expr<'a, F> {
+        self.cs.next(column)
+    }
+
+    fn roots(&self) -> usize {
+        self.cs.num_roots()
+    }
+}
+
 /// Which faces of one value its readers take. The word face is the
 /// value as one field element, the bit face its bits, one cell each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -171,11 +202,34 @@ pub struct Faces<'f, E> {
     pub bits: &'f [E],
 }
 
+/// Rows the checks of one entry hold on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gating<E> {
+    /// Every row, the checks ungated.
+    Always,
+
+    /// No row, the checks dropped and each cell they
+    /// pin off their gate held at zero on every row.
+    Never,
+
+    /// Rows where this bit holds 1.
+    Bit(E),
+}
+
+/// Label every root of one entry carries, and the gate its checks hold under.
+#[derive(Clone, Copy)]
+pub struct Roots<E> {
+    pub label: &'static str,
+    pub gate: Gating<E>,
+}
+
 /// Result faces one entry writes. Callers keep one and
 /// hand it to each entry in turn, which clears it first.
 pub struct Out<E> {
     pub word: Option<E>,
     pub bits: Vec<E>,
+
+    checks: Vec<E>,
 }
 
 impl<E> Default for Out<E> {
@@ -183,13 +237,14 @@ impl<E> Default for Out<E> {
         Self {
             word: None,
             bits: Vec::new(),
+            checks: Vec::new(),
         }
     }
 }
 
 /// One operand's value for the witness, held as tower coordinates,
 /// which for words are their bits. `width` is the operand's bit width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Zeroize)]
 pub struct Operand {
     pub value: u128,
     pub width: u8,
@@ -219,13 +274,14 @@ pub enum Cell {
     Field(Tower),
 }
 
-/// Polynomial degrees one entry produces, of its result
-/// and of its highest constraint, zero when it emits none.
-/// Assembly checks both against the degree budget.
+/// Polynomial degrees one entry produces, of its result, of its
+/// highest constraint and of its highest check before its gate,
+/// zero where it emits none. Layout fits each to the budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Degree {
     pub result: u32,
     pub constraints: u32,
+    pub checks: u32,
 }
 
 /// Mismatch between entry and what its caller handed it,
@@ -266,6 +322,12 @@ impl Entry {
     /// amounts and bounds, where the op takes them, come after.
     pub fn operands(self) -> usize {
         usize::from(self.operands)
+    }
+
+    /// Counts the bits operand `operand` holds, the length of its bit
+    /// face, a static integer operand taking the width the op gives it.
+    pub fn operand_width(self, operand: usize) -> u8 {
+        self.widths[operand]
     }
 
     /// Faces of operand `operand` this entry needs to produce
@@ -322,6 +384,26 @@ impl Entry {
     /// as `inv`'s is, which lets layout place the value in that cell.
     pub fn result_cell(self) -> bool {
         matches!(self.lowering, Lowering::Inverse)
+    }
+
+    /// Tells whether this entry writes checks, roots that
+    /// hold only where its op runs, the rows its gate marks.
+    pub fn checks(self) -> bool {
+        matches!(
+            self.lowering,
+            Lowering::Add { checked: true }
+                | Lowering::Sub { checked: true }
+                | Lowering::Negate { checked: true }
+                | Lowering::Mul { checked: true }
+                | Lowering::Inverse
+                | Lowering::Divide
+        )
+    }
+
+    /// Tells whether its cells and result hold zero on the rows its
+    /// gate leaves off, where `constrain` holds the inverse cell at zero.
+    pub fn zeroed(self) -> bool {
+        matches!(self.lowering, Lowering::Inverse | Lowering::Divide)
     }
 
     /// Cell groups this entry commits, in the order `constrain`
@@ -390,33 +472,41 @@ impl Entry {
             Lowering::Divide => (x + 1, y + 1),
         };
 
+        let checks = match (self.checks(), self.lowering) {
+            (false, _) => 0,
+            (true, Lowering::Mul { .. }) => 1,
+            (true, _) => constraints,
+        };
+
         Ok(Degree {
             result,
             constraints,
+            checks,
         })
     }
 
-    /// Emits this entry's constraints into `backend` under `label` and
-    /// result faces `need` into `out`, one `cells` expression per committed
-    /// bit or element. Refuses operand faces short of what `reads` names,
-    /// cells other than `cells()` counts and faces past `gives()`.
+    /// Emits this entry's constraints, its checks last, and its result faces,
+    /// and returns how many checks it wrote. Refuses operand faces short of
+    /// `reads`, cells other than `cells()` counts and faces past `gives()`.
     pub fn constrain<B: Backend>(
         self,
         backend: &mut B,
-        label: &'static str,
+        roots: Roots<B::Expr>,
         operands: &[Faces<'_, B::Expr>],
         cells: &[B::Expr],
         need: Need,
         out: &mut Out<B::Expr>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<usize, Refusal> {
         self.check(operands, cells, need)?;
 
         out.word = None;
+
         out.bits.clear();
+        out.checks.clear();
 
         let mut site = Site {
             backend,
-            label,
+            roots,
             operands,
             cells,
             need,
@@ -444,7 +534,11 @@ impl Entry {
             Lowering::FieldMul => linear::field_mul(&mut site),
         }
 
-        Ok(())
+        for &check in &out.checks {
+            backend.constrain(roots.label, check);
+        }
+
+        Ok(out.checks.len())
     }
 
     /// Computes one row's witness, each committed group's value into
@@ -683,7 +777,7 @@ enum Index {
 /// State of one `constrain` call, shared by the lowering functions.
 struct Site<'s, 'f, B: Backend> {
     backend: &'s mut B,
-    label: &'static str,
+    roots: Roots<B::Expr>,
     operands: &'s [Faces<'f, B::Expr>],
     cells: &'s [B::Expr],
     need: Need,
@@ -693,7 +787,34 @@ struct Site<'s, 'f, B: Backend> {
 impl<B: Backend> Site<'_, '_, B> {
     /// Adds constraint `x = 0` under the entry's label.
     fn hold(&mut self, x: B::Expr) {
-        self.backend.constrain(self.label, x);
+        self.backend.constrain(self.roots.label, x);
+    }
+
+    /// Adds check `x = 0`, times the gate where `roots` holds one.
+    fn check(&mut self, x: B::Expr) {
+        let held = match self.roots.gate {
+            Gating::Always => x,
+            Gating::Never => return,
+            Gating::Bit(gate) => self.backend.mul(gate, x),
+        };
+
+        self.out.checks.push(held);
+    }
+
+    /// Holds `cell` at zero where the gate is off, the rows
+    /// its check skips, which would otherwise leave it free.
+    fn zero_off(&mut self, cell: B::Expr) {
+        match self.roots.gate {
+            Gating::Always => {}
+            Gating::Never => self.hold(cell),
+            Gating::Bit(gate) => {
+                let one = self.backend.constant(1);
+                let off = self.backend.add(one, gate);
+                let held = self.backend.mul(off, cell);
+
+                self.hold(held);
+            }
+        }
     }
 
     /// Hands the caller the faces it asked for, built from result bits `bits`.
@@ -768,6 +889,15 @@ pub fn entry(op: Op, ty: Scalar, inputs: &[Input]) -> Option<Entry> {
         operands,
         widths,
     })
+}
+
+/// Takes the word face of operand `faces`, packing
+/// it from its bits when the caller gave none.
+pub(crate) fn word_of<B: Backend>(backend: &mut B, faces: Faces<'_, B::Expr>) -> B::Expr {
+    match faces.word {
+        Some(word) => word,
+        None => pack(backend, faces.bits),
+    }
 }
 
 /// Lowering of builtin `name` on these arguments, with
@@ -980,14 +1110,6 @@ fn pack<B: Backend>(backend: &mut B, bits: &[B::Expr]) -> B::Expr {
 
             backend.sum(&terms)
         }
-    }
-}
-
-/// Word face of operand `faces`, packed from its bits when the caller gave none.
-fn word_of<B: Backend>(backend: &mut B, faces: Faces<'_, B::Expr>) -> B::Expr {
-    match faces.word {
-        Some(word) => word,
-        None => pack(backend, faces.bits),
     }
 }
 
