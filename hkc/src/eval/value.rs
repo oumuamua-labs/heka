@@ -64,6 +64,14 @@ impl Value {
         }
     }
 
+    /// Returns the tower coordinates of a field element.
+    pub fn field(&self) -> Option<u128> {
+        match &self.0 {
+            Repr::Field(field) => Some(field.coordinates()),
+            _ => None,
+        }
+    }
+
     /// Returns the items of a list or a vector.
     pub fn items(&self) -> Option<&[Value]> {
         match &self.0 {
