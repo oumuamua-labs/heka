@@ -10,9 +10,10 @@ pub use text::Text;
 
 use super::Interpreter;
 use super::fault::Result;
-use super::prim::Need;
+use super::prim::{Entry, Need};
 use super::schedule::Schedule;
-use super::stage::range;
+use super::stage::{Rows, Staged, range};
+use super::term::Op;
 use crate::source::Span;
 
 /// Bindings that `^{:store :views}` attaches to, as refusals name them.
@@ -20,6 +21,9 @@ pub(crate) const PINNED: &str = "name of circuit or table parameter, or of loop 
 
 /// What `^{:store :views}` expects of binding that stays static or fixed.
 pub(crate) const WITNESS: &str = "witness binding";
+
+/// Highest degree any root reaches, its gate counted.
+pub(super) const BUDGET: u32 = 3;
 
 /// Column type of one committed column, bit columns aside, which `ControlBits` holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,6 +98,125 @@ impl Expansion {
     }
 }
 
+/// Rows one band marks in each block of its table:
+/// offsets `from` to `to` of each iteration of loop `scope`, or of
+/// the block where `scope` is none, on the iterations `rows` marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct Band {
+    pub(super) scope: Option<u32>,
+    pub(super) rows: Rows,
+    pub(super) from: u32,
+    pub(super) to: u32,
+}
+
+/// Rows one gated root holds on: the bit of one selector,
+/// or no bit where the selector marks every row or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Gate {
+    /// Every row of the table, the root ungated.
+    Always,
+
+    /// No row, the root dropped.
+    Never,
+
+    /// The rows the control bit of selector `selector` marks.
+    Bit(u32),
+}
+
+/// Gates the roots of one node hold on.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Gates {
+    /// Rows its checks hold on, the rows where it runs.
+    pub(super) check: Gate,
+
+    /// Rows its definition holds on, its own where it is read later.
+    pub(super) define: Gate,
+
+    /// Rows its copy root carries it from onto the next.
+    pub(super) copy: Gate,
+
+    /// Rows its value lives on, its pin holding it at zero elsewhere.
+    pub(super) live: Gate,
+}
+
+/// Selectors of the rows one call or one called table emits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ports {
+    /// `args` and `ret` services, each one where it has keys.
+    Args { args: Option<u32>, ret: Option<u32> },
+
+    /// One `:pair` service carrying the arguments, then the result.
+    Pair(Option<u32>),
+}
+
+/// Selectors of every table, each one range of bands,
+/// and the gate every gated root of the schedule holds on.
+#[derive(Debug, Default)]
+pub(super) struct Selection {
+    pub(super) bands: Vec<Band>,
+    pub(super) selectors: Vec<(u32, u32)>,
+
+    /// Range of `spans` each selector holds 1 on, one
+    /// selector per set of rows whatever bands ask it.
+    pub(super) covers: Vec<(u32, u32)>,
+
+    /// First and last row of each run of ones in one block,
+    /// sorted and disjoint within the range of one selector.
+    pub(super) spans: Vec<(u32, u32)>,
+
+    pub(super) tables: Vec<(u32, u32)>,
+    pub(super) nodes: Vec<Gates>,
+    pub(super) paths: Vec<Gate>,
+    pub(super) openings: Vec<Gate>,
+    pub(super) effects: Vec<Gate>,
+    pub(super) calls: Vec<Gate>,
+    pub(super) requests: Vec<Ports>,
+
+    /// Selectors each table answers its callers on, by table.
+    pub(super) answers: Vec<Ports>,
+
+    /// Whether bus counts emits over each selector,
+    /// which keeps its shape bounded at any height.
+    pub(super) ordered: Vec<bool>,
+
+    /// Whether each state's literal start takes a boundary
+    /// pin, its loop running once, in the main table.
+    pub(super) bounds: Vec<bool>,
+
+    /// Stream node, element and the gate of the root
+    /// tying them on the row of the element's iteration.
+    pub(super) ties: Vec<(u32, u32, Gate)>,
+}
+
+/// Sorted distinct nonzero values of each fixed column a table reads,
+/// counted to decide placement, one per one-hot bit where it is one-hot.
+#[derive(Debug)]
+struct Distinct {
+    values: Vec<u128>,
+    ranges: Vec<(u32, u32)>,
+}
+
+impl Distinct {
+    fn record(&mut self, staged: &Staged, column: u32) -> u32 {
+        let mut values: Vec<u128> = staged.values(column).filter(|&value| value != 0).collect();
+
+        values.sort_unstable();
+        values.dedup();
+
+        let (start, count) = (self.values.len() as u32, values.len() as u32);
+
+        self.values.extend(values);
+
+        self.ranges[column as usize] = (start, count);
+
+        count
+    }
+
+    fn of(&self, column: u32) -> &[u128] {
+        &self.values[range(self.ranges[column as usize])]
+    }
+}
+
 /// Storage and faces pinned on one binding by `^{:store :views}`,
 /// each beside its key's span. `binding` is the name's span, which
 /// every leaf it binds carries, `at` and `key` the first key's.
@@ -108,7 +231,7 @@ pub(crate) struct Override {
 
 /// What one expander entry holds, in the order it holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Holder {
+pub(super) enum Holder {
     /// Value of node `node`, which its readers take through faces
     /// `need`, its place decided by the author where `forced`.
     Value { node: u32, need: Need, forced: bool },
@@ -119,8 +242,8 @@ enum Holder {
     /// Fixed column `column` of the staged graph.
     Column { column: u32 },
 
-    /// Selector `column` placed on row `row` of each block it gates alone.
-    Gate { column: u32, row: u32 },
+    /// Control bit of selector `selector`, one on the rows its bands mark.
+    Gate { selector: u32 },
 
     /// One-hot bits of fixed column `column`, one per distinct nonzero value.
     OneHot { column: u32, count: u32 },
@@ -144,7 +267,9 @@ struct Plan {
 }
 
 /// Physical columns of every table of one schedule, each expander
-/// entry with the values, cells and fixed columns it holds.
+/// entry with the values, cells and fixed columns it holds, and
+/// for each node its entry, the faces its readers take, whether it
+/// commits or folds into its assertion, and the degree it reaches.
 #[derive(Debug)]
 pub struct Layout {
     schedule: Schedule,
@@ -152,6 +277,15 @@ pub struct Layout {
     expansions: Vec<Expansion>,
     held: Vec<(u32, u32)>,
     holders: Vec<Holder>,
+    selection: Selection,
+    entries: Vec<Option<Entry>>,
+    computed: Vec<Option<Entry>>,
+    needs: Vec<Need>,
+    commits: Vec<bool>,
+    asserted: Vec<bool>,
+    degrees: Vec<u32>,
+    crosses: Vec<bool>,
+    distinct: Distinct,
 }
 
 impl Layout {
@@ -171,6 +305,60 @@ impl Layout {
 
         Some(&self.expansions[range(plan.expansions)])
     }
+
+    pub(super) fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+
+    pub(super) fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// Lists the expander entries of table `table` with what each holds.
+    pub(super) fn entries(&self, table: usize) -> impl Iterator<Item = (Expansion, &[Holder])> {
+        range(self.plans[table].expansions)
+            .map(|at| (self.expansions[at], &self.holders[range(self.held[at])]))
+    }
+
+    pub(super) fn entry(&self, node: u32) -> Option<Entry> {
+        self.entries[node as usize]
+    }
+
+    /// Gives the entry composed hint-only node `node`
+    /// is filled through, which writes no constraint.
+    pub(super) fn computed(&self, node: u32) -> Option<Entry> {
+        self.computed[node as usize]
+    }
+
+    pub(super) fn need(&self, node: u32) -> Need {
+        self.needs[node as usize]
+    }
+
+    pub(super) fn commits(&self, node: u32) -> bool {
+        self.commits[node as usize]
+    }
+
+    /// Tells whether `=` node `node` folds into the one assertion
+    /// reading it, which then holds its operands equal.
+    pub(super) fn asserted(&self, node: u32) -> bool {
+        self.asserted[node as usize]
+    }
+
+    /// Gives the degree node `node` reaches, 1 where it commits.
+    pub(super) fn degree(&self, node: u32) -> u32 {
+        self.degrees[node as usize]
+    }
+
+    /// Tells whether node `node` is read on later row than its own.
+    pub(super) fn crosses(&self, node: u32) -> bool {
+        self.crosses[node as usize]
+    }
+
+    /// Lists the distinct values of fixed column `column`, which
+    /// are its one-hot bits only where layout places it one-hot.
+    pub(super) fn one_hot(&self, column: u32) -> &[u128] {
+        self.distinct.of(column)
+    }
 }
 
 /// Lays out every table of `schedule`, refusing at
@@ -179,5 +367,14 @@ impl Layout {
 pub(crate) fn layout(schedule: Schedule, overrides: &[Override]) -> Result<Layout> {
     let demand = demand::Demand::new(&schedule, overrides)?;
 
-    Ok(place::place(schedule, &demand))
+    Ok(place::place(schedule, demand))
+}
+
+/// Gives the form that witness op `op` with an entry
+/// comes from, as faults and constraint labels name it.
+pub(super) fn form(op: Op) -> &'static str {
+    match op {
+        Op::Prim(name) => name,
+        _ => "if",
+    }
 }

@@ -2,21 +2,26 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::slice;
 
-use crate::eval::check::EffectKind;
+use crate::eval::assembly::rows::Grid;
+use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
-use crate::eval::layout::{Override, Storage};
+use crate::eval::layout::{BUDGET, Band, Gate, Gates, Override, Ports, Selection, Storage, form};
 use crate::eval::prim::{self, Entry, Input, Need};
 use crate::eval::schedule::Schedule;
 use crate::eval::stage::{Constant, Rows, Staged, Table, range};
-use crate::eval::term::{Arg, Op, Phase, Scalar, SeedKind};
-
-/// Highest degree any root reaches, its gate counted.
-const BUDGET: u32 = 3;
+use crate::eval::term::{Arg, DIVISIONS, Op, Phase, Scalar, SeedKind, TermId};
 
 pub(super) struct Demand {
     pub(super) entries: Vec<Option<Entry>>,
+
+    /// Entry each composed hint-only node is filled
+    /// through, which writes no constraint.
+    pub(super) computed: Vec<Option<Entry>>,
+
     pub(super) needs: Vec<Need>,
     pub(super) commits: Vec<bool>,
 
@@ -25,10 +30,6 @@ pub(super) struct Demand {
 
     /// `=` nodes folded into the one assertion reading them.
     pub(super) asserted: Vec<bool>,
-
-    /// Fixed columns that root or bus gates on, each beside the row
-    /// of its owner's block where the gate fires, sorted and distinct.
-    pub(super) gates: Vec<(u32, u32)>,
 
     /// Storage that `^{:store}` names for the node.
     pub(super) stores: Vec<Option<Storage>>,
@@ -39,12 +40,24 @@ pub(super) struct Demand {
     /// Fixed columns that index gathers, which take one-hot selectors.
     pub(super) gathered: Vec<bool>,
 
+    pub(super) selection: Selection,
+    pub(super) degrees: Vec<u32>,
+
+    /// Nodes read on later row than their own.
+    pub(super) crosses: Vec<bool>,
+
     readers: Vec<u32>,
-    degrees: Vec<u32>,
 
     /// Stream rows holding each input, counting two for every
     /// stream but one of top-level loop, which runs once.
     streams: Vec<u32>,
+
+    /// Last row of its own scope's block that reads each node.
+    reach: Vec<u32>,
+
+    /// Rows of outer scope that carry node after its loop ends,
+    /// as node, scope, row where the loop ends and last reader's row.
+    beyond: Vec<(u32, Option<u32>, u32, u32)>,
 }
 
 impl Demand {
@@ -54,17 +67,21 @@ impl Demand {
 
         let mut demand = Self {
             entries: vec![None; count],
+            computed: vec![None; count],
             needs: vec![Need::default(); count],
             commits: vec![false; count],
             whole: vec![false; count],
             asserted: vec![false; count],
-            gates: Vec::new(),
             stores: vec![None; count],
             forced: vec![false; count],
             gathered: vec![false; staged.columns().len()],
+            selection: Selection::default(),
             readers: vec![0; count],
             degrees: vec![0; count],
             streams: vec![0; count],
+            crosses: vec![false; count],
+            reach: (0..count as u32).map(|at| schedule.row(at)).collect(),
+            beyond: Vec::new(),
         };
 
         for (at, table) in staged.tables().iter().enumerate() {
@@ -72,12 +89,12 @@ impl Demand {
             demand.count(staged, table);
             demand.read(schedule, at, table);
             demand.pin(staged, table, overrides)?;
-            demand.cross(schedule, table);
+            demand.cross(schedule, at, table)?;
             demand.budget(staged, table)?;
+            demand.widen(staged, table);
+            demand.view(staged, table);
+            demand.select(schedule, at, table)?;
         }
-
-        demand.gates.sort_unstable();
-        demand.gates.dedup();
 
         Ok(demand)
     }
@@ -87,19 +104,27 @@ impl Demand {
         for at in range(table.nodes) {
             let node = &staged.nodes()[at];
 
-            if node.phase != Phase::Witness || !matches!(node.op, Op::Prim(_) | Op::Select) {
-                continue;
-            }
+            let op = match node.op {
+                _ if node.phase != Phase::Witness => continue,
+                Op::Prim(_) | Op::Select => node.op,
+                Op::Computed(name) if !DIVISIONS.contains(&name) => Op::Prim(name),
+                _ => continue,
+            };
 
-            let refused = || Error::from(Fault::Lowering(name(node.op))).at(node.span);
+            let refused = || Error::from(Fault::Lowering(form(op))).at(node.span);
 
             inputs.clear();
 
             for &arg in &staged.args()[range(node.args)] {
-                inputs.push(input(staged, arg).ok_or_else(refused)?);
+                inputs.push(input(staged, arg));
             }
 
-            self.entries[at] = Some(prim::entry(node.op, node.ty, &inputs).ok_or_else(refused)?);
+            let entry = prim::entry(op, node.ty, &inputs).ok_or_else(refused)?;
+
+            match node.op {
+                Op::Computed(_) => self.computed[at] = Some(entry),
+                _ => self.entries[at] = Some(entry),
+            }
         }
 
         Ok(())
@@ -145,13 +170,7 @@ impl Demand {
         let staged = schedule.staged();
         let args = staged.args();
 
-        for (offset, looped) in staged.loops()[range(table.loops)].iter().enumerate() {
-            let index = table.loops.0 + offset as u32;
-
-            if looped.parent.is_some() {
-                self.gate(looped.rows, schedule.start(index));
-            }
-
+        for looped in &staged.loops()[range(table.loops)] {
             for state in &staged.states()[range(looped.states)] {
                 self.needs[state.node as usize].word = true;
 
@@ -159,8 +178,6 @@ impl Demand {
             }
 
             for path in &staged.paths()[range(looped.paths)] {
-                self.gate(path.selector, schedule.block(index) - 1);
-
                 for &next in &args[range(path.next)] {
                     self.take_word(next);
                 }
@@ -177,13 +194,6 @@ impl Demand {
             let operands = &args[range(effect.args)];
             match effect.kind {
                 EffectKind::Assert => {
-                    let row = match operands.first() {
-                        Some(&Arg::Term(term)) => schedule.row(term.index() as u32),
-                        _ => 0,
-                    };
-
-                    self.gate(effect.selector, row);
-
                     for &arg in operands {
                         self.assert(staged, arg);
                     }
@@ -196,87 +206,25 @@ impl Demand {
             }
         }
 
-        for (offset, call) in staged.calls()[range(table.calls)].iter().enumerate() {
-            self.gate(
-                call.selector,
-                schedule.call_row(table.calls.0 + offset as u32),
-            );
-
+        for call in &staged.calls()[range(table.calls)] {
             for &arg in &args[range(call.args)] {
                 self.take_whole(arg);
             }
-        }
 
-        for at in range(table.nodes).rev() {
-            let node = &staged.nodes()[at];
-            let operands = &args[range(node.args)];
-            let need = self.needs[at];
-
-            match (node.op, self.entries[at]) {
-                (_, Some(_)) if self.asserted[at] => {
-                    for &arg in operands {
-                        self.take_word(arg);
-                    }
-                }
-                (_, Some(entry)) => {
-                    for (operand, &arg) in operands.iter().take(entry.operands()).enumerate() {
-                        if let Arg::Term(term) = arg {
-                            join(&mut self.needs[term.index()], entry.reads(operand, need));
-                        }
-                    }
-                }
-                (Op::Commit, _) => {
-                    for &arg in operands {
-                        self.take_word(arg);
-                    }
-                }
-                (Op::Stream, _) => {
-                    let looped = schedule
-                        .scope(at as u32)
-                        .map(|scope| &staged.loops()[scope as usize]);
-
-                    let (rows, reach) = match looped {
-                        Some(looped) => {
-                            let rows = match looped.parent {
-                                Some(_) => 2,
-                                None => 1,
-                            };
-
-                            (rows, (looped.trip as usize).saturating_add(1))
-                        }
-                        None => (2, usize::MAX),
-                    };
-
-                    for &arg in operands.iter().take(reach) {
-                        if let Arg::Term(term) = arg {
-                            let element = term.index();
-                            match staged.nodes()[element].op {
-                                Op::Input => self.streams[element] += rows,
-                                _ => self.needs[element].word = true,
-                            }
-                        }
-                    }
-                }
-                (Op::Gather, _) => {
-                    if let Some((&index, elements)) = operands.split_first() {
-                        self.take_word(index);
-
-                        if let Arg::Term(term) = index
-                            && let Op::Column(column) = staged.nodes()[term.index()].op
-                        {
-                            self.gathered[column as usize] = true;
-                        }
-
-                        for &arg in elements {
-                            if let Arg::Term(term) = arg {
-                                join(&mut self.needs[term.index()], need);
-                            }
-                        }
-                    }
-                }
-                _ => {}
+            for result in range(call.results) {
+                self.needs[result].word = true;
+                self.whole[result] = true;
             }
         }
+
+        if table_at > 0 {
+            for &result in &args[range(table.results)] {
+                self.take_whole(result);
+            }
+        }
+
+        self.stream(schedule, table);
+        self.spread(staged, table);
 
         for at in range(table.nodes) {
             let node = &staged.nodes()[at];
@@ -304,9 +252,7 @@ impl Demand {
             }
 
             let read = self.needs[at] != Need::default() || self.whole[at];
-
-            let bits =
-                self.entries[at].is_some_and(|entry| self.needs[at].bits && !entry.gives().bits);
+            let bits = self.ungiven_bits(at);
 
             self.commits[at] |= match op {
                 Op::State | Op::Returned(_) | Op::Commit => true,
@@ -318,6 +264,139 @@ impl Demand {
 
             self.forced[at] = op == Op::Commit;
         }
+    }
+
+    fn stream(&mut self, schedule: &Schedule, table: &Table) {
+        let staged = schedule.staged();
+
+        for at in range(table.nodes) {
+            let node = &staged.nodes()[at];
+
+            if node.op != Op::Stream {
+                continue;
+            }
+
+            let looped = schedule
+                .scope(at as u32)
+                .map(|scope| &staged.loops()[scope as usize]);
+
+            let (rows, reach) = match looped {
+                Some(looped) => {
+                    let rows = match looped.parent {
+                        Some(_) => 2,
+                        None => 1,
+                    };
+
+                    (rows, (looped.trip as usize).saturating_add(1))
+                }
+                None => (2, usize::MAX),
+            };
+
+            for &arg in staged.args()[range(node.args)].iter().take(reach) {
+                if let Arg::Term(term) = arg {
+                    let element = term.index();
+                    match staged.nodes()[element].op {
+                        Op::Input => self.streams[element] += rows,
+                        _ => self.needs[element].word = true,
+                    }
+                }
+            }
+        }
+    }
+
+    fn spread(&mut self, staged: &Staged, table: &Table) {
+        let args = staged.args();
+
+        for at in range(table.nodes).rev() {
+            let node = &staged.nodes()[at];
+            let operands = &args[range(node.args)];
+            let need = self.needs[at];
+
+            match (node.op, self.entries[at]) {
+                (_, Some(_)) if self.asserted[at] => {
+                    for &arg in operands {
+                        self.take_word(arg);
+                    }
+                }
+                (_, Some(entry)) => {
+                    for (operand, &arg) in operands.iter().take(entry.operands()).enumerate() {
+                        if let Arg::Term(term) = arg {
+                            join(&mut self.needs[term.index()], entry.reads(operand, need));
+                        }
+                    }
+                }
+                (Op::Commit, _) => {
+                    for &arg in operands {
+                        self.take_word(arg);
+                    }
+                }
+                (Op::Gather, _) => {
+                    if let Some((&index, elements)) = operands.split_first() {
+                        self.take_word(index);
+
+                        if let Arg::Term(term) = index
+                            && let Op::Column(column) = staged.nodes()[term.index()].op
+                        {
+                            self.gathered[column as usize] = true;
+                        }
+
+                        for &arg in elements {
+                            if let Arg::Term(term) = arg {
+                                join(&mut self.needs[term.index()], need);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Gives bit faces to each uncommitted value of degree above 1 that
+    /// a path passes to a state read through bits, for its transition
+    /// to hold bit by bit, committing each field op that then needs bits.
+    fn widen(&mut self, staged: &Staged, table: &Table) {
+        let args = staged.args();
+
+        let mut wider = false;
+        for looped in &staged.loops()[range(table.loops)] {
+            let states = &staged.states()[range(looped.states)];
+
+            for path in &staged.paths()[range(looped.paths)] {
+                for (state, &next) in states.iter().zip(&args[range(path.next)]) {
+                    let Arg::Term(term) = next else {
+                        continue;
+                    };
+
+                    let value = term.index();
+                    let gives = self.entries[value].is_some_and(|entry| entry.gives().bits);
+                    let heavy = !self.commits[value] && self.degrees[value] > 1;
+                    let read = self.needs[state.node as usize].bits;
+
+                    if gives && heavy && read && !self.needs[value].bits {
+                        self.needs[value].bits = true;
+                        wider = true;
+                    }
+                }
+            }
+        }
+
+        if !wider {
+            return;
+        }
+
+        self.spread(staged, table);
+
+        for at in range(table.nodes) {
+            if self.ungiven_bits(at) && !self.commits[at] {
+                self.commits[at] = true;
+                self.degrees[at] = 1;
+            }
+        }
+    }
+
+    fn ungiven_bits(&self, at: usize) -> bool {
+        self.entries[at].is_some_and(|entry| self.needs[at].bits && !entry.gives().bits)
     }
 
     fn pin(&mut self, staged: &Staged, table: &Table, overrides: &[Override]) -> Result<()> {
@@ -388,7 +467,7 @@ impl Demand {
         Ok(())
     }
 
-    fn cross(&mut self, schedule: &Schedule, table: &Table) {
+    fn cross(&mut self, schedule: &Schedule, table_at: usize, table: &Table) -> Result<()> {
         let staged = schedule.staged();
         let args = staged.args();
 
@@ -449,6 +528,45 @@ impl Demand {
             readers.extend(args[range(call.args)].iter().map(|&arg| (site, arg)));
         }
 
+        if table_at > 0 && table.protocol == Protocol::Args {
+            let (inputs, results) = answers(schedule, table);
+
+            if let Some(row) = inputs {
+                for at in range(table.nodes) {
+                    if staged.nodes()[at].op == Op::Input {
+                        readers.push(((None, row), Arg::Term(TermId::new(at as u32))));
+                    }
+                }
+            }
+
+            if let Some(row) = results {
+                readers.extend(
+                    args[range(table.results)]
+                        .iter()
+                        .map(|&arg| ((None, row), arg)),
+                );
+            }
+        }
+
+        for effect in &staged.effects()[range(table.effects)] {
+            for &arg in &args[range(effect.args)] {
+                let Arg::Term(term) = arg else {
+                    continue;
+                };
+
+                let reader = match effect.kind {
+                    EffectKind::Assert => "assert",
+                    EffectKind::Publish => "publish",
+                };
+
+                let row = schedule
+                    .ready_in(term.index() as u32, effect.owner)
+                    .ok_or_else(|| Error::from(Fault::Unready(reader)).at(effect.span))?;
+
+                readers.push(((effect.owner, row), arg));
+            }
+        }
+
         for ((scope, row), arg) in readers {
             let Arg::Term(term) = arg else {
                 continue;
@@ -465,7 +583,71 @@ impl Demand {
 
             let ready = schedule.ready_in(operand as u32, scope);
 
-            self.commits[operand] |= ready.is_none_or(|ready| ready != row);
+            if ready.is_none_or(|ready| ready != row) {
+                self.commits[operand] = true;
+                self.crosses[operand] = true;
+                self.asserted[operand] = false;
+
+                self.carry(schedule, operand as u32, (scope, row), ready);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn carry(
+        &mut self,
+        schedule: &Schedule,
+        node: u32,
+        (scope, row): (Option<u32>, u32),
+        ready: Option<u32>,
+    ) {
+        let loops = schedule.staged().loops();
+        let own = schedule.scope(node);
+        let at = node as usize;
+
+        if scope == own {
+            self.reach[at] = self.reach[at].max(row);
+
+            return;
+        }
+
+        if let (Some(_), Some(mut inner)) = (ready, own) {
+            self.reach[at] = schedule.block(inner) - 1;
+
+            loop {
+                let outer = loops[inner as usize].parent;
+                let end = schedule.start(inner) + schedule.run_rows(inner) - 1;
+
+                if outer == scope {
+                    self.beyond.push((node, outer, end, row));
+
+                    return;
+                }
+
+                let Some(next) = outer else {
+                    return;
+                };
+
+                self.beyond
+                    .push((node, outer, end, schedule.block(next) - 1));
+
+                inner = next;
+            }
+        }
+
+        let mut reader = scope;
+        while let Some(looped) = reader {
+            let parent = loops[looped as usize].parent;
+
+            if parent == own {
+                let end = schedule.start(looped) + schedule.run_rows(looped) - 1;
+                self.reach[at] = self.reach[at].max(end);
+
+                return;
+            }
+
+            reader = parent;
         }
     }
 
@@ -478,7 +660,8 @@ impl Demand {
             for at in range(table.nodes) {
                 let node = &staged.nodes()[at];
                 let inputs = &args[range(node.args)];
-                let miscounted = || Error::from(Fault::Miscount(name(node.op))).at(node.span);
+
+                let miscounted = || Error::from(Fault::Miscount(form(node.op))).at(node.span);
 
                 let degree = match (self.entries[at], node.op) {
                     (Some(_), _) if self.asserted[at] => inputs
@@ -493,8 +676,11 @@ impl Demand {
                         operands.extend(inputs.iter().map(|&arg| self.degree(arg)));
 
                         let declared = entry.degree(&operands).map_err(|_| miscounted())?;
+                        let gated = u32::from(self.crosses[at]);
+
                         let over = declared.constraints > BUDGET
-                            || (self.commits[at] && declared.result > BUDGET);
+                            || (entry.checks() && declared.checks + 1 > BUDGET)
+                            || (self.commits[at] && declared.result.max(1) + gated > BUDGET);
 
                         if over && let Some(heaviest) = self.heaviest(inputs) {
                             let deepest = self.split(staged, heaviest);
@@ -514,7 +700,7 @@ impl Demand {
                         let degree = 1 + highest.unwrap_or(0);
 
                         if self.commits[at]
-                            && degree > BUDGET
+                            && degree + u32::from(self.crosses[at]) > BUDGET
                             && let Some(heaviest) = self.heaviest(elements)
                         {
                             let deepest = self.split(staged, heaviest);
@@ -541,7 +727,7 @@ impl Demand {
                                 .heaviest(operands)
                                 .or((!self.commits[value]).then_some(value));
 
-                            if self.degree(arg) > BUDGET
+                            if self.degree(arg) + u32::from(self.crosses[at]) > BUDGET
                                 && let Some(heaviest) = split
                             {
                                 let deepest = self.split(staged, heaviest);
@@ -561,9 +747,8 @@ impl Demand {
 
             for looped in &staged.loops()[range(table.loops)] {
                 for path in &staged.paths()[range(looped.paths)] {
-                    let gate = u32::from(matches!(path.selector, Rows::Marked(_)));
                     for &next in &args[range(path.next)] {
-                        added |= self.fit(staged, next, gate);
+                        added |= self.fit(staged, next, 1);
                     }
                 }
 
@@ -574,15 +759,397 @@ impl Demand {
 
             for effect in &staged.effects()[range(table.effects)] {
                 if matches!(effect.kind, EffectKind::Assert) {
-                    let gate = u32::from(matches!(effect.selector, Rows::Marked(_)));
                     for &arg in &args[range(effect.args)] {
-                        added |= self.fit(staged, arg, gate);
+                        added |= self.fit(staged, arg, 1);
+                    }
+                }
+            }
+
+            for at in range(table.nodes) {
+                let node = &staged.nodes()[at];
+
+                if node.op == Op::Stream && self.commits[at] {
+                    for &arg in &args[range(node.args)] {
+                        added |= self.fit(staged, arg, 1);
                     }
                 }
             }
 
             if !added {
                 return Ok(());
+            }
+        }
+    }
+
+    /// Leaves uncommitted each published or bus-keyed `(bit x k)` read on its
+    /// own row whose `x` commits its bits: each reader takes the bit column of `x`.
+    fn view(&mut self, staged: &Staged, table: &Table) {
+        let args = staged.args();
+        for at in range(table.nodes) {
+            let node = &staged.nodes()[at];
+
+            let viewed = match args[range(node.args)].first() {
+                Some(&Arg::Term(term)) => {
+                    let value = term.index();
+
+                    self.commits[value] && self.needs[value].bits
+                }
+                _ => false,
+            };
+
+            if node.op == Op::Prim("bit") && self.whole[at] && !self.crosses[at] && viewed {
+                self.commits[at] = false;
+            }
+        }
+    }
+
+    fn select(&mut self, schedule: &Schedule, table_at: usize, table: &Table) -> Result<()> {
+        let staged = schedule.staged();
+        let args = staged.args();
+        let height = schedule.height(table_at);
+        let through = through(schedule, table_at, table);
+
+        let first = self.selection.selectors.len() as u32;
+
+        let mut cover = Cover::new(schedule, table_at);
+
+        self.beyond.sort_unstable();
+
+        for at in range(table.loops) {
+            let looped = &staged.loops()[at];
+            let index = at as u32;
+            let last = schedule.block(index) - 1;
+
+            for path in &staged.paths()[range(looped.paths)] {
+                let band = match through == Some(index) {
+                    true => Band {
+                        scope: None,
+                        rows: Rows::Every,
+                        from: 0,
+                        to: height.height - 2,
+                    },
+                    false => Band {
+                        scope: Some(index),
+                        rows: path.selector,
+                        from: last,
+                        to: last,
+                    },
+                };
+
+                let gate = cover.gate(&mut self.selection, &[band])?;
+                self.selection.paths.push(gate);
+            }
+
+            let once = table_at == 0 && looped.parent.is_none();
+
+            let mut seeded = false;
+            for state in &staged.states()[range(looped.states)] {
+                let bound = once && matches!(state.start, Arg::Const(_));
+
+                seeded |= !bound;
+
+                self.selection.bounds.push(bound);
+            }
+
+            let start = schedule.start(index);
+            let opening = Band {
+                scope: looped.parent,
+                rows: looped.rows,
+                from: start,
+                to: start,
+            };
+
+            let gate = match seeded {
+                true => cover.gate(&mut self.selection, &[opening])?,
+                false => Gate::Never,
+            };
+
+            self.selection.openings.push(gate);
+        }
+
+        for effect in &staged.effects()[range(table.effects)] {
+            let gate = match (effect.kind, args[range(effect.args)].first()) {
+                (EffectKind::Assert, Some(&Arg::Term(term))) => {
+                    let row = schedule
+                        .ready_in(term.index() as u32, effect.owner)
+                        .ok_or_else(|| Error::from(Fault::Unready("assert")).at(effect.span))?;
+
+                    let band = Band {
+                        scope: effect.owner,
+                        rows: effect.selector,
+                        from: row,
+                        to: row,
+                    };
+
+                    cover.gate(&mut self.selection, &[band])?
+                }
+                _ => Gate::Never,
+            };
+
+            self.selection.effects.push(gate);
+        }
+
+        for at in range(table.calls) {
+            let call = &staged.calls()[at];
+            let row = schedule.call_row(at as u32);
+
+            let band = Band {
+                scope: call.owner,
+                rows: call.selector,
+                from: row,
+                to: row,
+            };
+
+            let gate = cover.gate(&mut self.selection, &[band])?;
+            self.selection.calls.push(gate);
+
+            let ports = match staged.tables()[call.table as usize].protocol {
+                Protocol::Args => {
+                    let args = match call.args.1 {
+                        0 => None,
+                        _ => cover.port(&mut self.selection, &[band])?,
+                    };
+
+                    let ret = match call.results.1 {
+                        0 => None,
+                        _ => {
+                            let row = schedule.row(call.results.0);
+                            let band = Band {
+                                from: row,
+                                to: row,
+                                ..band
+                            };
+
+                            cover.port(&mut self.selection, &[band])?
+                        }
+                    };
+
+                    Ports::Args { args, ret }
+                }
+                Protocol::Pair => {
+                    let band = Band {
+                        to: row + 1,
+                        ..band
+                    };
+
+                    Ports::Pair(cover.port(&mut self.selection, &[band])?)
+                }
+            };
+
+            self.selection.requests.push(ports);
+        }
+
+        let (mut live, mut copy) = (Vec::new(), Vec::new());
+
+        for at in range(table.nodes) {
+            let node = &staged.nodes()[at];
+            let index = at as u32;
+
+            let own = Band {
+                scope: schedule.scope(index),
+                rows: Rows::Every,
+                from: schedule.row(index),
+                to: schedule.row(index),
+            };
+
+            let check = match self.entries[at].is_some_and(Entry::checks) {
+                true => {
+                    let band = Band {
+                        rows: staged.guard(index),
+                        ..own
+                    };
+
+                    cover.gate(&mut self.selection, &[band])?
+                }
+                false => Gate::Always,
+            };
+
+            let free = matches!(
+                node.op,
+                Op::Input | Op::State | Op::Stream | Op::Hint | Op::Returned(_)
+            );
+
+            let pinned = self.commits[at]
+                && (free || self.crosses[at])
+                && !(through.is_some() && own.scope == through);
+
+            let define = match pinned && !free {
+                true => cover.gate(&mut self.selection, &[own])?,
+                false => Gate::Always,
+            };
+
+            let (live_gate, copy_gate) = match pinned {
+                true => {
+                    let arises = match node.op {
+                        Op::Returned(call) => staged.calls()[call as usize].selector,
+                        Op::Hint | Op::Stream => staged.guard(index),
+                        _ => Rows::Every,
+                    };
+
+                    let band = Band {
+                        rows: arises,
+                        ..own
+                    };
+
+                    self.carried(index, band, &mut live, &mut copy);
+
+                    if let Op::Returned(call) = node.op
+                        && staged.tables()[staged.calls()[call as usize].table as usize].protocol
+                            == Protocol::Pair
+                    {
+                        let row = schedule.call_row(call);
+                        live.push(Band {
+                            from: row,
+                            to: row,
+                            ..band
+                        });
+                    }
+
+                    let live_gate = cover.gate(&mut self.selection, &live)?;
+                    let copy_gate = cover.gate(&mut self.selection, &copy)?;
+
+                    (live_gate, copy_gate)
+                }
+                false => (Gate::Always, Gate::Never),
+            };
+
+            self.selection.nodes.push(Gates {
+                check,
+                define,
+                copy: copy_gate,
+                live: live_gate,
+            });
+
+            if node.op == Op::Stream
+                && self.commits[at]
+                && let Some(looped) = own.scope
+            {
+                let run = &staged.loops()[looped as usize];
+                let (start, block) = (schedule.start(looped), schedule.block(looped));
+                let elements = &args[range(node.args)];
+
+                for (k, &arg) in elements.iter().enumerate().take(run.trip as usize + 1) {
+                    let tied = match arg {
+                        Arg::Term(term) => !self.streamed_only(staged, term.index()),
+                        Arg::Const(_) => true,
+                    };
+
+                    if !tied {
+                        continue;
+                    }
+
+                    let row = start + k as u32 * block + own.from;
+
+                    let band = Band {
+                        scope: run.parent,
+                        rows: run.rows,
+                        from: row,
+                        to: row,
+                    };
+
+                    let gate = cover.gate(&mut self.selection, &[band])?;
+                    self.selection.ties.push((index, k as u32, gate));
+                }
+            }
+        }
+
+        let answered = match (table_at, table.protocol) {
+            (0, _) => Ports::Args {
+                args: None,
+                ret: None,
+            },
+            (_, Protocol::Args) => {
+                let (inputs, results) = answers(schedule, table);
+
+                let mut port = |row: Option<u32>| match row {
+                    Some(row) => cover.port(&mut self.selection, &[top(row)]),
+                    None => Ok(None),
+                };
+
+                Ports::Args {
+                    args: port(inputs)?,
+                    ret: port(results)?,
+                }
+            }
+            (_, Protocol::Pair) => {
+                let looped =
+                    staged.args()[range(table.results)]
+                        .first()
+                        .and_then(|&arg| match arg {
+                            Arg::Term(term) => schedule.scope(term.index() as u32),
+                            Arg::Const(_) => None,
+                        });
+
+                let port = match looped {
+                    Some(looped) => {
+                        let opening = schedule.start(looped);
+                        let exit = opening + schedule.run_rows(looped) - 1;
+
+                        cover.port(&mut self.selection, &[top(opening), top(exit)])?
+                    }
+                    None => None,
+                };
+
+                Ports::Pair(port)
+            }
+        };
+
+        self.selection.answers.push(answered);
+
+        let count = self.selection.selectors.len() as u32 - first;
+        self.selection.tables.push((first, count));
+
+        Ok(())
+    }
+
+    /// Collects the bands where node `node` lives, from its own row
+    /// `own` to its last reader in its scope and after its loop ends,
+    /// and those copying it onto the next, its last reader's row left out.
+    fn carried(&self, node: u32, own: Band, live: &mut Vec<Band>, copy: &mut Vec<Band>) {
+        let reach = self.reach[node as usize];
+
+        live.clear();
+        copy.clear();
+
+        live.push(Band { to: reach, ..own });
+
+        if reach > own.from {
+            copy.push(Band {
+                to: reach - 1,
+                ..own
+            });
+        }
+
+        let from = self.beyond.partition_point(|&(at, ..)| at < node);
+
+        let mut entries = self.beyond[from..]
+            .iter()
+            .take_while(|&&(at, ..)| at == node)
+            .peekable();
+
+        while let Some(&(_, scope, end, mut to)) = entries.next() {
+            while let Some(&&(_, other, _, last)) = entries.peek()
+                && other == scope
+            {
+                to = to.max(last);
+
+                entries.next();
+            }
+
+            live.push(Band {
+                scope,
+                rows: Rows::Every,
+                from: end + 1,
+                to,
+            });
+
+            if to > end {
+                copy.push(Band {
+                    scope,
+                    rows: Rows::Every,
+                    from: end,
+                    to: to - 1,
+                });
             }
         }
     }
@@ -638,12 +1205,6 @@ impl Demand {
         if let Arg::Term(term) = arg {
             self.needs[term.index()].word = true;
             self.whole[term.index()] = true;
-        }
-    }
-
-    fn gate(&mut self, rows: Rows, row: u32) {
-        if let Rows::Marked(column) = rows {
-            self.gates.push((column, row));
         }
     }
 
@@ -726,13 +1287,161 @@ impl Demand {
     }
 }
 
-fn input(staged: &Staged, arg: Arg) -> Option<Input> {
+struct Cover<'a> {
+    grid: Grid,
+    staged: &'a Staged,
+    hasher: RandomState,
+    lists: HashMap<Vec<Band>, (u64, Option<u32>)>,
+    keys: HashMap<u64, Vec<u32>>,
+    kept: Vec<Band>,
+    spans: Vec<(u32, u32)>,
+}
+
+impl<'a> Cover<'a> {
+    fn new(schedule: &'a Schedule, table: usize) -> Self {
+        Self {
+            grid: Grid::new(schedule, table),
+            staged: schedule.staged(),
+            hasher: RandomState::new(),
+            lists: HashMap::new(),
+            keys: HashMap::new(),
+            kept: Vec::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    /// Decides the gate of the rows `bands` mark, each row counted
+    /// once, leaving no bit where they mark every row or none.
+    fn gate(&mut self, selection: &mut Selection, bands: &[Band]) -> Result<Gate> {
+        let gate = match self.cover(selection, bands, false)? {
+            (0, _) => Gate::Never,
+            (_, None) => Gate::Always,
+            (_, Some(selector)) => Gate::Bit(selector),
+        };
+
+        Ok(gate)
+    }
+
+    /// Picks the selector the bus counts emits over on the rows
+    /// `bands` mark, keeping its bit where they mark every row.
+    fn port(&mut self, selection: &mut Selection, bands: &[Band]) -> Result<Option<u32>> {
+        let (_, selector) = self.cover(selection, bands, true)?;
+
+        if let Some(selector) = selector {
+            selection.ordered[selector as usize] = true;
+        }
+
+        Ok(selector)
+    }
+
+    fn cover(
+        &mut self,
+        selection: &mut Selection,
+        bands: &[Band],
+        counted: bool,
+    ) -> Result<(u64, Option<u32>)> {
+        keep(bands, &mut self.kept);
+
+        let height = u64::from(self.grid.height.height);
+        let held = |rows: u64| rows > 0 && (counted || rows < height);
+
+        if let Some(&(rows, selector)) = self.lists.get(self.kept.as_slice())
+            && (selector.is_some() || !held(rows))
+        {
+            return Ok((rows, selector));
+        }
+
+        let rows = self.mark()?;
+        let selector = match held(rows) {
+            true => Some(self.find(selection)),
+            false => None,
+        };
+
+        self.lists.insert(self.kept.clone(), (rows, selector));
+
+        Ok((rows, selector))
+    }
+
+    /// Finds the selector holding 1 on the runs `mark` left, in every
+    /// block, or makes one, printed in the layout text as the kept bands.
+    fn find(&mut self, selection: &mut Selection) -> u32 {
+        let bucket = self
+            .keys
+            .entry(self.hasher.hash_one(self.spans.as_slice()))
+            .or_default();
+
+        let found = bucket.iter().copied().find(|&selector| {
+            selection.spans[range(selection.covers[selector as usize])] == self.spans[..]
+        });
+
+        if let Some(selector) = found {
+            return selector;
+        }
+
+        let selector = selection.selectors.len() as u32;
+
+        selection
+            .selectors
+            .push((selection.bands.len() as u32, self.kept.len() as u32));
+        selection.bands.extend_from_slice(&self.kept);
+        selection
+            .covers
+            .push((selection.spans.len() as u32, self.spans.len() as u32));
+        selection.spans.extend_from_slice(&self.spans);
+        selection.ordered.push(false);
+
+        bucket.push(selector);
+
+        selector
+    }
+
+    /// Collects the rows the kept bands mark into sorted disjoint runs of
+    /// one block, refusing a run past it, and counts them over every block.
+    fn mark(&mut self) -> Result<u64> {
+        self.spans.clear();
+
+        for &band in &self.kept {
+            self.grid.spans(self.staged, band, &mut self.spans);
+        }
+
+        self.spans.sort_unstable();
+        self.spans.dedup_by(|next, run| {
+            let joins = next.0.saturating_sub(1) <= run.1;
+
+            if joins {
+                run.1 = run.1.max(next.1);
+            }
+
+            joins
+        });
+
+        let height = self.grid.height;
+        let limit = match height.blocks {
+            1 => height.height,
+            _ => height.block,
+        };
+
+        if self.spans.last().is_some_and(|&(_, to)| to >= limit) {
+            return Err(Fault::Rows.into());
+        }
+
+        let rows: u64 = self
+            .spans
+            .iter()
+            .map(|&(from, to)| u64::from(to - from) + 1)
+            .sum();
+
+        Ok(rows * u64::from(height.blocks))
+    }
+}
+
+fn input(staged: &Staged, arg: Arg) -> Input {
     match arg {
-        Arg::Term(term) => Some(Input::Term(staged.nodes()[term.index()].ty)),
+        Arg::Term(term) => Input::Term(staged.nodes()[term.index()].ty),
         Arg::Const(at) => match staged.consts()[at as usize] {
-            Constant::Int(value) => value.unsigned().map(Input::Int),
-            Constant::Word(word) => Some(Input::Constant(Scalar::Word(word.width()))),
-            Constant::Field(field) => Some(Input::Constant(Scalar::Field(field.tower()))),
+            Constant::Int(value) => Input::Int(value.magnitude()),
+            Constant::Word(word) => Input::Constant(Scalar::Word(word.width())),
+            Constant::Field(field) => Input::Constant(Scalar::Field(field.tower())),
         },
     }
 }
@@ -756,14 +1465,74 @@ fn public_leaf(staged: &Staged, at: usize) -> bool {
     node.op == Op::Input && node.seed.kind == SeedKind::Public
 }
 
-fn name(op: Op) -> &'static str {
-    match op {
-        Op::Prim(name) => name,
-        _ => "if",
-    }
-}
-
 fn join(need: &mut Need, other: Need) {
     need.word |= other.word;
     need.bits |= other.bits;
+}
+
+/// Finds the loop whose transition runs on through the padding of the main
+/// table, which it fills from row 0 in one-row blocks on its one path, with
+/// no stream, hint, call or inner loop: every row then holds its values.
+fn through(schedule: &Schedule, table_at: usize, table: &Table) -> Option<u32> {
+    let staged = schedule.staged();
+    let height = schedule.height(table_at);
+
+    if table_at != 0 || height.blocks != 1 || height.height <= height.block {
+        return None;
+    }
+
+    range(table.loops).map(|at| at as u32).find(|&at| {
+        let looped = &staged.loops()[at as usize];
+
+        let plain = staged.nodes()[range(looped.nodes)]
+            .iter()
+            .all(|node| !matches!(node.op, Op::Stream | Op::Hint | Op::Returned(_)));
+
+        let leaf = staged.loops()[range(table.loops)]
+            .iter()
+            .all(|other| other.parent != Some(at));
+
+        looped.parent.is_none()
+            && looped.paths.1 == 1
+            && schedule.start(at) == 0
+            && schedule.block(at) == 1
+            && schedule.run_rows(at) == height.block
+            && plain
+            && leaf
+    })
+}
+
+fn keep(bands: &[Band], kept: &mut Vec<Band>) {
+    kept.clear();
+    kept.extend(bands.iter().copied().filter(|band| band.from <= band.to));
+    kept.sort_unstable();
+    kept.dedup();
+}
+
+fn answers(schedule: &Schedule, table: &Table) -> (Option<u32>, Option<u32>) {
+    let staged = schedule.staged();
+
+    let inputs = range(table.nodes)
+        .filter(|&at| staged.nodes()[at].op == Op::Input)
+        .map(|at| schedule.row(at as u32))
+        .max();
+
+    let results = staged.args()[range(table.results)]
+        .iter()
+        .map(|&arg| match arg {
+            Arg::Term(term) => schedule.ready(term.index() as u32),
+            Arg::Const(_) => 0,
+        })
+        .max();
+
+    (inputs, results)
+}
+
+fn top(row: u32) -> Band {
+    Band {
+        scope: None,
+        rows: Rows::Every,
+        from: row,
+        to: row,
+    }
 }

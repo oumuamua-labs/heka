@@ -11,7 +11,7 @@ use crate::eval::term::{Op, Scalar};
 use crate::eval::value::Tower;
 
 use super::demand::Demand;
-use super::{Expansion, Holder, Layout, Plan, Storage};
+use super::{Distinct, Expansion, Holder, Layout, Plan, Storage};
 
 const ARENA: u32 = 32;
 
@@ -140,6 +140,7 @@ impl Groups {
     /// whole, and as its own column where read whole or not one-hot.
     fn fixed(
         &mut self,
+        distinct: &mut Distinct,
         staged: &Staged,
         column: u32,
         ty: Scalar,
@@ -156,12 +157,7 @@ impl Groups {
             Scalar::Int(_) => return,
         };
 
-        let mut values: Vec<u128> = staged.values(column).filter(|&value| value != 0).collect();
-
-        values.sort_unstable();
-        values.dedup();
-
-        let count = values.len() as u32;
+        let count = distinct.record(staged, column);
         let cheap = count.div_ceil(ARENA) * Storage::B32.bytes() < WHOLE[slot].bytes();
         let hot = count > 0 && (gathered || (cheap && !whole));
 
@@ -334,7 +330,7 @@ impl Placer {
     }
 }
 
-pub(super) fn place(schedule: Schedule, demand: &Demand) -> Layout {
+pub(super) fn place(schedule: Schedule, demand: Demand) -> Layout {
     let mut placer = Placer {
         plans: Vec::new(),
         expansions: Vec::new(),
@@ -344,9 +340,14 @@ pub(super) fn place(schedule: Schedule, demand: &Demand) -> Layout {
 
     let staged = schedule.staged();
 
+    let mut distinct = Distinct {
+        values: Vec::new(),
+        ranges: vec![(0, 0); staged.columns().len()],
+    };
+
     let mut reads = vec![(Need::default(), false); staged.columns().len()];
-    for table in staged.tables() {
-        let groups = sort(staged, demand, table, &mut reads);
+    for (at, table) in staged.tables().iter().enumerate() {
+        let groups = sort(staged, &demand, at, table, &mut reads, &mut distinct);
         let plan = placer.emit(groups);
 
         placer.plans.push(plan);
@@ -358,10 +359,26 @@ pub(super) fn place(schedule: Schedule, demand: &Demand) -> Layout {
         expansions: placer.expansions,
         held: placer.held,
         holders: placer.holders,
+        selection: demand.selection,
+        entries: demand.entries,
+        computed: demand.computed,
+        needs: demand.needs,
+        commits: demand.commits,
+        asserted: demand.asserted,
+        degrees: demand.degrees,
+        crosses: demand.crosses,
+        distinct,
     }
 }
 
-fn sort(staged: &Staged, demand: &Demand, table: &Table, reads: &mut [(Need, bool)]) -> Groups {
+fn sort(
+    staged: &Staged,
+    demand: &Demand,
+    table_at: usize,
+    table: &Table,
+    reads: &mut [(Need, bool)],
+    distinct: &mut Distinct,
+) -> Groups {
     let mut groups = Groups::default();
 
     reads.fill((Need::default(), false));
@@ -387,7 +404,7 @@ fn sort(staged: &Staged, demand: &Demand, table: &Table, reads: &mut [(Need, boo
         }
 
         if let Some(entry) = demand.entries[at]
-            && !(entry.result_cell() && demand.commits[at])
+            && !(entry.result_cell() && demand.commits[at] && !demand.crosses[at])
         {
             groups.cells(index, entry);
         }
@@ -406,16 +423,21 @@ fn sort(staged: &Staged, demand: &Demand, table: &Table, reads: &mut [(Need, boo
         let read = need != Need::default() || whole || gathered;
 
         if read && range(table.loops).contains(&(fixed.owner as usize)) {
-            groups.fixed(staged, column as u32, fixed.ty, (need, whole), gathered);
+            groups.fixed(
+                distinct,
+                staged,
+                column as u32,
+                fixed.ty,
+                (need, whole),
+                gathered,
+            );
         }
     }
 
-    for &(column, row) in &demand.gates {
-        let owner = staged.columns()[column as usize].owner as usize;
-
-        if range(table.loops).contains(&owner) {
-            groups.control.push(Holder::Gate { column, row });
-        }
+    for selector in range(demand.selection.tables[table_at]) {
+        groups.control.push(Holder::Gate {
+            selector: selector as u32,
+        });
     }
 
     groups

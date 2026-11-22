@@ -63,8 +63,22 @@ impl fmt::Display for Text<'_> {
                         }
                         Holder::Cells { node, count } => write!(f, " [{node} :cells {count}]")?,
                         Holder::Column { column } => write!(f, " [:column {column}]")?,
-                        Holder::Gate { column, row } => {
-                            write!(f, " [:column {column} :row {row}]")?
+                        Holder::Gate { selector } => {
+                            let selection = &layout.selection;
+
+                            f.write_str(" [:gate")?;
+
+                            let bands = selection.selectors[selector as usize];
+                            for band in &selection.bands[range(bands)] {
+                                match band.scope {
+                                    Some(scope) => write!(f, " [{scope} ")?,
+                                    None => f.write_str(" [nil ")?,
+                                }
+
+                                write!(f, "{} {} {}]", band.rows, band.from, band.to)?;
+                            }
+
+                            f.write_str("]")?
                         }
                         Holder::OneHot { column, count } => {
                             write!(f, " [:column {column} :one-hot {count}]")?
