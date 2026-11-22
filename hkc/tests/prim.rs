@@ -10,10 +10,12 @@ use hekate_math::{
 };
 use hekate_program::circuit::Circuit;
 use hekate_program::constraint::builder::{ConstraintSystem, Expr};
+use hekate_program::constraint::{ConstraintAst, ConstraintExpr, ExprId};
 use hekate_program::{ProgramInstance, ProgramWitness};
 use hekate_scribble::{MutationKind, ScribbleConfig, assert_all_caught};
 use hkc::eval::prim::{
-    Backend, Build, Cell, Entry, Faces, Input, Need, Operand, Out, Refusal, Schoolbook, entry,
+    Backend, Build, Cell, Entry, Faces, Gating, Input, Need, Operand, Out, Refusal, Roots,
+    Schoolbook, divide, entry,
 };
 use hkc::eval::term::{Op, Scalar};
 use hkc::eval::value::Tower;
@@ -467,6 +469,7 @@ fn build<'a, B: Backend<Expr = Expr<'a, F>>>(
     backend: &mut B,
     case: &Case,
     groups: &[u128],
+    gate: Gating<Expr<'a, F>>,
     row: &mut Vec<Flat<F>>,
     cells: &mut Vec<(usize, u128)>,
 ) -> Out<Expr<'a, F>> {
@@ -527,8 +530,13 @@ fn build<'a, B: Backend<Expr = Expr<'a, F>>>(
 
     let mut out = Out::default();
 
+    let roots = Roots {
+        label: "prim",
+        gate,
+    };
+
     case.entry
-        .constrain(backend, "prim", &faces, &exprs, need, &mut out)
+        .constrain(backend, roots, &faces, &exprs, need, &mut out)
         .unwrap();
 
     out
@@ -560,7 +568,16 @@ fn agree(case: &Case, mutate: bool) {
 
     let roots = {
         let mut backend = Build::new(&cs);
-        let out = build(&cs, &mut backend, case, &groups, &mut row, &mut cells);
+
+        let out = build(
+            &cs,
+            &mut backend,
+            case,
+            &groups,
+            Gating::Always,
+            &mut row,
+            &mut cells,
+        );
         let roots = cs.num_roots();
 
         cs.constrain(out.word.unwrap());
@@ -573,7 +590,7 @@ fn agree(case: &Case, mutate: bool) {
     };
 
     let ast = cs.build();
-    let zero = F::ZERO.to_hardware();
+    let zero = Flat::from_raw(F::ZERO);
     let evals = ast.evaluate(&row, &row);
     let holds = evals[..roots].iter().all(|eval| *eval == zero);
 
@@ -641,6 +658,7 @@ fn degrees(case: &Case) {
                 &mut backend,
                 case,
                 &groups,
+                Gating::Always,
                 &mut Vec::new(),
                 &mut Vec::new(),
             );
@@ -659,6 +677,7 @@ fn degrees(case: &Case) {
                 &mut quiet,
                 case,
                 &groups,
+                Gating::Always,
                 &mut Vec::new(),
                 &mut Vec::new(),
             );
@@ -673,11 +692,65 @@ fn degrees(case: &Case) {
         cs.build().max_degree() as u32
     };
 
+    let checks = {
+        let mut row = Vec::new();
+
+        let cs = ConstraintSystem::<F>::new();
+        let gate = column(&cs, &mut row, 1);
+
+        {
+            let mut backend = Build::new(&cs);
+            build(
+                &cs,
+                &mut backend,
+                case,
+                &groups,
+                Gating::Bit(gate),
+                &mut row,
+                &mut Vec::new(),
+            );
+        }
+
+        gated(&cs.build(), 0)
+    };
+
     assert_eq!(constraints, declared.constraints, "{entry:?}");
     assert!(
         result == declared.result || result == 0,
         "{entry:?} {result}"
     );
+    assert_eq!(checks, declared.checks, "{entry:?}");
+}
+
+fn gated(ast: &ConstraintAst<F>, gate: usize) -> u32 {
+    let mut nodes: Vec<(u32, bool)> = Vec::with_capacity(ast.arena.len());
+    for at in 0..ast.arena.len() {
+        let join = |(x, a): (u32, bool), (y, b): (u32, bool), product: bool| match product {
+            true => (x + y, a || b),
+            false => (x.max(y), a || b),
+        };
+
+        let node = match ast.arena.get(ExprId(at as u32)) {
+            ConstraintExpr::Cell(cell) => (1, cell.col_idx == gate && !cell.next_row),
+            ConstraintExpr::Const(_) => (0, false),
+            ConstraintExpr::Add(x, y) => join(nodes[x.0 as usize], nodes[y.0 as usize], false),
+            ConstraintExpr::Mul(x, y) => join(nodes[x.0 as usize], nodes[y.0 as usize], true),
+            ConstraintExpr::Scale(_, x) => nodes[x.0 as usize],
+            ConstraintExpr::Sum(terms) => terms.iter().fold((0, false), |sum, term| {
+                join(sum, nodes[term.0 as usize], false)
+            }),
+        };
+
+        nodes.push(node);
+    }
+
+    ast.roots
+        .iter()
+        .map(|root| nodes[root.0 as usize])
+        .filter(|&(_, reads)| reads)
+        .map(|(degree, _)| degree - 1)
+        .max()
+        .unwrap_or(0)
 }
 
 fn rows(rng: &mut Rng, bits: u32, mut draw: impl FnMut(&mut Rng, u32) -> Case) -> Vec<Case> {
@@ -788,8 +861,13 @@ fn scribble(rows: &[Case]) {
 
         let mut out = Out::default();
 
+        let roots = Roots {
+            label: "prim",
+            gate: Gating::Always,
+        };
+
         entry
-            .constrain(&mut backend, "prim", &faces, &exprs, need, &mut out)
+            .constrain(&mut backend, roots, &faces, &exprs, need, &mut out)
             .unwrap();
 
         cs.constrain(cs.col(result.index()) + out.word.unwrap());
@@ -889,7 +967,15 @@ fn witnesses(case: &Case, skip: Option<usize>, flat: &[Flat<F>]) -> (usize, usiz
     let (roots, bit_faces) = {
         let mut backend = Build::new(&cs);
 
-        let out = build(&cs, &mut backend, case, &groups, &mut row, &mut cells);
+        let out = build(
+            &cs,
+            &mut backend,
+            case,
+            &groups,
+            Gating::Always,
+            &mut row,
+            &mut cells,
+        );
         let roots = cs.num_roots();
 
         cs.constrain(out.word.unwrap());
@@ -947,6 +1033,70 @@ fn witnesses(case: &Case, skip: Option<usize>, flat: &[Flat<F>]) -> (usize, usiz
     }
 
     (holding, extras)
+}
+
+fn holds_gated(case: &Case, gate: u128) -> bool {
+    let (groups, _) = fill(case);
+
+    let mut row = Vec::new();
+
+    let cs = ConstraintSystem::<F>::new();
+    let at = column(&cs, &mut row, gate);
+
+    {
+        let mut backend = Build::new(&cs);
+        build(
+            &cs,
+            &mut backend,
+            case,
+            &groups,
+            Gating::Bit(at),
+            &mut row,
+            &mut Vec::new(),
+        );
+    }
+
+    let zero = Flat::from_raw(F::ZERO);
+
+    cs.build()
+        .evaluate(&row, &row)
+        .iter()
+        .all(|eval| *eval == zero)
+}
+
+fn holds_never(case: &Case, cell: Option<u128>) -> bool {
+    let (groups, _) = fill(case);
+
+    let mut row = Vec::new();
+    let mut cells = Vec::new();
+
+    let cs = ConstraintSystem::<F>::new();
+
+    {
+        let mut backend = Build::new(&cs);
+        build(
+            &cs,
+            &mut backend,
+            case,
+            &groups,
+            Gating::Never,
+            &mut row,
+            &mut cells,
+        );
+    }
+
+    if let Some(value) = cell {
+        for &(at, _) in &cells {
+            row[at] = F::from(value).to_hardware();
+        }
+    }
+
+    let zero = Flat::from_raw(F::ZERO);
+
+    cs.build()
+        .evaluate(&row, &row)
+        .iter()
+        .all(|eval| *eval == zero)
 }
 
 #[test]
@@ -1365,6 +1515,11 @@ fn entries_refuse_short_faces_and_counts() {
     let mut backend = Build::new(&cs);
     let mut out = Out::default();
 
+    let roots = Roots {
+        label: "prim",
+        gate: Gating::Always,
+    };
+
     let bits: Vec<Expr<'_, F>> = (0..8).map(|at| cs.col(at)).collect();
     let whole = Faces {
         word: None,
@@ -1386,7 +1541,7 @@ fn entries_refuse_short_faces_and_counts() {
     assert_eq!(
         add.constrain(
             &mut backend,
-            "prim",
+            roots,
             &[whole, short],
             &[],
             add.gives(),
@@ -1397,7 +1552,7 @@ fn entries_refuse_short_faces_and_counts() {
     assert_eq!(
         equal.constrain(
             &mut backend,
-            "prim",
+            roots,
             &[empty, whole],
             &[],
             equal.gives(),
@@ -1406,7 +1561,7 @@ fn entries_refuse_short_faces_and_counts() {
         Err(Refusal::Face { operand: 0 })
     );
     assert_eq!(
-        add.constrain(&mut backend, "prim", &[whole], &[], add.gives(), &mut out),
+        add.constrain(&mut backend, roots, &[whole], &[], add.gives(), &mut out),
         Err(Refusal::Count {
             expected: 2,
             got: 1
@@ -1415,7 +1570,7 @@ fn entries_refuse_short_faces_and_counts() {
     assert_eq!(
         slice.constrain(
             &mut backend,
-            "prim",
+            roots,
             &[whole, short],
             &[],
             slice.gives(),
@@ -1429,7 +1584,7 @@ fn entries_refuse_short_faces_and_counts() {
     assert_eq!(
         product.constrain(
             &mut backend,
-            "prim",
+            roots,
             &[field, field],
             &[],
             Need {
@@ -1443,7 +1598,7 @@ fn entries_refuse_short_faces_and_counts() {
     assert_eq!(
         add.constrain(
             &mut backend,
-            "prim",
+            roots,
             &[whole, whole],
             &bits[..6],
             add.gives(),
@@ -1551,4 +1706,72 @@ fn entries_admit_only_their_fill() {
         let (_, extras) = witnesses(case, Some(*root), &flat);
         assert!(extras > 0, "{:?} {root}", case.entry);
     }
+}
+
+#[test]
+fn checks_lapse_off_their_gate_and_refuse_on_it() {
+    let mut session = Session::new();
+
+    let u8 = Scalar::Word(8);
+    let gf8 = Scalar::Field(Tower::B8);
+
+    let refused = [
+        session.binary("+", u8, 255, 1),
+        session.binary("-", u8, 0, 1),
+        session.binary("*", u8, 16, 16),
+        session.unary("-", u8, 1),
+        session.constant("inc", u8, 255, 1),
+        session.constant("dec", u8, 0, 1),
+        session.unary("inv", gf8, 0),
+        session.binary("/", gf8, 1, 0),
+    ];
+
+    for case in &refused {
+        assert_eq!(case.expected, None, "{:?}", case.entry);
+        assert!(case.entry.checks(), "{:?}", case.entry);
+        assert!(holds_gated(case, 0), "{:?}", case.entry);
+        assert!(!holds_gated(case, 1), "{:?}", case.entry);
+    }
+}
+
+#[test]
+fn divide_matches_reference_at_every_width() {
+    let mut rng = Rng(1);
+    for width in 1..=64u8 {
+        let bits = u32::from(width);
+        let mask = mask(bits) as u64;
+
+        for _ in 0..DRAWS {
+            let (x, y) = (rng.value(bits) as u64, rng.value(bits) as u64);
+            assert_eq!(
+                divide::words(width, x, y),
+                (
+                    x.checked_div(y).unwrap_or(mask),
+                    x.checked_rem(y).unwrap_or(x)
+                ),
+                "{width} {x} {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn never_gate_drops_checks() {
+    let mut session = Session::new();
+
+    let u8 = Scalar::Word(8);
+    let gf8 = Scalar::Field(Tower::B8);
+
+    let refused = [
+        session.binary("+", u8, 255, 1),
+        session.unary("inv", gf8, 0),
+    ];
+
+    for case in &refused {
+        assert!(holds_never(case, None), "{:?}", case.entry);
+    }
+
+    let inverse = session.unary("inv", gf8, 0);
+
+    assert!(!holds_never(&inverse, Some(1)), "{:?}", inverse.entry);
 }
