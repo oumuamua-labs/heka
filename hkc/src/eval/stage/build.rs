@@ -54,6 +54,7 @@ struct Builder<'a> {
     sources: Vec<u32>,
     stack: Vec<(u32, u32)>,
     leaves: Vec<(usize, u32)>,
+    positions: Vec<u32>,
 }
 
 impl Builder<'_> {
@@ -78,12 +79,18 @@ impl Builder<'_> {
 
         self.effects_of(table)?;
 
-        let (var, protocol) = match table {
-            0 => (checked.circuit, Protocol::Args),
+        let (var, protocol, results) = match table {
+            0 => (checked.circuit, Protocol::Args, (0, 0)),
             _ => {
                 let tabled = &checked.tabled[table as usize - 1];
+                let leaves = &checked.args[super::range(tabled.results)];
 
-                (tabled.var, tabled.protocol)
+                let results = match leaves.is_empty() {
+                    true => (0, 0),
+                    false => self.operands(leaves, NONE)?,
+                };
+
+                (tabled.var, tabled.protocol, results)
             }
         };
 
@@ -96,6 +103,7 @@ impl Builder<'_> {
             loops: (first_loop, last_loop - first_loop),
             calls: (first_call, staged.calls.len() as u32 - first_call),
             effects: (first_effect, staged.effects.len() as u32 - first_effect),
+            results,
         });
 
         Ok(())
@@ -108,6 +116,10 @@ impl Builder<'_> {
         let mut next = plan
             .order
             .partition_point(|&at| loops[at as usize].range.0 < start);
+
+        let mut effect = self
+            .effects
+            .partition_point(|&at| checked.effects[at as usize].table < table);
 
         let mut stack = mem::take(&mut self.stack);
         let mut id = start;
@@ -134,6 +146,8 @@ impl Builder<'_> {
                 continue;
             }
 
+            self.place(table, &mut effect, id);
+
             while let Some(&at) = plan.order.get(next)
                 && loops[at as usize].range.0 == id
             {
@@ -156,9 +170,23 @@ impl Builder<'_> {
             self.close(staged);
         }
 
+        self.place(table, &mut effect, end);
+
         self.stack = stack;
 
         Ok(())
+    }
+
+    fn place(&mut self, table: u32, next: &mut usize, id: u32) {
+        let checked = self.checked;
+        while let Some(&index) = self.effects.get(*next)
+            && checked.effects[index as usize].table == table
+            && checked.effects[index as usize].at <= id
+        {
+            self.positions[index as usize] = self.staged.nodes.len() as u32;
+
+            *next += 1;
+        }
     }
 
     fn calls_of(&mut self, table: u32) -> Result<()> {
@@ -208,7 +236,9 @@ impl Builder<'_> {
             self.staged.effects.push(Effect {
                 kind: effect.kind,
                 args,
+                owner: (context.rows != NONE).then_some(context.rows),
                 selector,
+                at: self.positions[index as usize],
                 span: effect.span,
             });
         }
@@ -629,6 +659,7 @@ pub(super) fn build(
         sources: Vec::new(),
         stack: Vec::new(),
         leaves: Vec::new(),
+        positions: vec![0; checked.effects.len()],
     };
 
     builder.table(0, (0, checked.graph.len() as u32))?;
@@ -636,6 +667,31 @@ pub(super) fn build(
     for (at, tabled) in checked.tabled.iter().enumerate() {
         builder.table(at as u32 + 1, tabled.range)?;
     }
+
+    for guard in &wants.guards {
+        let node = builder.nodes[guard.term as usize];
+
+        if node == NONE {
+            continue;
+        }
+
+        let rows = match guard.request {
+            NONE => match builder.slice.holds(&wants.arms[range(guard.arms)])? {
+                true => Rows::Every,
+                false => Rows::Never,
+            },
+            request => builder.rows(request)?,
+        };
+
+        if rows != Rows::Every {
+            builder.staged.guards.push((node, rows));
+        }
+    }
+
+    builder
+        .staged
+        .guards
+        .sort_unstable_by_key(|&(node, _)| node);
 
     let mut staged_of = vec![NONE; checked.loops.len()];
     for (staged, &at) in builder.sources.iter().enumerate() {
@@ -648,6 +704,10 @@ pub(super) fn build(
 
     for call in &mut builder.staged.calls {
         call.owner = call.owner.map(|at| staged_of[at as usize]);
+    }
+
+    for effect in &mut builder.staged.effects {
+        effect.owner = effect.owner.map(|at| staged_of[at as usize]);
     }
 
     Ok(builder.staged)
@@ -663,7 +723,7 @@ fn settle(
 ) -> Resolved {
     let marks = (staged.store.len(ty), staged.runs.len(), staged.rows.len());
 
-    let shape = match encoder.settle(&mut staged.store, &mut staged.runs, &mut staged.rows) {
+    let shape = match encoder.settle(false, &mut staged.store, &mut staged.runs, &mut staged.rows) {
         Settled::Constant(bits) => {
             staged.consts.push(decode(bits, ty));
 
@@ -823,10 +883,10 @@ fn aligned(
 
 fn untyped(value: &Value) -> Result<Constant> {
     match &value.0 {
-        Repr::Int(int) => Ok(Constant::Int(*int)),
+        Repr::Int(int) if !int.negative() => Ok(Constant::Int(*int)),
         Repr::Word(word) => Ok(Constant::Word(*word)),
         Repr::Field(field) => Ok(Constant::Field(*field)),
-        _ => Err(Fault::Form("stage", "number in every operand").into()),
+        _ => Err(Fault::Form("stage", "number from 0 in every operand").into()),
     }
 }
 

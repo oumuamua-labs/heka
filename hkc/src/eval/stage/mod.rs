@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod build;
-mod shape;
 mod slice;
-mod text;
+
+pub(super) mod shape;
+pub(super) mod text;
 
 use std::cmp::Reverse;
+use std::fmt;
 use std::mem;
 use std::ops::Range;
 
@@ -43,6 +45,7 @@ pub struct Staged {
     rows: Vec<u32>,
     calls: Vec<Call>,
     effects: Vec<Effect>,
+    guards: Vec<(u32, Rows)>,
 }
 
 impl Staged {
@@ -105,6 +108,16 @@ impl Staged {
         &self.effects
     }
 
+    /// Gives the rows of its loop where witness node `node`
+    /// runs, which its checks hold on and its free value
+    /// arises on, every row for a node no fixed arm guards.
+    pub(super) fn guard(&self, node: u32) -> Rows {
+        match self.guards.binary_search_by_key(&node, |&(at, _)| at) {
+            Ok(at) => self.guards[at].1,
+            Err(_) => Rows::Every,
+        }
+    }
+
     /// Values fixed column `column` stores for the rows its shape
     /// names, which every other row of its loop holds at zero.
     pub(super) fn values(&self, column: u32) -> impl Iterator<Item = u128> + '_ {
@@ -116,6 +129,15 @@ impl Staged {
         | Shape::Dense(values)) = column.shape;
 
         range(values).map(move |at| self.store.get(column.ty, at as u32))
+    }
+
+    /// Reads the value fixed column `column` holds on row
+    /// `row` of its loop, counted from the loop's first row.
+    pub(super) fn value(&self, column: u32, row: u32) -> u128 {
+        let column = &self.columns[column as usize];
+        let stores = (&self.store, self.runs.as_slice(), self.rows.as_slice());
+
+        column.shape.at(column.ty, stores, row)
     }
 
     /// Counts the rows of loop `owner` that `rows` marks over all
@@ -153,7 +175,7 @@ pub(super) struct Node {
 /// Static operand of node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Constant {
-    /// Static integer.
+    /// Static integer, never negative.
     Int(Static),
 
     /// Word.
@@ -163,7 +185,20 @@ pub(super) enum Constant {
     Field(Field),
 }
 
-/// Table, the circuit's or table function's, named by the var that holds it.
+impl Constant {
+    /// Gives the tower coordinates of the constant, a word's bits,
+    /// a field element's coordinates and a static integer's magnitude.
+    pub(super) fn coordinates(self) -> u128 {
+        match self {
+            Self::Int(value) => value.magnitude(),
+            Self::Word(word) => u128::from(word.bits()),
+            Self::Field(field) => field.coordinates(),
+        }
+    }
+}
+
+/// Table, the circuit's or table function's, named by the var that
+/// holds it, with the result leaves a table function returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Table {
     pub(super) var: VarId,
@@ -172,6 +207,7 @@ pub(super) struct Table {
     pub(super) loops: (u32, u32),
     pub(super) calls: (u32, u32),
     pub(super) effects: (u32, u32),
+    pub(super) results: (u32, u32),
 }
 
 /// Loop over rows. Each of its `runs` takes `trip` rows then
@@ -227,18 +263,20 @@ pub(super) struct Call {
     pub(super) span: Span,
 }
 
-/// Assertion or publish.
+/// Assertion or publish on the rows of loop `owner`, or at
+/// table top, run in program order after the nodes below `at`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Effect {
     pub(super) kind: EffectKind,
     pub(super) args: (u32, u32),
+    pub(super) owner: Option<u32>,
     pub(super) selector: Rows,
-
-    span: Span,
+    pub(super) at: u32,
+    pub(super) span: Span,
 }
 
 /// The rows of its loop each path, call or effect runs on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Rows {
     /// Every row.
     Every,
@@ -248,6 +286,16 @@ pub(super) enum Rows {
 
     /// No row, its guards never holding.
     Never,
+}
+
+impl fmt::Display for Rows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Every => f.write_str(":every"),
+            Self::Marked(column) => write!(f, "(marked {column})"),
+            Self::Never => f.write_str(":never"),
+        }
+    }
 }
 
 /// Where the terms and loops of the check sit. Each term and loop
@@ -388,7 +436,8 @@ pub(crate) fn stage(interp: &mut Interpreter, checked: &Checked) -> Result<Stage
     let kept = slice::kept(checked, &plan)?;
 
     let mut wants = slice::wants(checked, &plan, &kept)?;
-    let mut slice = Slice::new(checked, &plan, mem::take(&mut wants.requests))?;
+    let requests = mem::take(&mut wants.requests);
+    let mut slice = Slice::new(checked, &plan, requests, &wants.arms)?;
 
     slice.run(interp)?;
 

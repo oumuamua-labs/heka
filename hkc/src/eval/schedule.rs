@@ -9,11 +9,11 @@ use crate::source::Span;
 use super::check::Protocol;
 use super::fault::{Error, Fault, Result};
 use super::stage::{Loop, Staged, Table, range};
-use super::term::{Arg, Op};
+use super::term::{Arg, Op, TermId};
 use super::{Interpreter, VarId};
 
 /// The most rows heka gives any table, the largest power of two in `u32`.
-const MAX_ROWS: u32 = 1 << 31;
+pub(super) const MAX_ROWS: u32 = 1 << 31;
 
 /// The scope of table top, outside every loop.
 const TOP: u32 = u32::MAX;
@@ -55,9 +55,29 @@ impl Schedule {
         self.timeline.loops[looped as usize].block
     }
 
+    /// Counts the rows one run of loop `looped` takes, its exit row included.
+    pub(super) fn run_rows(&self, looped: u32) -> u32 {
+        self.timeline.loops[looped as usize].rows
+    }
+
+    /// Gives the blocks of table `table` and the height that pads them.
+    pub(super) fn height(&self, table: usize) -> Height {
+        self.timeline.tables[table]
+    }
+
     /// Row of call `call` in its scope's block.
     pub(super) fn call_row(&self, call: u32) -> u32 {
         self.timeline.calls[call as usize].row
+    }
+
+    /// Finds the block of its callee that the first emit of
+    /// call `call` fills, the callee's blocks taken in rank order.
+    pub(super) fn first_block(&self, call: u32) -> u32 {
+        let first = self.timeline.calls[call as usize].first;
+        let callee = self.staged.calls()[call as usize].table;
+        let rows = caller_rows(self.staged.tables()[callee as usize].protocol);
+
+        (first / u64::from(rows)) as u32
     }
 
     /// Innermost loop holding node `node`, `None` at table top.
@@ -72,6 +92,12 @@ impl Schedule {
     pub(super) fn ready_in(&self, node: u32, scope: Option<u32>) -> Option<u32> {
         self.timeline
             .reach(&self.staged, scope.unwrap_or(TOP), node as usize)
+    }
+
+    /// Finds the row where node `node` is ready at table top,
+    /// its own row there or the exit row of the top loop holding it.
+    pub(super) fn ready(&self, node: u32) -> u32 {
+        self.timeline.top(&self.staged, node as usize)
     }
 }
 
@@ -262,6 +288,22 @@ impl Timeline {
         None
     }
 
+    fn top(&self, staged: &Staged, node: usize) -> u32 {
+        let mut at = self.scopes[node];
+
+        if at == TOP {
+            return self.rows[node];
+        }
+
+        while let Some(parent) = staged.loops()[at as usize].parent {
+            at = parent;
+        }
+
+        let placed = self.loops[at as usize];
+
+        placed.start + placed.rows - 1
+    }
+
     fn count(&mut self, staged: &Staged) -> Result<()> {
         let (tables, calls) = (staged.tables(), staged.calls());
 
@@ -327,10 +369,10 @@ impl Timeline {
 
 /// Blocks of one table, `block` rows each, padded to `height` rows.
 #[derive(Clone, Copy, Debug, Default)]
-struct Height {
-    block: u32,
-    blocks: u32,
-    height: u32,
+pub(super) struct Height {
+    pub(super) block: u32,
+    pub(super) blocks: u32,
+    pub(super) height: u32,
 }
 
 /// Rows of one loop, from `start` rows into its scope's block,
@@ -470,6 +512,21 @@ pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
     };
 
     for (at, table) in staged.tables().iter().enumerate() {
+        if table.protocol == Protocol::Pair && !paired(&staged, table) {
+            let fault = Fault::Form(
+                ":pair",
+                "table whose top loop runs once or more, starts its states at the arguments \
+                 and returns them",
+            );
+
+            let first = staged.nodes()[range(table.nodes)].first();
+
+            return Err(match first {
+                Some(node) => Error::from(fault).at(node.span),
+                None => fault.into(),
+            });
+        }
+
         timeline.tables[at].block = timeline.place(&staged, table, &mut scratch)?;
     }
 
@@ -477,6 +534,32 @@ pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
     timeline.rank(&staged);
 
     Ok(Schedule { staged, timeline })
+}
+
+fn paired(staged: &Staged, table: &Table) -> bool {
+    let results = &staged.args()[range(table.results)];
+    let inputs = range(table.nodes).filter(|&at| staged.nodes()[at].op == Op::Input);
+
+    staged.loops()[range(table.loops)].iter().any(|looped| {
+        let states = &staged.states()[range(looped.states)];
+
+        let started =
+            states
+                .iter()
+                .zip(results)
+                .zip(inputs.clone())
+                .all(|((state, &result), input)| {
+                    result == Arg::Term(TermId::new(state.node))
+                        && state.start == Arg::Term(TermId::new(input as u32))
+                });
+
+        looped.parent.is_none()
+            && looped.trip > 0
+            && !states.is_empty()
+            && states.len() == results.len()
+            && states.len() == inputs.clone().count()
+            && started
+    })
 }
 
 fn caller_rows(protocol: Protocol) -> u32 {

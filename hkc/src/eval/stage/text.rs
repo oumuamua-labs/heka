@@ -66,46 +66,10 @@ impl Text<'_> {
         scalar(f, column.ty)?;
         write!(f, " {} ", column.owner)?;
 
-        match column.shape {
-            Shape::Cadence {
-                stride,
-                count,
-                origin,
-                values,
-            } => {
-                write!(f, "(cadence {stride} {count} {origin} ")?;
-                stored(f, &staged.store, column.ty, values)?;
-            }
-            Shape::Segments { runs, values } => {
-                f.write_str("(segments [")?;
+        let (store, runs, rows) = (&staged.store, &staged.runs, &staged.rows);
+        shape(f, column.shape, column.ty, (store, runs, rows))?;
 
-                for (at, &(origin, count)) in staged.runs[range(runs)].iter().enumerate() {
-                    if at > 0 {
-                        f.write_char(' ')?;
-                    }
-
-                    write!(f, "[{origin} {count}]")?;
-                }
-
-                f.write_str("] ")?;
-                stored(f, &staged.store, column.ty, values)?;
-            }
-            Shape::Sparse { rows, values } => {
-                f.write_str("(sparse ")?;
-                numbers(
-                    f,
-                    staged.rows[range(rows)].iter().map(|&row| u128::from(row)),
-                )?;
-                f.write_char(' ')?;
-                stored(f, &staged.store, column.ty, values)?;
-            }
-            Shape::Dense(values) => {
-                f.write_str("(dense ")?;
-                stored(f, &staged.store, column.ty, values)?;
-            }
-        }
-
-        f.write_str(")]\n")
+        f.write_str("]\n")
     }
 
     fn table(&self, f: &mut fmt::Formatter<'_>, table: &Table) -> fmt::Result {
@@ -135,7 +99,7 @@ impl Text<'_> {
             write!(f, " [{} {}] ", call.results.0, call.results.1)?;
             optional(f, call.owner)?;
             f.write_char(' ')?;
-            rows(f, call.selector)?;
+            write!(f, "{}", call.selector)?;
             f.write_char(' ')?;
             self.span(f, call.span)?;
             f.write_str("]\n")?;
@@ -145,9 +109,27 @@ impl Text<'_> {
             write!(f, "[:effect :{} ", effect_word(effect.kind))?;
             self.operands(f, effect.args)?;
             f.write_char(' ')?;
-            rows(f, effect.selector)?;
+            optional(f, effect.owner)?;
             f.write_char(' ')?;
+            write!(f, "{} {} ", effect.selector, effect.at)?;
             self.span(f, effect.span)?;
+            f.write_str("]\n")?;
+        }
+
+        let (first, end) = (table.nodes.0, table.nodes.0 + table.nodes.1);
+
+        let from = staged.guards.partition_point(|&(node, _)| node < first);
+        let to = staged.guards.partition_point(|&(node, _)| node < end);
+
+        for &(node, guard) in &staged.guards[from..to] {
+            write!(f, "[:guard {node} ")?;
+            write!(f, "{guard}")?;
+            f.write_str("]\n")?;
+        }
+
+        if table.results.1 > 0 {
+            f.write_str("[:results ")?;
+            self.operands(f, table.results)?;
             f.write_str("]\n")?;
         }
 
@@ -191,7 +173,7 @@ impl Text<'_> {
 
         optional(f, looped.parent)?;
         f.write_char(' ')?;
-        rows(f, looped.rows)?;
+        write!(f, "{}", looped.rows)?;
         write!(f, " {} {} ", looped.trip, looped.runs)?;
         self.span(f, looped.span)?;
         f.write_str(" [")?;
@@ -214,7 +196,7 @@ impl Text<'_> {
             }
 
             f.write_char('[')?;
-            rows(f, path.selector)?;
+            write!(f, "{}", path.selector)?;
             f.write_char(' ')?;
             self.operands(f, path.next)?;
             f.write_char(']')?;
@@ -277,6 +259,7 @@ struct Reading<'a> {
     files: Vec<FileId>,
     staged: Staged,
     table: Option<Table>,
+    answered: bool,
     forward: Vec<(Datum, u32, Count)>,
 }
 
@@ -300,6 +283,8 @@ impl<'a> Reading<'a> {
             "loop" => self.looped(form),
             "call" => self.call(form),
             "effect" => self.effect(form),
+            "guard" => self.guard(form),
+            "results" => self.results(form),
             _ => Err(self.expected(form, "record of staged graph")),
         }
     }
@@ -421,7 +406,10 @@ impl<'a> Reading<'a> {
             loops: (staged.loops.len() as u32, 0),
             calls: (staged.calls.len() as u32, 0),
             effects: (staged.effects.len() as u32, 0),
+            results: (0, 0),
         });
+
+        self.answered = false;
 
         Ok(())
     }
@@ -532,7 +520,7 @@ impl<'a> Reading<'a> {
     fn effect(&mut self, form: Datum) -> Result<(), Diagnostic> {
         self.within(form)?;
 
-        let [_, kind, args, selector, span] = self.tuple(form)?;
+        let [_, kind, args, owner, selector, at, span] = self.tuple(form)?;
         let word = self.keyword(kind)?;
 
         let kind = EFFECTS
@@ -540,14 +528,64 @@ impl<'a> Reading<'a> {
             .find(|&kind| effect_word(kind) == word)
             .ok_or_else(|| self.expected(kind, "`:assert` or `:publish`"))?;
 
+        let nodes = self.nodes();
+
         let effect = Effect {
             kind,
             args: self.operands(args)?,
+            owner: self.table_loop(owner, "loop of its table")?,
             selector: self.rows(selector)?,
+            at: self.index_in(
+                at,
+                nodes.start..nodes.end + 1,
+                "node of its table or its end",
+            )?,
             span: self.span(span)?,
         };
 
         self.staged.effects.push(effect);
+
+        Ok(())
+    }
+
+    fn guard(&mut self, form: Datum) -> Result<(), Diagnostic> {
+        self.within(form)?;
+
+        let [_, node, rows] = self.tuple(form)?;
+
+        let at = self.index_in(node, self.nodes(), "node of its table read before it")?;
+
+        if self
+            .staged
+            .guards
+            .last()
+            .is_some_and(|&(last, _)| last >= at)
+        {
+            return Err(self.expected(node, "node past the last guarded one"));
+        }
+
+        let guard = (at, self.rows(rows)?);
+
+        self.staged.guards.push(guard);
+
+        Ok(())
+    }
+
+    fn results(&mut self, form: Datum) -> Result<(), Diagnostic> {
+        self.within(form)?;
+
+        if self.answered {
+            return Err(self.expected(form, "one results record per table"));
+        }
+
+        let [_, leaves] = self.tuple(form)?;
+        let results = self.operands(leaves)?;
+
+        if let Some(table) = &mut self.table {
+            table.results = results;
+        }
+
+        self.answered = true;
 
         Ok(())
     }
@@ -615,7 +653,8 @@ impl<'a> Reading<'a> {
 
     fn constant(&self, datum: Datum) -> Result<Constant, Diagnostic> {
         match self.forest.kind(datum) {
-            Kind::Int(int) => Ok(Constant::Int(Static::new(int.negative(), int.magnitude()))),
+            Kind::Int(int) if int.negative() => Err(self.expected(datum, "constant from 0")),
+            Kind::Int(int) => Ok(Constant::Int(Static::new(false, int.magnitude()))),
             Kind::Bool(bit) => Ok(Constant::Word(Word::new(1, u64::from(bit)))),
             Kind::List(_) => {
                 let ("as", &[ty, bits]) = self.list(datum)? else {
@@ -649,9 +688,9 @@ impl<'a> Reading<'a> {
                 ("prim", &[name]) => builtins::prim(self.symbol(name)?)
                     .map(Op::Prim)
                     .ok_or_else(|| self.expected(name, "builtin name or `bit`")),
-                ("computed", &[name]) => builtins::named(self.symbol(name)?)
-                    .map(|builtin| Op::Computed(builtin.name))
-                    .ok_or_else(|| self.expected(name, "builtin name")),
+                ("computed", &[name]) => builtins::prim(self.symbol(name)?)
+                    .map(Op::Computed)
+                    .ok_or_else(|| self.expected(name, "builtin name or `bit`")),
                 ("returned", &[call]) => self
                     .forward_ref(call, |staged| staged.calls.len())
                     .map(Op::Returned),
@@ -937,6 +976,7 @@ pub(super) fn read(
         files: Vec::new(),
         staged: Staged::default(),
         table: None,
+        answered: false,
         forward: Vec::new(),
     };
 
@@ -953,6 +993,53 @@ pub(super) fn read(
     }
 
     Ok(reading.staged)
+}
+
+/// Shows fixed shape `shape` of type `ty` as `render`
+/// shows the shape of each column, which `read` reads back.
+pub(in crate::eval) fn shape(
+    f: &mut fmt::Formatter<'_>,
+    shape: Shape,
+    ty: Scalar,
+    (store, runs, rows): (&Store, &[(u32, u32)], &[u32]),
+) -> fmt::Result {
+    match shape {
+        Shape::Cadence {
+            stride,
+            count,
+            origin,
+            values,
+        } => {
+            write!(f, "(cadence {stride} {count} {origin} ")?;
+            stored(f, store, ty, values)?;
+        }
+        Shape::Segments { runs: at, values } => {
+            f.write_str("(segments [")?;
+
+            for (at, &(origin, count)) in runs[range(at)].iter().enumerate() {
+                if at > 0 {
+                    f.write_char(' ')?;
+                }
+
+                write!(f, "[{origin} {count}]")?;
+            }
+
+            f.write_str("] ")?;
+            stored(f, store, ty, values)?;
+        }
+        Shape::Sparse { rows: at, values } => {
+            f.write_str("(sparse ")?;
+            numbers(f, rows[range(at)].iter().map(|&row| u128::from(row)))?;
+            f.write_char(' ')?;
+            stored(f, store, ty, values)?;
+        }
+        Shape::Dense(values) => {
+            f.write_str("(dense ")?;
+            stored(f, store, ty, values)?;
+        }
+    }
+
+    f.write_char(')')
 }
 
 fn files(staged: &Staged) -> Vec<FileId> {
@@ -1009,14 +1096,6 @@ fn operand(f: &mut fmt::Formatter<'_>, arg: Arg) -> fmt::Result {
     match arg {
         Arg::Term(node) => write!(f, "{}", node.index()),
         Arg::Const(at) => write!(f, "(c {at})"),
-    }
-}
-
-fn rows(f: &mut fmt::Formatter<'_>, rows: Rows) -> fmt::Result {
-    match rows {
-        Rows::Every => f.write_str(":every"),
-        Rows::Marked(column) => write!(f, "(marked {column})"),
-        Rows::Never => f.write_str(":never"),
     }
 }
 

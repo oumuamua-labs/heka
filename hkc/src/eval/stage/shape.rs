@@ -18,7 +18,7 @@ const RUN_WORDS: i64 = (mem::size_of::<(u128, u32)>() / 8) as i64;
 /// The values of every fixed column, packed by type. Bits take one
 /// bit each, words one `u64` and field elements their flat `u128`.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Store {
+pub(in crate::eval) struct Store {
     bits: Vec<u64>,
     bit_count: u32,
     words: Vec<u64>,
@@ -56,7 +56,7 @@ impl Store {
         }
     }
 
-    pub(super) fn get(&self, ty: Scalar, at: u32) -> u128 {
+    pub(in crate::eval) fn get(&self, ty: Scalar, at: u32) -> u128 {
         match ty {
             Scalar::Word(1) => u128::from((self.bits[(at / 64) as usize] >> (at % 64)) & 1),
             Scalar::Field(_) => self.fields[at as usize],
@@ -98,7 +98,7 @@ impl Store {
 /// The values of each fixed column over its loop's rows, counted from
 /// the loop's first row. Each range is one run of values in the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Shape {
+pub(in crate::eval) enum Shape {
     /// `values[(row - origin) % stride]` on rows
     /// `[origin, origin + stride·count)`, zero elsewhere.
     Cadence {
@@ -126,6 +126,45 @@ pub(super) enum Shape {
 }
 
 impl Shape {
+    /// Reads the value the shape holds on row `row`, zero on each row it gives none.
+    pub(in crate::eval) fn at(
+        self,
+        ty: Scalar,
+        (store, runs, rows): (&Store, &[(u32, u32)], &[u32]),
+        row: u32,
+    ) -> u128 {
+        match self {
+            Self::Cadence {
+                stride,
+                count,
+                origin,
+                values,
+            } => match row.checked_sub(origin) {
+                Some(offset) if offset / stride < count => {
+                    store.get(ty, values.0 + offset % stride)
+                }
+                _ => 0,
+            },
+            Self::Segments { runs: at, values } => {
+                let runs = &runs[range(at)];
+                let after = runs.partition_point(|&(origin, _)| origin <= row);
+
+                match after.checked_sub(1) {
+                    Some(at) if row - runs[at].0 < runs[at].1 => {
+                        store.get(ty, values.0 + at as u32)
+                    }
+                    _ => 0,
+                }
+            }
+            Self::Sparse { rows: at, values } => match rows[range(at)].binary_search(&row) {
+                Ok(at) => store.get(ty, values.0 + at as u32),
+                Err(_) => 0,
+            },
+            Self::Dense(values) if row < values.1 => store.get(ty, values.0 + row),
+            Self::Dense(_) => 0,
+        }
+    }
+
     /// Tells whether the shape pairs each stride row, run or row with
     /// one value, its runs and rows ascending apart below `u32::MAX`.
     pub(super) fn well_formed(self, runs: &[(u32, u32)], rows: &[u32]) -> bool {
@@ -179,7 +218,8 @@ impl Shape {
 }
 
 /// What each fixed column settles to when its loop ends.
-pub(super) enum Settled {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::eval) enum Settled {
     /// The one value it takes on every row.
     Constant(u128),
 
@@ -189,7 +229,7 @@ pub(super) enum Settled {
 
 /// The values each fixed column takes while the slice runs. It keeps runs of
 /// equal values and switches to one value per row once runs stop saving space.
-pub(super) struct Encoder {
+pub(in crate::eval) struct Encoder {
     ty: Scalar,
     rows: u32,
     runs: Vec<(u128, u32)>,
@@ -197,7 +237,7 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
-    pub(super) fn new(ty: Scalar) -> Self {
+    pub(in crate::eval) fn new(ty: Scalar) -> Self {
         Self {
             ty,
             rows: 0,
@@ -216,7 +256,7 @@ impl Encoder {
 
     /// Adds the value of the next row and returns how many 8-byte words
     /// the column's storage grew by, below zero where cells replace runs.
-    pub(super) fn push(&mut self, value: u128) -> i64 {
+    pub(in crate::eval) fn push(&mut self, value: u128) -> i64 {
         self.rows += 1;
 
         if let Some(cells) = &mut self.cells {
@@ -258,17 +298,21 @@ impl Encoder {
         grown - (held - RUN_WORDS)
     }
 
-    /// Picks the shape the verifier evaluates at least cost, writing
+    /// Picks the shape the verifier evaluates at least cost, bounded
+    /// at any height where bus counts emits over the column, writing
     /// its values to `store`, its runs to `runs` and its rows to `rows`.
-    pub(super) fn settle(
+    pub(in crate::eval) fn settle(
         self,
+        counted: bool,
         store: &mut Store,
         runs: &mut Vec<(u32, u32)>,
         rows: &mut Vec<u32>,
     ) -> Settled {
         let column = Column::new(&self);
 
-        if let Some(value) = column.constant() {
+        if let Some(value) = column.constant()
+            && (value == 0 || !counted)
+        {
             return Settled::Constant(value);
         }
 
@@ -293,11 +337,16 @@ impl Encoder {
         let sparse = (nonzero, nonzero * (width + 32));
         let dense = (u64::from(self.rows), u64::from(self.rows) * width);
 
-        let least = [cadence, Some(segments), Some(sparse), Some(dense)]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(dense);
+        let least = [
+            cadence,
+            Some(segments),
+            Some(sparse),
+            (!counted).then_some(dense),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(dense);
 
         let shape = match period {
             Some((stride, count)) if cadence == Some(least) => {

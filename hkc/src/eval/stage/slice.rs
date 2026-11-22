@@ -8,8 +8,9 @@ use std::mem;
 
 use crate::eval::Interpreter;
 use crate::eval::builtins::{self, Builtin};
-use crate::eval::check::{Checked, EffectKind, Looped};
+use crate::eval::check::{Arm, Checked, EffectKind, Looped};
 use crate::eval::fault::{Error, Fault, Result, Tag};
+use crate::eval::prim::Entry;
 use crate::eval::term::{Arg, Graph, Op, Phase, Scalar, TermId};
 use crate::eval::types::{self, Type};
 use crate::eval::value::{Field, Repr, Value, Word};
@@ -30,8 +31,14 @@ pub(super) enum Source {
     /// Whether every condition in this range of the check's guards holds.
     Guards((u32, u32)),
 
+    /// Whether every arm in this range of the arms staging collects holds.
+    Arms((u32, u32)),
+
     /// Whether this nested loop ran during the row.
     Ran(u32),
+
+    /// Whether the row comes before this row of its run.
+    Below(u32),
 }
 
 /// Column the slice fills over the rows of `owner`, repeating
@@ -55,6 +62,16 @@ pub(super) struct Context {
     pub(super) guard: Option<u32>,
 }
 
+/// Witness term that checks its operands or arises free, with
+/// the arms it sits in and the request for the column of rows it
+/// runs on, none at table top, where the slice decides once.
+#[derive(Clone, Copy)]
+pub(super) struct Guard {
+    pub(super) term: u32,
+    pub(super) arms: (u32, u32),
+    pub(super) request: u32,
+}
+
 /// The columns staging asks the slice to fill, and the rows
 /// each loop start, call and effect reads its operands on.
 #[derive(Default)]
@@ -67,6 +84,8 @@ pub(super) struct Wants {
     pub(super) ran: Vec<u32>,
     pub(super) sites: Vec<Context>,
     pub(super) effects: Vec<Context>,
+    pub(super) arms: Vec<(TermId, bool)>,
+    pub(super) guards: Vec<Guard>,
 }
 
 impl Wants {
@@ -270,6 +289,7 @@ pub(super) struct Slice<'a> {
 
     checked: &'a Checked,
     plan: &'a Plan,
+    arms: &'a [(TermId, bool)],
     slots: Vec<u32>,
     registers: Vec<Value>,
     stamps: Vec<u64>,
@@ -292,6 +312,7 @@ impl<'a> Slice<'a> {
         checked: &'a Checked,
         plan: &'a Plan,
         requests: Vec<Request>,
+        arms: &'a [(TermId, bool)],
     ) -> Result<Self> {
         let graph = &checked.graph;
         let loops = checked.loops.len();
@@ -315,6 +336,7 @@ impl<'a> Slice<'a> {
             runs: vec![0; loops],
             checked,
             plan,
+            arms,
             slots,
             registers: vec![Value::NIL; fixed as usize],
             stamps: vec![0; fixed as usize],
@@ -579,6 +601,11 @@ impl<'a> Slice<'a> {
             self.decide(at as usize)?;
 
             let path = self.path(looped)?;
+
+            if path.is_none() && self.onward(looped)? {
+                return Err(Error::from(Fault::UnrollTrip(looped.unroll)).at(looped.span));
+            }
+
             let grown = self.record(at, trip, path)?;
 
             match u64::try_from(grown) {
@@ -774,6 +801,19 @@ impl<'a> Slice<'a> {
         Ok(None)
     }
 
+    fn onward(&self, looped: &Looped) -> Result<bool> {
+        let mut start = 0;
+        for &end in &looped.onward_ends {
+            if self.holds(&looped.onward[start..end])? {
+                return Ok(true);
+            }
+
+            start = end;
+        }
+
+        Ok(false)
+    }
+
     fn record(&mut self, at: u32, row: u32, path: Option<usize>) -> Result<i64> {
         let checked = self.checked;
         let (first, last) = (self.offsets[at as usize], self.offsets[at as usize + 1]);
@@ -796,10 +836,12 @@ impl<'a> Slice<'a> {
                     u128::from(self.holds(&checked.guards[range(guards)])?),
                     false,
                 ),
+                Source::Arms(arms) => (u128::from(self.holds(&self.arms[range(arms)])?), false),
                 Source::Ran(child) => (
                     u128::from(self.epochs[child as usize] > self.epochs[at as usize]),
                     false,
                 ),
+                Source::Below(count) => (u128::from(row < count), false),
             };
 
             let request = &mut self.requests[index];
@@ -945,6 +987,87 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
         }
 
         wants.effects.push(context);
+    }
+
+    let mut sorted: Vec<&Arm> = checked.arms.iter().collect();
+
+    sorted.sort_by_key(|arm| (arm.range.0, Reverse(arm.range.1)));
+
+    let mut open: Vec<&Arm> = Vec::new();
+    let mut next = 0;
+    let mut inputs = Vec::new();
+
+    for id in graph.ids() {
+        let guarded = kept[id.index()]
+            && graph.data(id).phase == Phase::Witness
+            && (graph.data(id).op == Op::Hint
+                || graph.entry(id, &mut inputs).is_some_and(Entry::checks));
+
+        if !guarded {
+            continue;
+        }
+
+        let (at, table) = (plan.loop_of[id.index()], plan.table_of[id.index()]);
+        let term = id.index() as u32;
+
+        open.retain(|arm| arm.range.1 > term);
+
+        while let Some(&arm) = sorted.get(next)
+            && arm.range.0 <= term
+        {
+            if arm.range.1 > term {
+                open.push(arm);
+            }
+
+            next += 1;
+        }
+
+        let start = wants.arms.len() as u32;
+
+        wants.arms.extend(
+            open.iter()
+                .filter(|arm| {
+                    let test = arm.test.index();
+
+                    plan.loop_of[test] == at && plan.table_of[test] == table
+                })
+                .map(|arm| (arm.test, arm.holds)),
+        );
+
+        let arms = (start, wants.arms.len() as u32 - start);
+
+        if arms.1 == 0 {
+            continue;
+        }
+
+        let request = match at {
+            NONE => NONE,
+            _ => wants.bit(Source::Arms(arms), at),
+        };
+
+        wants.guards.push(Guard {
+            term,
+            arms,
+            request,
+        });
+    }
+
+    for id in graph.ids() {
+        let (at, data) = (plan.loop_of[id.index()], graph.data(id));
+        let stream = kept[id.index()] && data.phase == Phase::Witness && data.op == Op::Stream;
+
+        if !stream || at == NONE {
+            continue;
+        }
+
+        let elements = graph.args(id).len() as u32 - 1;
+        let request = wants.bit(Source::Below(elements), at);
+
+        wants.guards.push(Guard {
+            term: id.index() as u32,
+            arms: (0, 0),
+            request,
+        });
     }
 
     Ok(wants)
