@@ -9,7 +9,9 @@ mod expr;
 mod fault;
 mod machine;
 mod types;
+mod witness;
 
+pub mod assembly;
 pub mod check;
 pub mod layout;
 pub mod prim;
@@ -19,6 +21,7 @@ pub mod term;
 pub mod value;
 
 use std::collections::HashMap;
+use std::mem;
 
 use crate::diag::Diagnostic;
 use crate::source::{FileId, SourceMap, Span};
@@ -29,6 +32,7 @@ use crate::syntax::reader::read;
 use expr::Code;
 use fault::{Error, Fault, Result};
 use machine::{Cont, Frame};
+use term::Seed;
 use value::Value;
 
 /// The bounds of one load or one run, the same on every machine.
@@ -114,6 +118,7 @@ struct Known {
     protocol: Sym,
     args: Sym,
     pair: Sym,
+    unroll: Sym,
     core: Sym,
     user: Sym,
 }
@@ -151,6 +156,7 @@ impl Known {
             protocol: forest.intern("protocol")?,
             args: forest.intern("args")?,
             pair: forest.intern("pair")?,
+            unroll: forest.intern("unroll")?,
             core: forest.intern(CORE)?,
             user: forest.intern("user")?,
         })
@@ -446,17 +452,7 @@ impl Interpreter {
         name: &str,
         statics: &[Value],
     ) -> core::result::Result<stage::Staged, Diagnostic> {
-        self.meter.restart();
-        self.trace.clear();
-        self.detail.clear();
-        self.notes.clear();
-
-        let result =
-            machine::check(self, name, statics).and_then(|checked| stage::stage(self, &checked));
-
-        self.current = self.user;
-
-        result.map_err(|error| fault::diagnostic(self, error))
+        self.staged(name, statics).map(|(staged, _)| staged)
     }
 
     /// Schedules the circuit `name` for `statics` after staging it
@@ -481,6 +477,44 @@ impl Interpreter {
         let schedule = self.schedule(name, statics)?;
 
         layout::layout(schedule, &self.overrides).map_err(|error| fault::diagnostic(self, error))
+    }
+
+    /// Assembles the circuit `name` for `statics` after laying it out
+    /// as `layout` does, its constraints labelled by spans in `sources`.
+    pub fn assemble(
+        &mut self,
+        sources: &SourceMap,
+        name: &str,
+        statics: &[Value],
+    ) -> core::result::Result<assembly::Assembly, Diagnostic> {
+        let (staged, params) = self.staged(name, statics)?;
+
+        let assembled = schedule::schedule(staged)
+            .and_then(|schedule| layout::layout(schedule, &self.overrides))
+            .and_then(|layout| assembly::assemble(layout, params, self, sources));
+
+        assembled.map_err(|error| fault::diagnostic(self, error))
+    }
+
+    fn staged(
+        &mut self,
+        name: &str,
+        statics: &[Value],
+    ) -> core::result::Result<(stage::Staged, Vec<(Value, Seed)>), Diagnostic> {
+        self.meter.restart();
+        self.trace.clear();
+        self.detail.clear();
+        self.notes.clear();
+
+        let result = machine::check(self, name, statics).and_then(|mut checked| {
+            let params = mem::take(&mut checked.params);
+
+            stage::stage(self, &checked).map(|staged| (staged, params))
+        });
+
+        self.current = self.user;
+
+        result.map_err(|error| fault::diagnostic(self, error))
     }
 
     /// The `^{:store :views}` that the binding named at `span` carries.

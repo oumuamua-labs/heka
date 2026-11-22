@@ -70,6 +70,10 @@ enum Pass {
     /// The columns of every table and the
     /// expander entries that commit them.
     Layout,
+
+    /// The roots, fixed columns, boundaries and
+    /// public slots of every table, each root's degree.
+    Assembly,
 }
 
 fn main() -> ExitCode {
@@ -299,6 +303,9 @@ fn pass_text(
         Pass::Layout => interp
             .layout(circuit, &values)
             .map(|layout| layout.render(&interp).to_string()),
+        Pass::Assembly => interp
+            .assemble(&sources, circuit, &values)
+            .map(|assembly| assembly.render().to_string()),
     };
 
     text.map_err(|diagnostic| shown(diagnostic, &sources))

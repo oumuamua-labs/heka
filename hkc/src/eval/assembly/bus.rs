@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+// SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use hekate_program::circuit::Col;
+use hekate_program::permutation::{EMIT_RANK_LABEL, PermutationCheckSpec, Side, Source};
+
+use crate::eval::fault::{Error, Fault, Result};
+use crate::eval::layout::{Layout, Ports};
+use crate::eval::stage::range;
+use crate::eval::term::{Arg, Op};
+
+use super::{Placed, Sheet, intern, whole};
+
+#[derive(Debug, Default)]
+pub(super) struct Buses {
+    pub(super) endpoints: Vec<Endpoint>,
+    keys: Vec<Key>,
+}
+
+impl Buses {
+    /// Records the endpoints of table `table`, one request
+    /// on each service of each of its calls, then one answer
+    /// on each service it serves, and gives their range.
+    pub(super) fn record(
+        &mut self,
+        layout: &Layout,
+        sheets: &[Sheet],
+        placed: &Placed,
+        table: usize,
+    ) -> Result<(u32, u32)> {
+        let staged = layout.schedule().staged();
+        let selection = layout.selection();
+        let data = &staged.tables()[table];
+        let args = staged.args();
+        let first = self.endpoints.len() as u32;
+
+        for at in range(data.calls) {
+            let call = &staged.calls()[at];
+            let name = &sheets[call.table as usize].name;
+            let results = range(call.results).map(|node| column(layout, placed, node as u32));
+
+            match selection.requests[at] {
+                Ports::Args { args: sent, ret } => {
+                    let keys = args[range(call.args)]
+                        .iter()
+                        .map(|&arg| key(layout, placed, arg));
+
+                    self.push(service(name, "args"), Side::Request, sent, placed, keys)?;
+                    self.push(service(name, "ret"), Side::Request, ret, placed, results)?;
+                }
+                Ports::Pair(port) => {
+                    self.push(service(name, "pair"), Side::Request, port, placed, results)?;
+                }
+            }
+        }
+
+        let name = &sheets[table].name;
+        let results = args[range(data.results)]
+            .iter()
+            .map(|&arg| key(layout, placed, arg));
+
+        match selection.answers[table] {
+            Ports::Args { args: taken, ret } => {
+                let inputs = range(data.nodes)
+                    .filter(|&at| staged.nodes()[at].op == Op::Input)
+                    .map(|at| column(layout, placed, at as u32));
+
+                self.push(service(name, "args"), Side::Response, taken, placed, inputs)?;
+                self.push(service(name, "ret"), Side::Response, ret, placed, results)?;
+            }
+            Ports::Pair(port) => {
+                self.push(service(name, "pair"), Side::Response, port, placed, results)?;
+            }
+        }
+
+        Ok((first, self.endpoints.len() as u32 - first))
+    }
+
+    /// Builds the spec of `endpoint` over the circuit
+    /// columns `cols`, its rank slot after every value slot.
+    pub(super) fn spec(&self, endpoint: &Endpoint, cols: &[Col]) -> PermutationCheckSpec {
+        let keys = self.keys(endpoint);
+
+        let mut sources = Vec::with_capacity(keys.len() + 1);
+        for (slot, &key) in keys.iter().enumerate() {
+            let source = match key {
+                Key::Column(column) => Source::Column(cols[column as usize].index()),
+                Key::Constant(value) => Source::Const(value),
+            };
+
+            let label = intern(format!("{} {slot}", endpoint.bus));
+
+            sources.push((source, label.as_bytes()));
+        }
+
+        sources.push((Source::EmitRank(endpoint.side), EMIT_RANK_LABEL));
+
+        let selector = cols[endpoint.selector as usize].index();
+
+        PermutationCheckSpec::new(sources, Some(selector))
+    }
+
+    pub(super) fn keys(&self, endpoint: &Endpoint) -> &[Key] {
+        &self.keys[range(endpoint.keys)]
+    }
+
+    fn push(
+        &mut self,
+        bus: &'static str,
+        side: Side,
+        selector: Option<u32>,
+        placed: &Placed,
+        keys: impl Iterator<Item = Result<Key>>,
+    ) -> Result<()> {
+        let Some(selector) = selector else {
+            return Ok(());
+        };
+
+        let start = self.keys.len() as u32;
+        for key in keys {
+            self.keys.push(key?);
+        }
+
+        self.endpoints.push(Endpoint {
+            bus,
+            side,
+            selector: placed.gates[selector as usize],
+            keys: (start, self.keys.len() as u32 - start),
+        });
+
+        Ok(())
+    }
+}
+
+/// One endpoint of table on bus `bus`, emitting one key per
+/// value slot on the rows its selector's virtual column marks.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Endpoint {
+    pub(super) bus: &'static str,
+    pub(super) side: Side,
+    pub(super) selector: u32,
+
+    keys: (u32, u32),
+}
+
+/// Value slot of bus key, read from virtual column
+/// holding the value whole or fixed on every emit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Key {
+    Column(u32),
+    Constant(u128),
+}
+
+fn service(table: &str, name: &str) -> &'static str {
+    intern(format!("{table}::{name}"))
+}
+
+fn key(layout: &Layout, placed: &Placed, arg: Arg) -> Result<Key> {
+    match arg {
+        Arg::Term(term) => column(layout, placed, term.index() as u32),
+        Arg::Const(at) => {
+            let constant = layout.schedule().staged().consts()[at as usize];
+
+            Ok(Key::Constant(constant.coordinates()))
+        }
+    }
+}
+
+fn column(layout: &Layout, placed: &Placed, node: u32) -> Result<Key> {
+    let data = &layout.schedule().staged().nodes()[node as usize];
+
+    let column = match data.op {
+        Op::Column(column) => whole(placed.fixed[column as usize]),
+        _ => super::column(layout, placed, node),
+    };
+
+    column
+        .map(Key::Column)
+        .ok_or_else(|| Error::from(Fault::Unplaced("bus")).at(data.span))
+}
