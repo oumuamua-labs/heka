@@ -937,6 +937,22 @@ fn malformed_definitions_and_patterns_rejected() {
             "test.hk:1:18: error: `defmacro` defines a var only at the top level of a \
              namespace\n",
         ),
+        (
+            "(loop ^{:unroll 0} [i 0] i)",
+            "test.hk:1:17: error: `:unroll` expects count of iterations from 1 to 2^31\n",
+        ),
+        (
+            "(loop ^{:unroll :two} [i 0] i)",
+            "test.hk:1:17: error: `:unroll` expects count of iterations from 1 to 2^31\n",
+        ),
+        (
+            "(loop ^{:unroll 2147483649} [i 0] i)",
+            "test.hk:1:17: error: `:unroll` expects count of iterations from 1 to 2^31\n",
+        ),
+        (
+            "(loop ^{:unroll 2} ^{:unroll 3} [i 0] i)",
+            "test.hk:1:22: error: `:unroll` expects one value per loop\n",
+        ),
     ]);
 }
 
@@ -1357,20 +1373,17 @@ proptest! {
         let (a, b) = (a & mask, b & mask);
 
         let (name, expected) = match op {
-            0 => ("+%", Some(a.wrapping_add(b) & mask)),
-            1 => ("-%", Some(a.wrapping_sub(b) & mask)),
-            2 => ("*%", Some(a.wrapping_mul(b) & mask)),
-            3 => ("quot", a.checked_div(b)),
-            _ => ("rem", a.checked_rem(b)),
+            0 => ("+%", a.wrapping_add(b) & mask),
+            1 => ("-%", a.wrapping_sub(b) & mask),
+            2 => ("*%", a.wrapping_mul(b) & mask),
+            3 => ("quot", a.checked_div(b).unwrap_or(mask)),
+            _ => ("rem", a.checked_rem(b).unwrap_or(a)),
         };
 
         let source = format!("({name} (as (u {width}) {a}) (as (u {width}) {b}))");
         let value = Session::new(Limits::default()).load(&source);
 
-        match expected {
-            Some(bits) => prop_assert_eq!(value.unwrap().word(), Some((width, bits))),
-            None => prop_assert!(value.unwrap_err().contains("division by zero")),
-        }
+        prop_assert_eq!(value.unwrap().word(), Some((width, expected)));
     }
 
     #[test]
@@ -1439,4 +1452,38 @@ proptest! {
             None => prop_assert!(value.unwrap_err().contains("leaves the range of")),
         }
     }
+}
+
+#[test]
+fn secret_misfit_withheld() {
+    let mut session = Session::new(Limits::default());
+    session
+        .load(
+            "(defcircuit c [^:secret ^u8 x ^:secret ^[u8 2] v ^:public ^u8 y] \
+             (publish (+% x (+% (nth v 0) y))))",
+        )
+        .unwrap();
+
+    let mut refused = |inputs: [&str; 3]| {
+        let inputs = inputs.map(|text| session.load(text).unwrap());
+
+        let Err(RunError::Error(diagnostic)) = session.interp.run("c", &inputs) else {
+            panic!();
+        };
+
+        diagnostic.display(&session.sources).to_string()
+    };
+
+    assert_eq!(
+        refused(["300", "[3 3]", "3"]),
+        "test.hk:1:29: error: secret input does not fit u8\n"
+    );
+    assert_eq!(
+        refused(["3", "[3 300]", "3"]),
+        "test.hk:1:48: error: secret input does not fit u8\n"
+    );
+    assert_eq!(
+        refused(["3", "[3 3]", "300"]),
+        "test.hk:1:63: error: 300 does not fit u8\n"
+    );
 }

@@ -283,6 +283,22 @@ fn every_rule_rejects_its_program() {
              test.hk:1:30: note: witness: it reads `w`, secret parameter\n",
         ),
         (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (publish (if w (+ x 1) x)))",
+            &[],
+            "test.hk:1:63: error: `+` under a witness condition: the circuit computes both \
+             arms, and its check would hold in the arm the condition skips; use `+%` or compute \
+             it before the `if`\n\
+             test.hk:1:30: note: witness: it reads `w`, secret parameter\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^gf8 y] (publish (if w y (inv y))))",
+            &[],
+            "test.hk:1:66: error: `inv` under a witness condition: the circuit computes both \
+             arms, and its check would hold in the arm the condition skips; compute it before \
+             the `if`\n\
+             test.hk:1:30: note: witness: it reads `w`, secret parameter\n",
+        ),
+        (
             "(defcircuit c [^:secret ^u32 i] (publish ([1 2 3] i)))",
             &[],
             "test.hk:1:42: error: vector index must be static or fixed, got witness u32: \
@@ -413,11 +429,6 @@ fn every_rule_rejects_its_program() {
             "test.hk:1:41: error: 300 does not fit u8\n",
         ),
         (
-            "(defcircuit c [^:secret ^u32 x] (publish (hint (quot x 0))))",
-            &[],
-            "test.hk:1:48: error: division by zero\n",
-        ),
-        (
             "(defcircuit c [^:secret ^u32 x] (loop [^u32 q (quot x 3)] (publish q)))",
             &[],
             "test.hk:1:45: error: `quot` has no constraint form: give its value to `hint` and \
@@ -494,6 +505,26 @@ fn every_rule_rejects_its_program() {
             "test.hk:1:18: error: parameter `x` of table must be typed: tables take their \
              arguments over the bus\n",
         ),
+        (
+            "(defcircuit c [^:secret ^u32 x] (publish (loop ^{:unroll 2} [i 0, ^u32 a x] \
+             (if (< i 4) (recur (inc i) (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) b) b))) \
+             a))))",
+            &[],
+            "test.hk:1:104: error: loop runs on rows inside an unrolled loop's body: an \
+             unrolled loop holds no loop\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^u32 x ^:secret ^bit w] (publish (hint (if w (quot x 2) x))))",
+            &[],
+            "test.hk:1:64: error: `quot` has no constraint form: give its value to `hint` and \
+             constrain the result\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^u32 x] (publish (commit (quot x 2))))",
+            &[],
+            "test.hk:1:42: error: `quot` has no constraint form: give its value to `hint` and \
+             constrain the result\n",
+        ),
     ]);
 }
 
@@ -542,5 +573,70 @@ fn lawful_programs_check_clean() {
          (if (< i 2) (recur (inc i) (+% a (as u32 1))) a))))",
         "(defcircuit c [^:public ^u32 p ^:secret ^u32 x] (assert= (+% x (as u32 1)) p))",
         "(defcircuit c [^{:secret true} ^u32 x] (publish x))",
+        "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (publish (if w (+% x 1) x)))",
+        "(defcircuit c [^:secret ^bit w ^:secret ^gf8 y] (publish (if w (+ y y) y)))",
     ]);
+}
+
+#[test]
+fn unrolled_recur_paths() {
+    let mut session = Session::new(&[]);
+    session.load(
+        "test.hk",
+        "(defcircuit c [^:static n ^:secret ^u32 x]\n\
+           (publish (loop ^{:unroll 2} [i 0, ^u32 a x]\n\
+                      (if (< i n)\n\
+                        (if (= i 2) (recur (inc i) (+% a a)) (recur (inc i) (+% a 1)))\n\
+                        a))))",
+    );
+
+    // Each of the first copy's two sites runs the second copy,
+    // and each of its sites ends one path through both copies.
+    assert_eq!(
+        session.check("c", &["4"]),
+        "table test.hk:2:10\n  i integer fixed\n  a u32 witness\n  \
+         recur when test.hk:3:5, when test.hk:4:5, when test.hk:3:5, when test.hk:4:5\n  \
+         recur when test.hk:3:5, when test.hk:4:5, when test.hk:3:5, unless test.hk:4:5\n  \
+         recur when test.hk:3:5, unless test.hk:4:5, when test.hk:3:5, when test.hk:4:5\n  \
+         recur when test.hk:3:5, unless test.hk:4:5, when test.hk:3:5, unless test.hk:4:5\n  \
+         exit u32\n"
+    );
+}
+
+#[test]
+fn unrolled_path_budget() {
+    let checked = |unroll: u32| {
+        let mut session = Session::new(&[]);
+        session.load(
+            "test.hk",
+            &format!(
+                "(defcircuit c [^:static n ^:secret ^u32 x]\n\
+                   (publish (loop ^{{:unroll {unroll}}} [i 0, ^u32 a x]\n\
+                              (if (< i n)\n\
+                                (if (= i 2) (recur (inc i) (+% a a)) (recur (inc i) (+% a 1)))\n\
+                                a))))"
+            ),
+        );
+
+        session.check("c", &[&unroll.to_string()])
+    };
+
+    // Two sites per copy take 2^10 paths through ten
+    // copies, the whole budget, and 2^11 through eleven.
+    let within = checked(10);
+
+    assert_eq!(
+        within
+            .lines()
+            .filter(|line| line.starts_with("  recur "))
+            .count(),
+        1024,
+        "{within}"
+    );
+
+    assert_eq!(
+        checked(11),
+        "test.hk:2:10: error: loop unrolled by 11 takes more than 1024 paths through its \
+         copies, each one its own gate and transitions\n"
+    );
 }
