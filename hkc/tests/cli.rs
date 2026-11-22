@@ -24,7 +24,7 @@ const FIB_RECORDS: &str = "[:consts [(as u32 0) (as u32 1)]]\n\
                            [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
                            [:loop [0 3] nil :every 10 1 [0 234 334] [[0 (c 0)] [1 (c 1)]] \
                            [[(marked 0) [1 2]]] [1]]\n\
-                           [:effect :publish [1] (marked 1) [0 321 332]]\n";
+                           [:effect :publish [1] 0 (marked 1) 3 [0 321 332]]\n";
 
 fn project(files: &[(&str, &str)]) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -275,6 +275,35 @@ fn ir_prints_fib_layout() {
          [:expand-bits 2 b32 [0 u32 :both] [1 u32 :both]]\n\
          [:expand-bits 1 b32 [2 :cells 31] [:tail 1]]\n\
          [:reuse-pass-through 0 2]\n\
-         [:control-bits 1 [:column 0 :row 0]]\n"
+         [:control-bits 1 [:gate [nil :every 0 14]]]\n"
+    );
+}
+
+#[test]
+fn ir_prints_fib_assembly() {
+    let dir = fib_project();
+
+    let output = hkc(
+        &dir,
+        &["ir", "--pass", "assembly", "examples.fib/fib", "10"],
+    );
+    let text = stdout(&output);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        text.starts_with("[:table examples.fib/fib 11 1 16]\n"),
+        "{text}"
+    );
+
+    // 31 carries of `+%`, its arena's tail and one transition per state
+    assert_eq!(text.matches("[:root ").count(), 34, "{text}");
+    assert!(
+        text.ends_with(
+            "[:fix 98 (cadence 1 15 0 [1])]\n\
+             [:boundary 96 0 0]\n\
+             [:boundary 97 0 1]\n\
+             [:slot 0 97 10]\n"
+        ),
+        "{text}"
     );
 }
