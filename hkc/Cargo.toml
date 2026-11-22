@@ -24,16 +24,20 @@ required-features = ["cli"]
 
 [dependencies]
 hekate-math.workspace = true
+hekate-core.workspace = true
 hekate-gadgets.workspace = true
 hekate-program.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
 clap = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
-hekate-core.workspace = true
 hekate-scribble.workspace = true
+hekate-sdk = { workspace = true, features = ["std"] }
+hekate-testkit = { workspace = true, features = ["blake3", "public"] }
 blake3.workspace = true
 keccak.workspace = true
 proptest.workspace = true
