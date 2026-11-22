@@ -144,6 +144,7 @@ pub(crate) enum Cont {
         span: Span,
         value: Value,
         destructure: Slice<Bind>,
+        secret: bool,
     },
 
     /// The parameters of a call from `next`, then the body.
@@ -153,12 +154,13 @@ pub(crate) enum Cont {
         body: ExprId,
     },
 
-    /// The initial values of a loop from `next`, then its body.
+    /// The initial values of a loop from `next`, then its
+    /// body and the count of copies `:unroll` runs each pass on.
     Inits {
         inits: Slice<ExprId>,
         bindings: Slice<Binding>,
         next: u32,
-        body: ExprId,
+        body: (ExprId, u32),
         span: Span,
     },
 
@@ -174,6 +176,15 @@ pub(crate) enum Cont {
         index: usize,
         bindings: Slice<Binding>,
         body: ExprId,
+    },
+
+    /// A copy of an unrolled loop's body past the first, by
+    /// the loop's index, whose value ends the arm that ran it
+    /// once the stack from `from` holds that arm's locals again.
+    Copy {
+        index: usize,
+        from: usize,
+        saved: Vec<Value>,
     },
 
     /// The body of a closure, where its `recur` comes
@@ -608,7 +619,9 @@ fn eval(interp: &mut Interpreter, id: ExprId) -> Result<Mode> {
         },
         Node::Do(ids) => sequence(interp, ids, 0),
         Node::Let(binds, body) => bind_all(interp, binds, 0, Some(body)),
-        Node::Loop(inits, bindings, body) => loop_inits(interp, inits, bindings, 0, body, span),
+        Node::Loop(inits, bindings, body, unroll) => {
+            loop_inits(interp, inits, bindings, 0, (body, unroll), span)
+        }
         Node::Recur(args) => recur(interp, args, 0, span),
         Node::Fn(lambda) => closure(interp, lambda).map(Mode::Return),
         Node::Call(callee, args) => match leaf(interp, callee)? {
@@ -733,7 +746,7 @@ fn resume(interp: &mut Interpreter, cont: Cont, value: Value) -> Result<Mode> {
 
             check::named(interp, &value, bind.name)?;
 
-            typed(interp, bind.slot, bind.ty, span, value, Slice::EMPTY)
+            typed(interp, bind.slot, bind.ty, span, value, Slice::EMPTY, false)
         }
         Cont::Fill { binding } => fill(interp, binding, value),
         Cont::Coerce {
@@ -741,8 +754,10 @@ fn resume(interp: &mut Interpreter, cont: Cont, value: Value) -> Result<Mode> {
             span,
             value: held,
             destructure,
+            secret,
         } => {
-            let coerced = coerce(interp, &value, held).map_err(|error| error.at(span))?;
+            let coerced =
+                coerce(interp, &value, held).map_err(|error| error.withheld(secret).at(span))?;
 
             settle(interp, slot, coerced, destructure)
         }
@@ -774,6 +789,12 @@ fn resume(interp: &mut Interpreter, cont: Cont, value: Value) -> Result<Mode> {
             }
             Finish::Done(value) => Ok(Mode::Return(value)),
         },
+        Cont::Copy { index, from, saved } => {
+            interp.stack.truncate(from);
+            interp.stack.extend(saved);
+
+            check::copied(interp, index).map(|()| Mode::Return(value))
+        }
         Cont::Body { .. } => {
             if let Some(frame) = interp.frames.pop() {
                 interp.stack.truncate(frame.base);
@@ -982,6 +1003,7 @@ fn fill(interp: &mut Interpreter, binding: Binding, value: Value) -> Result<Mode
         binding.span,
         value,
         binding.destructure,
+        binding.marks == Marks::SECRET,
     )
 }
 
@@ -992,6 +1014,7 @@ fn typed(
     span: Span,
     value: Value,
     destructure: Slice<Bind>,
+    secret: bool,
 ) -> Result<Mode> {
     let Some(ty) = ty else {
         return settle(interp, slot, value, destructure);
@@ -999,7 +1022,8 @@ fn typed(
 
     match leaf(interp, ty)? {
         Some(ty) => {
-            let value = coerce(interp, &ty, value).map_err(|error| error.at(span))?;
+            let value =
+                coerce(interp, &ty, value).map_err(|error| error.withheld(secret).at(span))?;
 
             settle(interp, slot, value, destructure)
         }
@@ -1011,6 +1035,7 @@ fn typed(
                     span,
                     value,
                     destructure,
+                    secret,
                 },
             )?;
 
@@ -1091,7 +1116,7 @@ fn loop_inits(
     inits: Slice<ExprId>,
     bindings: Slice<Binding>,
     mut next: u32,
-    body: ExprId,
+    (body, unroll): (ExprId, u32),
     span: Span,
 ) -> Result<Mode> {
     loop {
@@ -1100,7 +1125,7 @@ fn loop_inits(
 
         let (Some(init), Some(binding)) = (init, binding) else {
             if interp.check.is_some() {
-                return table(interp, bindings, body, span);
+                return table(interp, bindings, body, unroll, span);
             }
 
             push(interp, Cont::Loop { bindings, body })?;
@@ -1126,7 +1151,7 @@ fn loop_inits(
                 inits,
                 bindings,
                 next,
-                body,
+                body: (body, unroll),
                 span,
             },
         )?;
@@ -1141,6 +1166,7 @@ fn table(
     interp: &mut Interpreter,
     bindings: Slice<Binding>,
     body: ExprId,
+    unroll: u32,
     span: Span,
 ) -> Result<Mode> {
     let base = frame(interp).base;
@@ -1151,7 +1177,7 @@ fn table(
         .map(|binding| interp.stack[base + binding.slot as usize].clone())
         .collect();
 
-    let (index, entry) = check::enter(interp, bindings, span, initials)?;
+    let (index, entry) = check::enter(interp, bindings, span, initials, unroll)?;
 
     push(
         interp,
@@ -1202,10 +1228,12 @@ fn recur(interp: &mut Interpreter, args: Slice<ExprId>, mut next: u32, span: Spa
 fn deliver(interp: &mut Interpreter, count: usize) -> Result<Mode> {
     let top = interp.stack.len() - count;
 
-    let target = interp
-        .conts
-        .iter()
-        .rposition(|cont| !matches!(cont, Cont::Otherwise { .. } | Cont::Merge { .. }));
+    let target = interp.conts.iter().rposition(|cont| {
+        !matches!(
+            cont,
+            Cont::Otherwise { .. } | Cont::Merge { .. } | Cont::Copy { .. }
+        )
+    });
 
     let Some(at) = target else {
         return Err(Fault::TailRecur.into());
@@ -1251,6 +1279,23 @@ fn looped(
             passing(interp, bindings, body, states)
         }
         Ok(Recur::Marked(marker)) => Ok(Mode::Return(marker)),
+        Ok(Recur::Unrolled) => {
+            let base = frame(interp).base;
+            let from = interp
+                .code
+                .bindings(bindings)
+                .iter()
+                .map(|binding| base + binding.slot as usize)
+                .min()
+                .unwrap_or(top);
+
+            let saved = interp.stack[from..].to_vec();
+
+            interp.stack.append(&mut values);
+
+            push(interp, Cont::Copy { index, from, saved })
+                .and_then(|()| rebind(interp, bindings, 0, top, body))
+        }
         Err(error) => Err(error),
     };
 

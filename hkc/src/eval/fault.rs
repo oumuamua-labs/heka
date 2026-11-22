@@ -8,6 +8,8 @@ use crate::syntax::SyntaxError;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 
 use super::Interpreter;
+use super::check::MAX_PATHS;
+use super::layout::BUDGET;
 use super::term::{Phase, Scalar};
 use super::types::{decimal, uint_name};
 use super::value::{Repr, Static, Tower, Value};
@@ -173,6 +175,9 @@ pub(crate) enum Fault {
     /// A static integer outside the range of a type.
     DoesNotFit { value: Static, into: Tag },
 
+    /// Secret input outside the range of a type, its value withheld.
+    SecretDoesNotFit { into: Tag },
+
     /// A conversion to a narrower type.
     Narrowing { from: Tag, into: Tag },
 
@@ -268,6 +273,15 @@ pub(crate) enum Fault {
     /// Loop in another loop's body whose trip count differs between rows.
     TripChanges,
 
+    /// Loop unrolled by this count, which its trip count is no multiple of.
+    UnrollTrip(u32),
+
+    /// Loop that runs on rows inside the body of unrolled loop.
+    UnrollNested,
+
+    /// Loop unrolled by this count whose copies take more paths than budget.
+    UnrollPaths(u32),
+
     /// Loop with no witness binding whose body computes witness values.
     SliceWitness,
 
@@ -286,6 +300,33 @@ pub(crate) enum Fault {
     /// Entry of witness op that counts the op's
     /// arguments differently, compiler fault.
     Miscount(&'static str),
+
+    /// Entry of witness op that refuses the faces layout planned.
+    Faces(&'static str),
+
+    /// Constraint whose degree passes the budget layout plans.
+    Degree(u32),
+
+    /// Value the named reader reads with no column placed.
+    Unplaced(&'static str),
+
+    /// Value the named reader reads on no row of its scope.
+    Unready(&'static str),
+
+    /// Column layout reads whole that one value does not fill alone.
+    Reused,
+
+    /// Fixed column whose rows come out of order or past their block.
+    Rows,
+
+    /// Witness cell its trace does not hold.
+    Trace,
+
+    /// Main table the schedule gave no rows.
+    NoRows,
+
+    /// Check step taken outside the check, pass or copy it belongs to.
+    Progress(&'static str),
 
     /// A check given a wrong count of static arguments.
     Statics { expected: u64, got: u64 },
@@ -312,6 +353,9 @@ pub(crate) enum Fault {
 
     /// A `recur`, `publish`, `assert` or `assert=` under a witness condition.
     UnderWitness(&'static str),
+
+    /// Witness op that checks its operands, under witness condition, by name.
+    CheckedUnderWitness(&'static str),
 
     /// A call of a table function under a witness
     /// condition, by the function's namespace and name.
@@ -363,6 +407,17 @@ impl Error {
         Self {
             fault: self.fault,
             span: self.span.or(Some(span)),
+        }
+    }
+
+    /// Withholds the value a fit fault reports on secret input.
+    pub(crate) fn withheld(self, secret: bool) -> Self {
+        match self.fault {
+            Fault::DoesNotFit { into, .. } if secret => Self {
+                fault: Fault::SecretDoesNotFit { into },
+                span: self.span,
+            },
+            _ => self,
         }
     }
 }
@@ -487,6 +542,9 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
                 type_word(interp, into)
             )
         }
+        Fault::SecretDoesNotFit { into } => {
+            format!("secret input does not fit {}", type_word(interp, into))
+        }
         Fault::Narrowing { from, into } => format!(
             "{} does not fit {}: take its bits with `slice`",
             type_word(interp, from),
@@ -559,6 +617,16 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::TripChanges => String::from(
             "loop in another loop's body runs different numbers of rows from one row to the next",
         ),
+        Fault::UnrollTrip(count) => {
+            format!("loop unrolled by {count} runs a trip count that is no multiple of {count}")
+        }
+        Fault::UnrollNested => String::from(
+            "loop runs on rows inside an unrolled loop's body: an unrolled loop holds no loop",
+        ),
+        Fault::UnrollPaths(count) => format!(
+            "loop unrolled by {count} takes more than {MAX_PATHS} paths through its copies, \
+             each one its own gate and transitions"
+        ),
         Fault::SliceWitness => String::from(
             "loop with no witness binding computes witness values: type one of its bindings to give it rows",
         ),
@@ -571,6 +639,25 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::Miscount(op) => {
             format!("internal: entry of `{op}` counts its arguments other than its node does")
         }
+        Fault::Faces(op) => format!("internal: entry of `{op}` refuses the faces layout planned"),
+        Fault::Degree(degree) => format!(
+            "internal: constraint of degree {degree} passes the budget of {BUDGET} layout plans for"
+        ),
+        Fault::Unplaced(reader) => {
+            format!("internal: layout placed no column for the value `{reader}` reads")
+        }
+        Fault::Unready(reader) => {
+            format!("internal: schedule placed no row for the value `{reader}` reads")
+        }
+        Fault::Reused => {
+            String::from("internal: layout reads column whole that one value does not fill alone")
+        }
+        Fault::Rows => {
+            String::from("internal: fixed column fills rows out of order or past their block")
+        }
+        Fault::Trace => String::from("internal: witness writes cell outside its trace"),
+        Fault::NoRows => String::from("internal: main table has no rows"),
+        Fault::Progress(what) => format!("internal: no {what} in progress"),
         Fault::Statics { expected, got } => format!(
             "circuit takes {}, got {got}",
             counted(expected, "static argument")
@@ -597,6 +684,19 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::UnderWitness(op) => format!(
             "`{op}` under a witness condition: a secret would decide the circuit's structure"
         ),
+        Fault::CheckedUnderWitness(op) => {
+            let remedy = match op {
+                "+" | "inc" => "use `+%` or compute it before the `if`",
+                "-" | "dec" => "use `-%` or compute it before the `if`",
+                "*" => "use `*%` or compute it before the `if`",
+                _ => "compute it before the `if`",
+            };
+
+            format!(
+                "`{op}` under a witness condition: the circuit computes both arms, and its check \
+                 would hold in the arm the condition skips; {remedy}"
+            )
+        }
         Fault::WitnessCall(ns, sym) => format!(
             "call of `{}/{}` under a witness condition: a secret would decide which rows call it",
             name(ns),

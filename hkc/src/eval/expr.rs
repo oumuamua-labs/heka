@@ -78,8 +78,9 @@ pub(crate) enum Node {
     /// `(let [bindings] body)`.
     Let(Slice<Bind>, ExprId),
 
-    /// `(loop [bindings] body)`: the initial values, the bindings and the body.
-    Loop(Slice<ExprId>, Slice<Binding>, ExprId),
+    /// `(loop [bindings] body)`: the initial values, the bindings,
+    /// the body and the count of iterations `:unroll` packs in each row.
+    Loop(Slice<ExprId>, Slice<Binding>, ExprId, u32),
 
     /// `(recur values...)`, which rebinds the innermost loop or function.
     Recur(Slice<ExprId>),

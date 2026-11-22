@@ -5,7 +5,7 @@
 use crate::eval::Interpreter;
 use crate::eval::builtins::argument;
 use crate::eval::fault::{Fault, Result, Tag};
-use crate::eval::term::{Arg, Op, Phase, Scalar, Seed, SeedKind, Term};
+use crate::eval::term::{Arg, DIVISIONS, Op, Phase, Scalar, Seed, SeedKind, Term};
 use crate::eval::types;
 use crate::eval::value::{Kind, Repr, Value, pair};
 use crate::source::Span;
@@ -31,9 +31,9 @@ pub(crate) fn binary(
             .is_some_and(|term| term.phase == Phase::Witness)
     });
 
-    let op = match name {
-        "quot" | "rem" | "mod" if witness => Op::Computed(name),
-        _ => Op::Prim(name),
+    let op = match witness && DIVISIONS.contains(&name) {
+        true => Op::Computed(name),
+        false => Op::Prim(name),
     };
 
     derived(interp, op, ty, span, &[a, b])
@@ -71,6 +71,10 @@ pub(crate) fn input(interp: &mut Interpreter, ty: &Value, term: Term) -> Result<
         && let Some(open) = check.tabled.iter_mut().rev().find(|t| t.result.is_none())
     {
         open.types.push(ty.clone());
+    }
+
+    if matches!(seed.kind, SeedKind::Secret | SeedKind::Public) {
+        check.params.push((ty.clone(), seed));
     }
 
     let inputs = types::build(interp, ty, &mut |interp, scalar| {
@@ -185,8 +189,8 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Re
     each_leaf(meter, value, &mut |leaf| {
         match leaf.term() {
             Some(term) if term.phase == Phase::Witness => {
-                if let Op::Computed(name) = check.graph.data(term.id).op {
-                    return Err(Fault::HintOnly(name).into());
+                if let Some(division) = check.graph.hint_only(term.id) {
+                    return Err(Fault::HintOnly(division).into());
                 }
 
                 check.sinks.push(term.id);
@@ -267,8 +271,8 @@ pub(crate) fn commit(interp: &mut Interpreter, value: &Value, span: Span) -> Res
 pub(crate) fn sink(interp: &mut Interpreter, term: Term, span: Span) -> Result<()> {
     let check = interp.check.as_deref_mut().ok_or_else(idle)?;
 
-    if let Op::Computed(name) = check.graph.data(term.id).op {
-        return Err(Fault::HintOnly(name).into());
+    if let Some(division) = check.graph.hint_only(term.id) {
+        return Err(Fault::HintOnly(division).into());
     }
 
     let start = check.args.len();

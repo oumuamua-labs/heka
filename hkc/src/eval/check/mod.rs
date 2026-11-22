@@ -14,10 +14,15 @@ use crate::syntax::forest::{Forest, Sym};
 use super::expr::{Binding, Slice};
 use super::fault::{Error, Fault, Result, Tag};
 use super::layout::WITNESS;
+use super::prim;
 use super::term::{Arg, Graph, Mark, Op, Phase, Scalar, Seed, SeedKind, Term, TermId};
 use super::types::{self, Record, uint_name};
 use super::value::{Field, Function, Kind, Map, Repr, Static, Value, Word, key_eq, pair};
 use super::{Interpreter, Meter, VarId};
+
+/// Most paths the copies of one unrolled loop take,
+/// each one its own gate and transitions in the circuit.
+pub(super) const MAX_PATHS: usize = 1024;
 
 /// The graph a check of one circuit built, and what its run recorded
 /// about loops, table calls and effects, which staging reads.
@@ -33,6 +38,10 @@ pub struct Checked {
     pub(super) effects: Vec<Effect>,
     pub(super) args: Vec<Arg>,
     pub(super) guards: Vec<(TermId, bool)>,
+
+    /// Type and seed of each secret and public parameter in order,
+    /// which the filler coerces the circuit's inputs through.
+    pub(super) params: Vec<(Value, Seed)>,
 }
 
 impl Checked {
@@ -155,12 +164,7 @@ impl fmt::Display for Terms<'_> {
             for (path, guards) in looped.paths().enumerate() {
                 f.write_str("  recur")?;
 
-                for &(test, holds) in guards {
-                    match holds {
-                        true => write!(f, " %{}", test.index())?,
-                        false => write!(f, " !%{}", test.index())?,
-                    }
-                }
+                conditions(f, guards)?;
 
                 f.write_str(" ->")?;
 
@@ -169,6 +173,17 @@ impl fmt::Display for Terms<'_> {
                 }
 
                 writeln!(f)?;
+            }
+
+            let mut start = 0;
+            for &end in &looped.onward_ends {
+                write!(f, "  onward {}", looped.unroll)?;
+
+                conditions(f, &looped.onward[start..end])?;
+
+                writeln!(f)?;
+
+                start = end;
             }
 
             f.write_str("  exit")?;
@@ -185,7 +200,8 @@ impl fmt::Display for Terms<'_> {
 }
 
 /// A loop the check saw, as its final pass left it. Each leaf of its
-/// bindings has a phase, a start and, unless it stayed static, a state term.
+/// bindings has a phase, a start and, unless it stayed static, a state
+/// term, and each unrolled loop keeps the paths its first copy goes on by.
 #[derive(Debug)]
 pub(super) struct Looped {
     pub(super) span: Span,
@@ -197,6 +213,9 @@ pub(super) struct Looped {
     pub(super) ends: Vec<usize>,
     pub(super) nexts: Vec<Arg>,
     pub(super) exit: Vec<Arg>,
+    pub(super) unroll: u32,
+    pub(super) onward: Vec<(TermId, bool)>,
+    pub(super) onward_ends: Vec<usize>,
 
     bindings: Vec<Bound>,
     exit_ty: String,
@@ -236,6 +255,7 @@ pub(crate) struct Check {
     calls: Vec<Call>,
     loops: Vec<Looping>,
     tables: Vec<(Rc<Function>, VarId)>,
+    params: Vec<(Value, Seed)>,
     tabled: Vec<Tabled>,
     sites: Vec<Site>,
     effects: Vec<Effect>,
@@ -247,6 +267,7 @@ pub(crate) struct Check {
     names: Vec<(TermId, Sym)>,
     links: Vec<(TermId, TermId)>,
     pending: Vec<Pending>,
+    exposed: Vec<(TermId, Term)>,
     scratch: Vec<Arg>,
 }
 
@@ -276,8 +297,8 @@ impl Check {
 
             let data = *self.graph.data(term.id);
 
-            if let Op::Computed(name) = data.op {
-                computed.get_or_insert(name);
+            if let Some(division) = self.graph.hint_only(term.id) {
+                computed.get_or_insert(division);
             }
 
             if lead.is_none_or(|(phase, _)| term.phase > phase) {
@@ -285,7 +306,15 @@ impl Check {
             }
         }
 
-        let op = computed.map_or(op, Op::Computed);
+        let op = match (computed, op) {
+            (None, op) => op,
+            (Some(_), Op::Prim(name) | Op::Computed(name)) => Op::Computed(name),
+            (Some(division), _) => {
+                self.scratch = args;
+
+                return Err(Error::from(Fault::HintOnly(division)).at(span));
+            }
+        };
 
         let added = match lead {
             Some((phase, seed)) => self.graph.add(op, ty, phase, span, seed, &args),
@@ -293,6 +322,13 @@ impl Check {
         };
 
         self.scratch = args;
+
+        if let (Ok(term), Op::Prim(_)) = (&added, op)
+            && term.phase == Phase::Witness
+            && let Some(test) = self.witness(self.floor)
+        {
+            self.exposed.push((term.id, test));
+        }
 
         added
     }
@@ -313,6 +349,7 @@ impl Check {
             names: self.names.len(),
             links: self.links.len(),
             pending: self.pending.len(),
+            exposed: self.exposed.len(),
         }
     }
 
@@ -331,6 +368,7 @@ impl Check {
         self.names.truncate(restore.names);
         self.links.truncate(restore.links);
         self.pending.truncate(restore.pending);
+        self.exposed.truncate(restore.exposed);
     }
 
     fn guarded(&mut self) -> (u32, u32) {
@@ -356,6 +394,7 @@ impl Check {
             owner: None,
             args,
             guards,
+            at: self.graph.len() as u32,
             span,
         });
     }
@@ -424,6 +463,11 @@ struct Looping {
     restore: Restore,
     marker: Option<Term>,
     passes: u32,
+    table: u32,
+    unroll: u32,
+    copy: u32,
+    onward: Vec<(TermId, bool)>,
+    onward_ends: Vec<usize>,
 }
 
 /// What the passes of a loop know of one numeric leaf of a binding.
@@ -450,16 +494,19 @@ struct Restore {
     names: usize,
     links: usize,
     pending: usize,
+    exposed: usize,
 }
 
 /// A table function the check met, with the range of terms
-/// its body made. Its result stays empty until the body returns,
-/// which is how a call from inside its own body is caught.
+/// its body made and the leaves of its result in the argument
+/// list. Its result stays empty until the body returns, which
+/// is how a call from inside its own body is caught.
 #[derive(Debug)]
 pub(super) struct Tabled {
     pub(super) var: VarId,
     pub(super) range: (u32, u32),
     pub(super) protocol: Protocol,
+    pub(super) results: (u32, u32),
 
     types: Vec<Value>,
     result: Option<Value>,
@@ -481,6 +528,7 @@ pub(super) struct Site {
 
 /// An assertion or a publish, with the table and loop
 /// it ran in and the fixed conditions on its path.
+/// The terms below `at` ran before it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Effect {
     pub(super) kind: EffectKind,
@@ -488,6 +536,7 @@ pub(super) struct Effect {
     pub(super) owner: Option<u32>,
     pub(super) args: (u32, u32),
     pub(super) guards: (u32, u32),
+    pub(super) at: u32,
     pub(super) span: Span,
 }
 
@@ -572,6 +621,10 @@ pub(crate) enum Recur {
 
     /// The end of the arm, which this mark stands for.
     Marked(Value),
+
+    /// The next copy of an unrolled body on the values,
+    /// whose value ends the arm of the copy that recurred.
+    Unrolled,
 }
 
 /// What the end of a loop's body does under a check.
@@ -626,6 +679,7 @@ pub(crate) fn start(interp: &mut Interpreter, circuit: VarId) {
         calls: Vec::new(),
         loops: Vec::new(),
         tables,
+        params: Vec::new(),
         tabled: Vec::new(),
         sites: Vec::new(),
         effects: Vec::new(),
@@ -637,6 +691,7 @@ pub(crate) fn start(interp: &mut Interpreter, circuit: VarId) {
         names: Vec::new(),
         links: Vec::new(),
         pending: Vec::new(),
+        exposed: Vec::new(),
         scratch: Vec::new(),
     }));
 }
@@ -728,6 +783,28 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
         }
     }
 
+    let mut inputs = Vec::new();
+
+    let exposed = check.exposed.iter().find_map(|&(id, test)| {
+        let data = check.graph.data(id);
+        let checks = live.contains(id)
+            && check
+                .graph
+                .entry(id, &mut inputs)
+                .is_some_and(prim::Entry::checks);
+
+        match (checks, data.op) {
+            (true, Op::Prim(name)) => Some((name, data.span, test)),
+            _ => None,
+        }
+    });
+
+    if let Some((name, span, test)) = exposed {
+        note(interp, test);
+
+        return Err(Error::from(Fault::CheckedUnderWitness(name)).at(span));
+    }
+
     Ok(Checked {
         circuit: check.circuit,
         loops: mem::take(&mut check.looped),
@@ -739,6 +816,7 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
         effects: mem::take(&mut check.effects),
         args: mem::take(&mut check.args),
         guards: mem::take(&mut check.guards),
+        params: mem::take(&mut check.params),
     })
 }
 
@@ -962,10 +1040,7 @@ pub(crate) fn called(
         let computed = find_term(meter, arg, &mut |term| {
             sinks.push(term.id);
 
-            match graph.data(term.id).op {
-                Op::Computed(name) => Some(name),
-                _ => None,
-            }
+            graph.hint_only(term.id)
         })?;
 
         if let Some(name) = computed {
@@ -1011,24 +1086,28 @@ pub(crate) fn tabled(
     let Interpreter { check, meter, .. } = interp;
     let check = check.as_deref_mut().ok_or_else(idle)?;
     let end = check.graph.len() as u32;
+    let start = check.args.len() as u32;
 
     each_leaf(meter, &value, &mut |leaf| {
         let Some(term) = leaf.term() else {
             return Ok(());
         };
 
-        if let Op::Computed(name) = check.graph.data(term.id).op {
-            return Err(Fault::HintOnly(name).into());
+        if let Some(division) = check.graph.hint_only(term.id) {
+            return Err(Fault::HintOnly(division).into());
         }
 
         check.sinks.push(term.id);
+        check.args.push(Arg::Term(term.id));
 
         Ok(())
     })?;
 
+    let results = (start, check.args.len() as u32 - start);
     let opened = &mut check.tabled[table];
 
     opened.range.1 = end;
+    opened.results = results;
     opened.result = Some(value);
     check.floor = floor;
 
@@ -1081,7 +1160,8 @@ pub(crate) fn guarded(
 }
 
 /// Merges the arms of a selecting `if` into one value: an arm that
-/// recurred gives way to the other, and two arms meet leaf by leaf.
+/// recurred gives way to the other, or takes its place in a copy of
+/// an unrolled body past the first, and two arms meet leaf by leaf.
 pub(crate) fn select(
     interp: &mut Interpreter,
     test: Term,
@@ -1089,7 +1169,15 @@ pub(crate) fn select(
     otherwise: Value,
     span: Span,
 ) -> Result<Value> {
+    let onward = interp
+        .check
+        .as_deref()
+        .and_then(|check| check.loops.last())
+        .is_some_and(|looping| looping.copy > 0);
+
     match (recurred(interp, &then), recurred(interp, &otherwise)) {
+        (true, _) if onward => Ok(then),
+        (false, true) if onward => Ok(otherwise),
         (true, _) => Ok(otherwise),
         (false, true) => Ok(then),
         (false, false) => merge(interp, test, &then, &otherwise, span),
@@ -1097,13 +1185,14 @@ pub(crate) fn select(
 }
 
 /// Starts a loop under a check: it iterates at compile time while
-/// its bindings hold no term and none of them is annotated, and
-/// runs passes of its body otherwise. Returns the loop's index.
+/// its bindings hold no term and none of them is annotated, and runs
+/// passes of `unroll` copies of its body otherwise. Returns its index.
 pub(crate) fn enter(
     interp: &mut Interpreter,
     bindings: Slice<Binding>,
     span: Span,
     initials: Vec<Value>,
+    unroll: u32,
 ) -> Result<(usize, Entry)> {
     let Interpreter {
         check, code, meter, ..
@@ -1126,6 +1215,7 @@ pub(crate) fn enter(
     let index = check.loops.len();
     let restore = check.restore();
     let conditions = check.conditions.len();
+    let table = check.open_table();
 
     check.loops.push(Looping {
         bindings,
@@ -1145,6 +1235,11 @@ pub(crate) fn enter(
         restore,
         marker: None,
         passes: 0,
+        table,
+        unroll,
+        copy: 0,
+        onward: Vec::new(),
+        onward_ends: Vec::new(),
     });
 
     match symbolic {
@@ -1154,7 +1249,8 @@ pub(crate) fn enter(
 }
 
 /// Takes a `recur` to loop `index`: at compile time it iterates or
-/// restarts the loop, and in a pass it records the path and ends the arm.
+/// restarts the loop, and in a pass it runs the body's next copy,
+/// or past the last copy it records the path and ends the arm.
 pub(crate) fn recur(
     interp: &mut Interpreter,
     index: usize,
@@ -1204,13 +1300,44 @@ pub(crate) fn recur(
         .iter()
         .map(|condition| (condition.test.id, condition.holds));
 
+    if looping.copy + 1 < looping.unroll {
+        if looping.copy == 0 {
+            looping.onward.extend(guards);
+            looping.onward_ends.push(looping.onward.len());
+        }
+
+        looping.copy += 1;
+
+        return Ok(Recur::Unrolled);
+    }
+
     looping.recurs.append(values);
     looping.guards.extend(guards);
     looping.ends.push(looping.guards.len());
 
+    if looping.unroll > 1 && looping.ends.len() > MAX_PATHS {
+        return Err(Error::from(Fault::UnrollPaths(looping.unroll)).at(looping.span));
+    }
+
     match looping.marker {
         Some(marker) => Ok(Recur::Marked(Value(Repr::Term(marker)))),
-        None => Err(Fault::Form("check", "pass in progress").into()),
+        None => Err(Fault::Progress("pass").into()),
+    }
+}
+
+/// Ends copy of unrolled loop `index` past the first,
+/// its value ending the arm of the copy before it.
+pub(crate) fn copied(interp: &mut Interpreter, index: usize) -> Result<()> {
+    let check = interp.check.as_deref_mut().ok_or_else(idle)?;
+    let looping = &mut check.loops[index];
+
+    match looping.copy.checked_sub(1) {
+        Some(copy) => {
+            looping.copy = copy;
+
+            Ok(())
+        }
+        None => Err(Fault::Progress("copy").into()),
     }
 }
 
@@ -1387,10 +1514,7 @@ fn find_term<T>(
 }
 
 fn computed(meter: &mut Meter, graph: &Graph, value: &Value) -> Result<Option<&'static str>> {
-    find_term(meter, value, &mut |term| match graph.data(term.id).op {
-        Op::Computed(name) => Some(name),
-        _ => None,
-    })
+    find_term(meter, value, &mut |term| graph.hint_only(term.id))
 }
 
 fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result<Called> {
@@ -1408,6 +1532,7 @@ fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result
         var,
         range: (start, start),
         protocol,
+        results: (0, 0),
         types: Vec::new(),
         result: None,
     });
@@ -1686,7 +1811,7 @@ fn scalar<'a>(
 }
 
 fn idle() -> Error {
-    Fault::Form("check", "check in progress").into()
+    Fault::Progress("check").into()
 }
 
 fn start_passes(interp: &mut Interpreter, index: usize) -> Result<Vec<Value>> {
@@ -1697,6 +1822,16 @@ fn start_passes(interp: &mut Interpreter, index: usize) -> Result<Vec<Value>> {
     let check = check.as_deref_mut().ok_or_else(idle)?;
 
     let Check { graph, loops, .. } = check;
+
+    let (table, span) = (loops[index].table, loops[index].span);
+
+    let nested = loops[..index]
+        .iter()
+        .any(|outer| outer.symbolic && outer.unroll > 1 && outer.table == table);
+
+    if nested {
+        return Err(Error::from(Fault::UnrollNested).at(span));
+    }
 
     let Looping {
         bindings,
@@ -1764,11 +1899,14 @@ fn pass(interp: &mut Interpreter, index: usize) -> Result<Vec<Value>> {
     looping.sites = sites;
     looping.marker = Some(marker);
     looping.passes += 1;
+    looping.copy = 0;
 
     looping.recurs.clear();
     looping.guards.clear();
     looping.ends.clear();
     looping.states.clear();
+    looping.onward.clear();
+    looping.onward_ends.clear();
 
     let bindings = looping.bindings;
     let initials = mem::take(&mut looping.initials);
@@ -2104,6 +2242,9 @@ fn report(interp: &mut Interpreter, index: usize, exit: &Value) -> Result<()> {
         ends: looping.ends,
         nexts,
         exit: leaves,
+        unroll: looping.unroll,
+        onward: looping.onward,
+        onward_ends: looping.onward_ends,
         exit_ty,
     });
 
@@ -2394,4 +2535,15 @@ fn written(f: &mut fmt::Formatter<'_>, arg: Arg) -> fmt::Result {
         Arg::Term(id) => write!(f, " %{}", id.index()),
         Arg::Const(index) => write!(f, " #{index}"),
     }
+}
+
+fn conditions(f: &mut fmt::Formatter<'_>, guards: &[(TermId, bool)]) -> fmt::Result {
+    for &(test, holds) in guards {
+        match holds {
+            true => write!(f, " %{}", test.index())?,
+            false => write!(f, " !%{}", test.index())?,
+        }
+    }
+
+    Ok(())
 }

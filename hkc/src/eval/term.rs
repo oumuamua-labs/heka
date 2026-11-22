@@ -6,7 +6,12 @@ use crate::source::Span;
 use crate::syntax::forest::Sym;
 
 use super::fault::{Fault, Result};
-use super::value::{Kind, Tower, Value};
+use super::prim::{self, Entry, Input};
+use super::value::{Kind, Repr, Tower, Value};
+
+/// Builtins whose value of witness operands has no constraint
+/// form, which a term reaches only through `hint`.
+pub(crate) const DIVISIONS: [&str; 3] = ["quot", "rem", "mod"];
 
 /// When a value becomes known: at compile time, per row as
 /// a public function of the row index, or to the prover alone.
@@ -259,8 +264,52 @@ impl Graph {
         &self.args[start as usize..(start + len) as usize]
     }
 
+    /// Names the division that term `id` computes from, down
+    /// its first computed operand, `None` for any other term.
+    pub(crate) fn hint_only(&self, id: TermId) -> Option<&'static str> {
+        let mut id = id;
+        loop {
+            let Op::Computed(name) = self.data(id).op else {
+                return None;
+            };
+
+            if DIVISIONS.contains(&name) {
+                return Some(name);
+            }
+
+            id = self.args(id).iter().find_map(|&arg| match arg {
+                Arg::Term(term) if matches!(self.data(term).op, Op::Computed(_)) => Some(term),
+                _ => None,
+            })?;
+        }
+    }
+
     pub(crate) fn consts(&self) -> &[Value] {
         &self.consts
+    }
+
+    /// Looks up the entry of the primitive table for term `id` on its
+    /// resolved types, `None` where the term's op has no constraint form.
+    pub(crate) fn entry(&self, id: TermId, inputs: &mut Vec<Input>) -> Option<Entry> {
+        let data = self.data(id);
+
+        inputs.clear();
+
+        for &arg in self.args(id) {
+            let input = match arg {
+                Arg::Term(term) => Input::Term(self.resolve(self.data(term).ty)),
+                Arg::Const(at) => match &self.consts[at as usize].0 {
+                    Repr::Word(word) => Input::Constant(Scalar::Word(word.width())),
+                    Repr::Field(field) => Input::Constant(Scalar::Field(field.tower())),
+                    Repr::Int(int) => Input::Int(int.unsigned()?),
+                    _ => return None,
+                },
+            };
+
+            inputs.push(input);
+        }
+
+        prim::entry(data.op, self.resolve(data.ty), inputs)
     }
 
     pub(crate) fn ids(&self) -> impl Iterator<Item = TermId> {

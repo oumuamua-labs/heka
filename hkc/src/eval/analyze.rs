@@ -14,6 +14,7 @@ use super::fault::{Error, Fault, Result};
 use super::layout::{Override, PINNED, Storage};
 use super::machine::{apply, constant, expand_macro};
 use super::prim::Need;
+use super::schedule::MAX_ROWS;
 use super::value::{Function, Repr, Seq, Symbol, Value};
 use super::{Interpreter, Known, VarId};
 
@@ -217,6 +218,7 @@ struct Loop {
     mark: usize,
     inits: usize,
     bindings: usize,
+    unroll: u32,
     span: Span,
 }
 
@@ -1062,6 +1064,7 @@ impl<'a> Analyzer<'a> {
 
     fn loop_(&mut self, items: Items, span: Span) -> Result<Mode> {
         let vector = self.binding_vector(items, "loop", span)?;
+        let unroll = self.unroll(self.item_or(items, 1)?)?;
 
         self.init(Loop {
             items,
@@ -1070,6 +1073,7 @@ impl<'a> Analyzer<'a> {
             mark: self.scope().locals.len(),
             inits: self.ids.len(),
             bindings: self.bindings.len(),
+            unroll,
             span,
         })
     }
@@ -1102,7 +1106,7 @@ impl<'a> Analyzer<'a> {
         self.ids.truncate(frame.inits);
         self.bindings.truncate(frame.bindings);
 
-        self.push(Node::Loop(inits, slots, body), frame.span)
+        self.push(Node::Loop(inits, slots, body, frame.unroll), frame.span)
             .map(Mode::Return)
     }
 
@@ -2424,6 +2428,46 @@ impl<'a> Analyzer<'a> {
         }
 
         Ok(false)
+    }
+
+    fn unroll(&self, vector: Datum) -> Result<u32> {
+        let mut count = None;
+        for &form in self.interp.forest.meta(vector) {
+            let Kind::Map(items) = self.interp.forest.kind(form) else {
+                continue;
+            };
+
+            for pair in self.interp.forest.items(items).chunks(2) {
+                if !self.is_keyword(pair[0], self.known.unroll) {
+                    continue;
+                }
+
+                if count.is_some() {
+                    return Err(fail(
+                        Fault::Form(":unroll", "one value per loop"),
+                        self.interp.forest.span(pair[0]),
+                    ));
+                }
+
+                let bounded = match self.interp.forest.kind(pair[1]) {
+                    Kind::Int(int) if !int.negative() => u32::try_from(int.magnitude())
+                        .ok()
+                        .filter(|count| (1..=MAX_ROWS).contains(count)),
+                    _ => None,
+                };
+
+                let Some(bounded) = bounded else {
+                    return Err(fail(
+                        Fault::Form(":unroll", "count of iterations from 1 to 2^31"),
+                        self.interp.forest.span(pair[1]),
+                    ));
+                };
+
+                count = Some(bounded);
+            }
+        }
+
+        Ok(count.unwrap_or(1))
     }
 
     fn protocol(&self, form: Datum, seen: &mut Option<Datum>) -> Result<()> {
