@@ -148,7 +148,7 @@ fn fib_lays_out_in_thirteen_bytes_and_lists_every_column() {
          [:expand-bits 2 b32 [0 u32 :both] [1 u32 :both]]\n\
          [:expand-bits 1 b32 [2 :cells 31] [:tail 1]]\n\
          [:reuse-pass-through 0 2]\n\
-         [:control-bits 1 [:column 0 :row 0]]\n"
+         [:control-bits 1 [:gate [nil :every 0 14]]]\n"
     );
 }
 
@@ -169,7 +169,10 @@ fn keccak_twin_lays_out_lanes_round_constant_and_step_as_hekate_keccak() {
     );
     assert!(text.contains("[:reuse-pass-through 0 25]\n"), "{text}");
     assert!(
-        text.contains("[:control-bits 1 [:column 1 :row 0]]\n"),
+        text.contains(
+            "[:control-bits 4 [:gate [0 (marked 1) 0 0]] [:gate [nil :every 0 0]] \
+             [:gate [0 :every 0 0]] [:gate [nil :every 0 0] [nil :every 24 24]]]\n"
+        ),
         "{text}"
     );
 }
@@ -418,9 +421,8 @@ fn field_values_read_through_bits_expand_in_their_tower() {
 
     assert_eq!(
         inverse,
-        "[:table user/c 6 3 41]\n\
+        "[:table user/c 2 2 9]\n\
          [:expand-bits 1 b8 [1 gf8 :bits]]\n\
-         [:expand-bits 1 b32 [2 bit :word] [:tail 31]]\n\
          [:pass-through 1 b8 [0 gf8 :word]]\n"
     );
     assert!(
@@ -460,7 +462,9 @@ fn nested_loop_run_selector_takes_control_bit() {
 
     assert!(
         text.contains(
-            "[:control-bits 4 [:column 0] [:column 0 :row 0] [:column 1 :row 2] [:column 2 :row 0]]\n"
+            "[:control-bits 8 [:column 0] [:gate [0 (marked 1) 2 2]] [:gate [nil :every 0 0]] \
+             [:gate [1 (marked 2) 0 0]] [:gate [0 (marked 0) 0 0]] [:gate [0 :every 0 2]] \
+             [:gate [0 :every 0 1]] [:gate [1 :every 0 0]]]\n"
         ),
         "{text}"
     );
@@ -697,11 +701,12 @@ fn public_leaf_read_through_stream_makes_stream_whole() {
 
         assert_eq!(
             text,
-            "[:table user/c 13 4 68]\n\
+            "[:table user/c 15 6 70]\n\
              [:expand-bits 2 b32 [3 u32 :both] [4 u32 :both]]\n\
              [:pass-through 1 b32 [2 u32 :word]]\n\
              [:reuse-pass-through 0 2]\n\
-             [:control-bits 1 [:column 0 :row 0]]\n"
+             [:control-bits 3 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
+             [:gate [0 :every 0 0]]]\n"
         );
     }
 }
@@ -833,11 +838,12 @@ fn stream_element_read_on_its_own_row_stays_virtual() {
 
     assert_eq!(
         text,
-        "[:table user/c 21 6 164]\n\
+        "[:table user/c 24 9 167]\n\
          [:expand-bits 3 b32 [0 u32 :both] [2 u32 :both] [3 u32 :both]]\n\
          [:expand-bits 2 b32 [1 :cells 31] [4 :cells 31] [:tail 2]]\n\
          [:reuse-pass-through 0 3]\n\
-         [:control-bits 1 [:column 0 :row 0]]\n"
+         [:control-bits 4 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
+         [:gate [0 :every 0 0]] [:gate [nil :every 1 1]]]\n"
     );
 }
 
@@ -851,12 +857,12 @@ fn streamed_only_input_takes_no_column_of_its_own() {
 
     assert_eq!(
         text,
-        "[:table user/c 17 5 100]\n\
+        "[:table user/c 18 6 101]\n\
          [:expand-bits 2 b32 [4 u32 :both] [5 u32 :both]]\n\
          [:expand-bits 1 b32 [6 :cells 31] [:tail 1]]\n\
          [:pass-through 1 b32 [3 u32 :word]]\n\
          [:reuse-pass-through 0 2]\n\
-         [:control-bits 1 [:column 0 :row 0]]\n"
+         [:control-bits 2 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]]]\n"
     );
 }
 
@@ -871,21 +877,23 @@ fn leaf_past_stream_reach_commits_only_when_public() {
 
     assert_eq!(
         laid_out(&source("public"), "c"),
-        "[:table user/c 21 6 101]\n\
+        "[:table user/c 23 8 103]\n\
          [:expand-bits 2 b32 [5 u32 :both] [6 u32 :both]]\n\
          [:expand-bits 1 b32 [7 :cells 31] [:tail 1]]\n\
          [:pass-through 2 b32 [3 u32 :word] [4 u32 :word]]\n\
          [:reuse-pass-through 0 2]\n\
-         [:control-bits 1 [:column 0 :row 0]]\n"
+         [:control-bits 3 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
+         [:gate [0 :every 0 0]]]\n"
     );
     assert_eq!(
         laid_out(&source("secret"), "c"),
-        "[:table user/c 17 5 100]\n\
+        "[:table user/c 19 7 102]\n\
          [:expand-bits 2 b32 [5 u32 :both] [6 u32 :both]]\n\
          [:expand-bits 1 b32 [7 :cells 31] [:tail 1]]\n\
          [:pass-through 1 b32 [4 u32 :word]]\n\
          [:reuse-pass-through 0 2]\n\
-         [:control-bits 1 [:column 0 :row 0]]\n"
+         [:control-bits 3 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
+         [:gate [0 :every 0 0]]]\n"
     );
 }
 
@@ -902,7 +910,9 @@ fn selector_gating_two_rows_takes_control_bit_per_row() {
 
     assert!(
         text.contains(
-            "[:control-bits 3 [:column 0 :row 0] [:column 0 :row 3] [:column 1 :row 0]]\n"
+            "[:control-bits 7 [:gate [0 (marked 0) 3 3]] [:gate [nil :every 0 0]] \
+             [:gate [1 (marked 1) 0 0]] [:gate [0 (marked 0) 0 0]] [:gate [0 :every 0 3]] \
+             [:gate [0 :every 0 2]] [:gate [1 :every 0 0]]]\n"
         ),
         "{text}"
     );
