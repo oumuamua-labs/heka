@@ -297,7 +297,8 @@ fn stream_of_computed_vector_waits_for_its_elements() {
 fn stream_of_pair_results_waits_for_their_row() {
     assert_eq!(
         scheduled(
-            "(defn ^:table ^{:protocol :pair} f [^[u32 2] v] v)\n\
+            "(defn ^:table ^{:protocol :pair} f [^[u32 2] v]\n\
+               (loop [i 0, v v] (if (< i 1) (recur (inc i) v) v)))\n\
              (defcircuit c [^:secret ^[u32 2] xs]\n\
                (let [v (f xs)]\n\
                  (loop [j 0, ^u32 acc 0] (if (< j 2) (recur (inc j) (+% acc (nth v j))) (publish acc)))))"
@@ -305,7 +306,8 @@ fn stream_of_pair_results_waits_for_their_row() {
         "[:table user/c 4 1 4]\n\
          [:loop 1 1 3]\n\
          [:call user/f nil 0 0 2]\n\
-         [:table user/f 1 1 1]\n"
+         [:table user/f 2 1 2]\n\
+         [:loop 0 1 2]\n"
     );
 }
 
@@ -428,6 +430,55 @@ fn protocol_without_table_or_given_twice_is_refused_at_its_key() {
             session.loaded("test.hk", source).err().as_deref(),
             Some(expected),
             "{source}"
+        );
+    }
+}
+
+#[test]
+fn unrolled_loop_rows() {
+    assert_eq!(
+        scheduled(
+            "(defcircuit c [^:secret ^u32 x]\n\
+               (loop ^{:unroll 2} [i 0, ^u32 a x] (if (< i 4) (recur (inc i) (+% a 1)) (publish a))))"
+        ),
+        "[:table user/c 3 1 4]\n\
+         [:loop 0 1 3]\n"
+    );
+
+    assert_eq!(
+        scheduled(
+            "(defcircuit c [^:secret ^u32 x]\n\
+               (loop [j 0, ^u32 b x]\n\
+                 (if (< j 2)\n\
+                   (recur (inc j) (loop ^{:unroll 2} [i 0, ^u32 a b] (if (< i 4) (recur (inc i) (+% a 1)) a)))\n\
+                   (publish b))))"
+        ),
+        "[:table user/c 9 1 16]\n\
+         [:loop 0 3 9]\n\
+         [:loop 0 1 3]\n"
+    );
+}
+
+#[test]
+fn pair_without_port_refused() {
+    let tables = [
+        "(defn ^:table ^{:protocol :pair} f [^u32 x] x)",
+        "(defn ^:table ^{:protocol :pair} f [^u32 x] \
+         (loop [i 0, v x] (if (< i 1) (recur (inc i) (+% v 1)) (+% v 1))))",
+        "(defn ^:table ^{:protocol :pair} f [^u32 x] \
+         (loop [i 0, ^u32 v 0] (if (< i 1) (recur (inc i) (+% v x)) v)))",
+        "(defn ^:table ^{:protocol :pair} f [^u32 x] \
+         (loop [i 0, v x] (if (< i 0) (recur (inc i) v) v)))",
+    ];
+
+    for table in tables {
+        let source = format!("{table}\n(defcircuit c [^:secret ^u32 x] (publish (f x)))");
+
+        assert_eq!(
+            scheduled(&source),
+            "test.hk:1:42: error: `:pair` expects table whose top loop runs once or more, \
+             starts its states at the arguments and returns them\n",
+            "{table}"
         );
     }
 }

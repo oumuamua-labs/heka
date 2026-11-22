@@ -40,7 +40,7 @@ const FIB_STAGED: &str = "[:files [\"fib.hk\"]]\n\
                           [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
                           [:loop [0 3] nil :every 10 1 [0 234 334] [[0 (c 0)] [1 (c 1)]] \
                           [[(marked 0) [1 2]]] [1]]\n\
-                          [:effect :publish [1] (marked 1) [0 321 332]]\n";
+                          [:effect :publish [1] 0 (marked 1) 3 [0 321 332]]\n";
 
 const ROUND_CONSTANTS: &str = "[:column u64 0 (dense [1 32898 9223372036854808714 \
                                9223372039002292224 32907 2147483649 9223372039002292353 \
@@ -571,7 +571,7 @@ fn malformed_staged_text_is_refused_where_it_breaks() {
         (
             "(marked 1)",
             "(marked 2)",
-            "10:31: error: expected index of column",
+            "10:33: error: expected index of column",
         ),
         (
             "(cadence 1 10 0",
@@ -592,6 +592,11 @@ fn malformed_staged_text_is_refused_where_it_breaks() {
             "[0 3] nil",
             "[0 3] 0",
             "9:14: error: expected loop of its table read before it",
+        ),
+        (
+            "3 [0 321 332]]",
+            "3 [0 321 332]]\n[:results []]\n[:results []]",
+            "12:1: error: expected one results record per table",
         ),
     ];
 
@@ -652,4 +657,33 @@ fn zero_result_call_from_table_function_reads_back() {
     assert!(text.contains(" 0] nil :every "), "{text}");
 
     session.reads_back("c", &[]);
+}
+
+#[test]
+fn checked_op_in_fixed_arm_stages_its_guard_and_reads_back() {
+    let mut session = Session::new(&[]);
+    session.load(
+        "test.hk",
+        "(defcircuit c [^:secret ^u8 x]\n\
+           (loop [i 0, ^u8 a x]\n\
+             (if (< i 3)\n\
+               (recur (inc i) (- a 1))\n\
+               (publish a))))",
+    );
+
+    let text = session.stage("c", &[]);
+    assert!(text.contains("[:guard 2 (marked 0)]\n"), "{text}");
+
+    session.reads_back("c", &[]);
+}
+
+#[test]
+fn unroll_off_trip_refused() {
+    assert_eq!(
+        staged_text(
+            "(defcircuit c [^:secret ^u32 x]\n\
+               (loop ^{:unroll 3} [i 0, ^u32 a x] (if (< i 4) (recur (inc i) (+% a 1)) (publish a))))"
+        ),
+        "test.hk:2:1: error: loop unrolled by 3 runs a trip count that is no multiple of 3\n"
+    );
 }
