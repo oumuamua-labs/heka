@@ -996,3 +996,60 @@ fn views_refusal_names_missing_face() {
         "{text}"
     );
 }
+
+#[test]
+fn budget_bounds_bytes_per_row() {
+    let body =
+        "(loop [i 0, ^u32 a 0, ^u32 b 1] (if (< i n) (recur (inc i) b (+% a b)) (publish b)))";
+    let source = format!(
+        "(defcircuit ^{{:budget {{:bytes-per-row 13}}}} fits [^:static n] {body})\n\
+         (defcircuit ^{{:budget {{:bytes-per-row 12}}}} past [^:static n] {body})"
+    );
+
+    let mut session = Session::new(&[("budget.hk", source.as_str())]);
+
+    let fits = session.layout("fits", &["10"]);
+
+    assert!(fits.starts_with("[:table user/fits 13 "), "{fits}");
+    assert_eq!(
+        session.layout("past", &["10"]),
+        "budget.hk:2:15: error: table takes 13 bytes per row, past its `:budget` of 12\n"
+    );
+}
+
+#[test]
+fn budget_forms_refused_at_their_spans() {
+    let refusals = [
+        (
+            "(defcircuit ^{:budget {:bytes-per-row 0}} c [] (publish 1))",
+            "test.hk:1:39: error: `:budget` expects `{:bytes-per-row count}`, count 1 or more",
+        ),
+        (
+            "(defcircuit ^{:budget {:rows 5}} c [] (publish 1))",
+            "test.hk:1:24: error: `:budget` expects `{:bytes-per-row count}`, count 1 or more",
+        ),
+        (
+            "(defcircuit ^{:budget 5} c [] (publish 1))",
+            "test.hk:1:23: error: `:budget` expects `{:bytes-per-row count}`, count 1 or more",
+        ),
+        (
+            "(defcircuit ^:budget c [] (publish 1))",
+            "test.hk:1:14: error: `:budget` expects `{:bytes-per-row count}`, count 1 or more",
+        ),
+        (
+            "(defn ^{:budget {:bytes-per-row 5}} f [x] x)",
+            "test.hk:1:9: error: `:budget` expects `defcircuit` or `^:table` on its definition",
+        ),
+        (
+            "(defcircuit ^{:budget {:bytes-per-row 5}} ^{:budget {:bytes-per-row 6}} c [] (publish 1))",
+            "test.hk:1:45: error: `:budget` expects one value per definition",
+        ),
+    ];
+
+    for (source, refusal) in refusals {
+        let mut session = Session::new(&[]);
+        let refused = session.loaded("test.hk", source).unwrap_err();
+
+        assert!(refused.starts_with(refusal), "{refused}");
+    }
+}
