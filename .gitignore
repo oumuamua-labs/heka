@@ -7,3 +7,5 @@
 /hkc/fuzz/corpus
 /hkc/fuzz/artifacts
 /hkc/fuzz/coverage
+/playground
+/fixtures
