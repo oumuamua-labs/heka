@@ -8,12 +8,13 @@ mod text;
 
 pub use text::Text;
 
-use super::Interpreter;
-use super::fault::Result;
+use super::fault::{Error, Fault, Result};
 use super::prim::{Entry, Need};
 use super::schedule::Schedule;
-use super::stage::{Rows, Staged, range};
+use super::stage::{Rows, Staged};
 use super::term::Op;
+use super::{Interpreter, VarId};
+use crate::rt::shape::range;
 use crate::source::Span;
 
 /// Bindings that `^{:store :views}` attaches to, as refusals name them.
@@ -229,6 +230,15 @@ pub(crate) struct Override {
     pub(crate) views: Option<(Need, Span)>,
 }
 
+/// `^{:budget {:bytes-per-row bytes}}` on the definition
+/// of `var`'s table, `key` the span of its `:budget` key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Budget {
+    pub(crate) var: VarId,
+    pub(crate) bytes: u32,
+    pub(crate) key: Span,
+}
+
 /// What one expander entry holds, in the order it holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Holder {
@@ -306,6 +316,11 @@ impl Layout {
         Some(&self.expansions[range(plan.expansions)])
     }
 
+    /// Counts the bytes one row of `table` takes in its trace.
+    pub(super) fn bytes(&self, table: usize) -> u32 {
+        self.plans[table].bytes
+    }
+
     pub(super) fn schedule(&self) -> &Schedule {
         &self.schedule
     }
@@ -363,11 +378,33 @@ impl Layout {
 
 /// Lays out every table of `schedule`, refusing at
 /// its span each witness op with no constraint form or
-/// miscounted entry, and each override it cannot honor.
-pub(crate) fn layout(schedule: Schedule, overrides: &[Override]) -> Result<Layout> {
+/// miscounted entry, each override it cannot honor and
+/// each table past its budget.
+pub(crate) fn layout(
+    schedule: Schedule,
+    overrides: &[Override],
+    budgets: &[Budget],
+) -> Result<Layout> {
     let demand = demand::Demand::new(&schedule, overrides)?;
+    let layout = place::place(schedule, demand);
 
-    Ok(place::place(schedule, demand))
+    let tables = layout.schedule.staged().tables();
+    for (table, plan) in tables.iter().zip(&layout.plans) {
+        let past = budgets
+            .iter()
+            .find(|budget| budget.var == table.var && budget.bytes < plan.bytes);
+
+        if let Some(budget) = past {
+            let fault = Fault::Budget {
+                bytes: plan.bytes,
+                budget: budget.bytes,
+            };
+
+            return Err(Error::from(fault).at(budget.key));
+        }
+    }
+
+    Ok(layout)
 }
 
 /// Gives the form that witness op `op` with an entry

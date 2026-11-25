@@ -11,7 +11,7 @@ use super::expr::{
     Slice, StructDef,
 };
 use super::fault::{Error, Fault, Result};
-use super::layout::{Override, PINNED, Storage};
+use super::layout::{Budget, Override, PINNED, Storage};
 use super::machine::{apply, constant, expand_macro};
 use super::prim::Need;
 use super::schedule::MAX_ROWS;
@@ -870,7 +870,7 @@ impl<'a> Analyzer<'a> {
             }
         };
 
-        let (var, meta, ty, private) = self.definition(self.item(items, 1), span)?;
+        let (var, meta, ty, private) = self.definition(self.item(items, 1), false, span)?;
 
         match ty {
             Some(ty) => {
@@ -950,7 +950,7 @@ impl<'a> Analyzer<'a> {
 
         let name = self.item(items, 1);
 
-        let (var, meta, ty, private) = self.definition(name, span)?;
+        let (var, meta, ty, private) = self.definition(name, kind == DefKind::Circuit, span)?;
 
         self.untyped(form, ty)?;
 
@@ -979,7 +979,7 @@ impl<'a> Analyzer<'a> {
 
         let name = self.item(items, 1);
 
-        let (var, _, ty, private) = self.definition(name, span)?;
+        let (var, _, ty, private) = self.definition(name, false, span)?;
 
         self.untyped("defstruct", ty)?;
 
@@ -2265,6 +2265,7 @@ impl<'a> Analyzer<'a> {
     fn definition(
         &mut self,
         name: Datum,
+        circuit: bool,
         span: Span,
     ) -> Result<(VarId, Value, Option<Datum>, bool)> {
         let Kind::Symbol(sym) = self.interp.forest.kind(name) else {
@@ -2297,6 +2298,7 @@ impl<'a> Analyzer<'a> {
         let mut private = false;
         let mut table = false;
         let mut protocol = None;
+        let mut budget = None;
 
         for index in 0..count {
             let form = self.interp.forest.meta(name)[index];
@@ -2305,6 +2307,7 @@ impl<'a> Analyzer<'a> {
             table |= self.flag(form, self.known.table, ":table")?;
 
             self.protocol(form, &mut protocol)?;
+            self.budget(form, &mut budget)?;
             meta.push(data::value(self.interp, form)?);
         }
 
@@ -2313,6 +2316,26 @@ impl<'a> Analyzer<'a> {
                 Fault::Form(":protocol", "`^:table` on its definition"),
                 self.interp.forest.span(key),
             ));
+        }
+
+        if let Some((_, key)) = budget.filter(|_| !table && !circuit) {
+            return Err(fail(
+                Fault::Form(":budget", "`defcircuit` or `^:table` on its definition"),
+                key,
+            ));
+        }
+
+        self.interp.budgets.retain(|entry| entry.var != var);
+
+        if let Some((bytes, key)) = budget {
+            self.interp.budgets.push(Budget { var, bytes, key });
+        }
+
+        self.interp.defined.retain(|&(known, _)| known != var);
+
+        if table || circuit {
+            let at = self.interp.forest.span(name);
+            self.interp.defined.push((var, at));
         }
 
         Ok((var, Value::vector(meta)?, ty, private))
@@ -2499,6 +2522,77 @@ impl<'a> Analyzer<'a> {
         }
 
         Ok(())
+    }
+
+    fn budget(&self, form: Datum, seen: &mut Option<(u32, Span)>) -> Result<()> {
+        let forest = &self.interp.forest;
+
+        let items = match forest.kind(form) {
+            Kind::Map(items) => items,
+            Kind::Keyword(sym) if forest.name(sym) == "budget" => {
+                return Err(fail(
+                    Fault::Form(":budget", "`{:bytes-per-row count}`, count 1 or more"),
+                    forest.span(form),
+                ));
+            }
+            _ => return Ok(()),
+        };
+
+        for pair in forest.items(items).chunks(2) {
+            if !matches!(forest.kind(pair[0]), Kind::Keyword(sym) if forest.name(sym) == "budget") {
+                continue;
+            }
+
+            if seen.is_some() {
+                return Err(fail(
+                    Fault::Form(":budget", "one value per definition"),
+                    forest.span(pair[0]),
+                ));
+            }
+
+            *seen = Some((self.bytes_per_row(pair[1])?, forest.span(pair[0])));
+        }
+
+        Ok(())
+    }
+
+    fn bytes_per_row(&self, datum: Datum) -> Result<u32> {
+        let forest = &self.interp.forest;
+        let refused = |at| {
+            fail(
+                Fault::Form(":budget", "`{:bytes-per-row count}`, count 1 or more"),
+                forest.span(at),
+            )
+        };
+
+        let Kind::Map(items) = forest.kind(datum) else {
+            return Err(refused(datum));
+        };
+
+        let mut bytes = None;
+        for pair in forest.items(items).chunks(2) {
+            let keyed = matches!(
+                forest.kind(pair[0]),
+                Kind::Keyword(sym) if forest.name(sym) == "bytes-per-row"
+            );
+
+            if !keyed {
+                return Err(refused(pair[0]));
+            }
+
+            let count = match forest.kind(pair[1]) {
+                Kind::Int(int) if !int.negative() => u32::try_from(int.magnitude()).ok(),
+                _ => None,
+            };
+
+            bytes = Some(
+                count
+                    .filter(|&count| count > 0)
+                    .ok_or_else(|| refused(pair[1]))?,
+            );
+        }
+
+        bytes.ok_or_else(|| refused(datum))
     }
 
     fn split(&mut self, sym: Sym) -> Result<(Option<Sym>, Sym)> {

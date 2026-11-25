@@ -9,7 +9,6 @@ mod expr;
 mod fault;
 mod machine;
 mod types;
-mod witness;
 
 pub mod assembly;
 pub mod check;
@@ -32,7 +31,6 @@ use crate::syntax::reader::read;
 use expr::Code;
 use fault::{Error, Fault, Result};
 use machine::{Cont, Frame};
-use term::Seed;
 use value::Value;
 
 /// The bounds of one load or one run, the same on every machine.
@@ -306,6 +304,8 @@ pub struct Interpreter {
     detail: Vec<String>,
     notes: Vec<(Span, String)>,
     overrides: Vec<layout::Override>,
+    budgets: Vec<layout::Budget>,
+    defined: Vec<(VarId, Span)>,
     check: Option<Box<check::Check>>,
 }
 
@@ -343,6 +343,8 @@ impl Interpreter {
             detail: Vec::new(),
             notes: Vec::new(),
             overrides: Vec::new(),
+            budgets: Vec::new(),
+            defined: Vec::new(),
             check: None,
         };
 
@@ -476,7 +478,8 @@ impl Interpreter {
     ) -> core::result::Result<layout::Layout, Diagnostic> {
         let schedule = self.schedule(name, statics)?;
 
-        layout::layout(schedule, &self.overrides).map_err(|error| fault::diagnostic(self, error))
+        layout::layout(schedule, &self.overrides, &self.budgets)
+            .map_err(|error| fault::diagnostic(self, error))
     }
 
     /// Assembles the circuit `name` for `statics` after laying it out
@@ -487,11 +490,11 @@ impl Interpreter {
         name: &str,
         statics: &[Value],
     ) -> core::result::Result<assembly::Assembly, Diagnostic> {
-        let (staged, params) = self.staged(name, statics)?;
+        let (staged, signature) = self.staged(name, statics)?;
 
         let assembled = schedule::schedule(staged)
-            .and_then(|schedule| layout::layout(schedule, &self.overrides))
-            .and_then(|layout| assembly::assemble(layout, params, self, sources));
+            .and_then(|schedule| layout::layout(schedule, &self.overrides, &self.budgets))
+            .and_then(|layout| assembly::assemble(layout, signature, self, sources));
 
         assembled.map_err(|error| fault::diagnostic(self, error))
     }
@@ -500,16 +503,16 @@ impl Interpreter {
         &mut self,
         name: &str,
         statics: &[Value],
-    ) -> core::result::Result<(stage::Staged, Vec<(Value, Seed)>), Diagnostic> {
+    ) -> core::result::Result<(stage::Staged, check::Signature), Diagnostic> {
         self.meter.restart();
         self.trace.clear();
         self.detail.clear();
         self.notes.clear();
 
         let result = machine::check(self, name, statics).and_then(|mut checked| {
-            let params = mem::take(&mut checked.params);
+            let signature = mem::take(&mut checked.signature);
 
-            stage::stage(self, &checked).map(|staged| (staged, params))
+            stage::stage(self, &checked).map(|staged| (staged, signature))
         });
 
         self.current = self.user;
