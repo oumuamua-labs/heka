@@ -15,6 +15,10 @@ const FIB: &str = include_str!("programs/examples/fib.hk");
 const MANIFEST: &str =
     "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
 
+const INSTANCES: &str = "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                         [[package.metadata.heka.instance]]\nname = \"fib_10\"\n\
+                         circuit = \"examples.fib/fib\"\nstatics = [\"10\"]\n\n[workspace]\n";
+
 const FIB_RECORDS: &str = "[:consts [(as u32 0) (as u32 1)]]\n\
                            [:column bit 0 (cadence 1 10 0 [1])]\n\
                            [:column bit 0 (sparse [10] [1])]\n\
@@ -24,7 +28,7 @@ const FIB_RECORDS: &str = "[:consts [(as u32 0) (as u32 1)]]\n\
                            [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
                            [:loop [0 3] nil :every 10 1 [0 234 334] [[0 (c 0)] [1 (c 1)]] \
                            [[(marked 0) [1 2]]] [1]]\n\
-                           [:effect :publish [1] 0 (marked 1) 3 [0 321 332]]\n";
+                           [:effect :publish [1] 0 (marked 1) 3 [0 321 332] 0]\n";
 
 fn project(files: &[(&str, &str)]) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -39,9 +43,9 @@ fn project(files: &[(&str, &str)]) -> TempDir {
     dir
 }
 
-fn fib_project() -> TempDir {
+fn fib_project(manifest: &str) -> TempDir {
     let dir = project(&[
-        ("Cargo.toml", MANIFEST),
+        ("Cargo.toml", manifest),
         ("src/lib.rs", ""),
         ("hk/examples/fib.hk", FIB),
     ]);
@@ -214,7 +218,7 @@ fn fmt_writes_through_named_symlink() {
 
 #[test]
 fn ir_prints_staged_fib_as_heka_data() {
-    let dir = fib_project();
+    let dir = fib_project(MANIFEST);
 
     let output = hkc(&dir, &["ir", "--pass", "stage", "examples.fib/fib", "10"]);
     let (files, records) = stdout(&output).split_once('\n').unwrap();
@@ -226,7 +230,7 @@ fn ir_prints_staged_fib_as_heka_data() {
 
 #[test]
 fn ir_prints_checked_fib_loops() {
-    let dir = fib_project();
+    let dir = fib_project(MANIFEST);
 
     let output = hkc(&dir, &["ir", "--pass", "check", "examples.fib/fib", "10"]);
     let text = stdout(&output);
@@ -248,7 +252,7 @@ fn ir_prints_checked_fib_loops() {
 
 #[test]
 fn ir_prints_fib_schedule() {
-    let dir = fib_project();
+    let dir = fib_project(MANIFEST);
 
     let output = hkc(
         &dir,
@@ -264,7 +268,7 @@ fn ir_prints_fib_schedule() {
 
 #[test]
 fn ir_prints_fib_layout() {
-    let dir = fib_project();
+    let dir = fib_project(MANIFEST);
 
     let output = hkc(&dir, &["ir", "--pass", "layout", "examples.fib/fib", "10"]);
 
@@ -281,7 +285,7 @@ fn ir_prints_fib_layout() {
 
 #[test]
 fn ir_prints_fib_assembly() {
-    let dir = fib_project();
+    let dir = fib_project(MANIFEST);
 
     let output = hkc(
         &dir,
@@ -305,5 +309,281 @@ fn ir_prints_fib_assembly() {
              [:slot 0 97 10]\n"
         ),
         "{text}"
+    );
+}
+
+#[test]
+fn report_prints_tables() {
+    let dir = fib_project(INSTANCES);
+
+    let output = hkc(&dir, &["report"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "fib_10 = examples.fib/fib 10\n\
+         examples.fib/fib: 11 rows of 16, 13 bytes per row\n  \
+         expand-bits 2 B32: a, b\n  \
+         expand-bits 1 B32: +% examples/fib.hk:10:24 cells 31, tail 1\n  \
+         reuse-pass-through 0 2: a, b\n  \
+         control-bits 1: gate\n  \
+         34 roots, degree 2\n  \
+         pins a@0 = 0, b@0 = 1\n  \
+         public b@10 -> slot 0\n"
+    );
+}
+
+#[test]
+fn build_check_flags_stale_lock() {
+    let dir = fib_project(INSTANCES);
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(contents(&dir, "heka.lock").contains("name = \"fib_10\""));
+    assert!(dir.path().join("src/heka/rt/fill.rs").is_file());
+
+    let clean = hkc(&dir, &["build", "--check"]);
+
+    assert!(clean.status.success(), "{}", stderr(&clean));
+    assert_eq!(stdout(&clean), "");
+
+    let lock = contents(&dir, "heka.lock").replace("statics = [\"10\"]", "statics = [\"11\"]");
+
+    fs::write(dir.path().join("heka.lock"), lock).unwrap();
+
+    let stale = hkc(&dir, &["build", "--check"]);
+
+    assert!(!stale.status.success());
+    assert!(
+        stdout(&stale).ends_with("heka.lock\n"),
+        "{}",
+        stdout(&stale)
+    );
+}
+
+#[test]
+fn build_names_failing_instance() {
+    let dir = fib_project(
+        "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [[package.metadata.heka.instance]]\nname = \"fib_10\"\n\
+         circuit = \"examples.fib/fib\"\nstatics = [\"10\"]\n\n\
+         [[package.metadata.heka.instance]]\nname = \"unknown\"\n\
+         circuit = \"examples.fib/nope\"\n\n[workspace]\n",
+    );
+
+    let output = hkc(&dir, &["build"]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).ends_with("note: in instance `unknown`\n"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!dir.path().join("heka.lock").exists());
+}
+
+#[test]
+fn build_removes_dropped_instance() {
+    let two = INSTANCES.replace(
+        "\n[workspace]\n",
+        "\n[[package.metadata.heka.instance]]\nname = \"fib_11\"\n\
+         circuit = \"examples.fib/fib\"\nstatics = [\"11\"]\n\n[workspace]\n",
+    );
+
+    let dir = fib_project(&two);
+    let heka = dir.path().join("src/heka");
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(heka.join("fib_11.rs").is_file());
+
+    fs::write(heka.join("notes.rs"), "pub const NOTE: u8 = 0;\n").unwrap();
+    fs::write(dir.path().join("Cargo.toml"), INSTANCES).unwrap();
+
+    let stale = hkc(&dir, &["build", "--check"]);
+
+    assert!(!stale.status.success());
+    assert!(
+        stdout(&stale).contains("src/heka/fib_11.rs\n"),
+        "{}",
+        stdout(&stale)
+    );
+
+    let rebuilt = hkc(&dir, &["build"]);
+
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    assert!(!heka.join("fib_11.rs").exists());
+    assert!(heka.join("notes.rs").is_file());
+    assert_eq!(stdout(&hkc(&dir, &["build", "--check"])), "");
+}
+
+#[test]
+fn build_check_ignores_formatting() {
+    let dir = fib_project(INSTANCES);
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let emitted = dir.path().join("src/heka/fib_10.rs");
+    let text = fs::read_to_string(&emitted).unwrap();
+
+    fs::write(&emitted, text.replacen("\n\n", "\n\n\n", 1)).unwrap();
+
+    let reformatted = hkc(&dir, &["build", "--check"]);
+
+    assert!(reformatted.status.success(), "{}", stdout(&reformatted));
+
+    let renamed = text.replacen(
+        "Circuit::new(\"examples.fib/fib\"",
+        "Circuit::new(\"examples.fib/fob\"",
+        1,
+    );
+
+    assert_ne!(renamed, text);
+
+    fs::write(&emitted, renamed).unwrap();
+
+    let changed = hkc(&dir, &["build", "--check"]);
+
+    assert!(!changed.status.success());
+    assert!(
+        stdout(&changed).ends_with("src/heka/fib_10.rs\n"),
+        "{}",
+        stdout(&changed)
+    );
+}
+
+#[test]
+fn build_refuses_moved_id() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let lock = contents(&dir, "heka.lock");
+
+    fs::write(
+        dir.path().join("hk/examples/fib.hk"),
+        FIB.replacen("^u32 b 1", "^u32 b 2", 1),
+    )
+    .unwrap();
+
+    let refused = hkc(&dir, &["build"]);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).starts_with("error: instance `fib_10` moves its program id from "),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        stderr(&refused).ends_with("note: `hkc build --repin fib_10` pins the new id\n"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(contents(&dir, "heka.lock"), lock);
+}
+
+#[test]
+fn build_repins_named_instance() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let lock = contents(&dir, "heka.lock");
+
+    fs::write(
+        dir.path().join("hk/examples/fib.hk"),
+        FIB.replacen("^u32 b 1", "^u32 b 2", 1),
+    )
+    .unwrap();
+
+    let unknown = hkc(&dir, &["build", "--repin", "fib_11"]);
+
+    assert!(!unknown.status.success());
+    assert!(
+        stderr(&unknown).starts_with("error: `--repin fib_11` names no instance of "),
+        "{}",
+        stderr(&unknown)
+    );
+
+    let repinned = hkc(&dir, &["build", "--repin", "fib_10"]);
+
+    assert!(repinned.status.success(), "{}", stderr(&repinned));
+    assert_ne!(contents(&dir, "heka.lock"), lock);
+    assert_eq!(stdout(&hkc(&dir, &["build", "--check"])), "");
+}
+
+#[test]
+fn build_refuses_old_edition() {
+    let dir = fib_project(&INSTANCES.replace("edition = \"2024\"", "edition = \"2021\""));
+    let output = hkc(&dir, &["build"]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).ends_with("declares edition 2021, and `hkc build` writes Rust 2024\n"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!dir.path().join("src/heka").exists());
+}
+
+#[test]
+fn build_keeps_unmarked_file() {
+    let dir = fib_project(INSTANCES);
+    let written = "pub mod mine;\n";
+
+    fs::create_dir_all(dir.path().join("src/heka")).unwrap();
+    fs::write(dir.path().join("src/heka/mod.rs"), written).unwrap();
+
+    let output = hkc(&dir, &["build"]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("src/heka/mod.rs carries no `@generated by hkc` mark"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(contents(&dir, "src/heka/mod.rs"), written);
+    assert!(!dir.path().join("heka.lock").exists());
+}
+
+#[test]
+fn build_files_take_umask_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let probe = dir.path().join("probe");
+
+    fs::write(&probe, "").unwrap();
+
+    let mode = |name: &str| {
+        let path = dir.path().join(name);
+
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    };
+
+    assert_eq!(mode("heka.lock"), mode("probe"));
+    assert_eq!(mode("src/heka/fib_10.rs"), mode("probe"));
+}
+
+#[test]
+fn report_names_failing_instance() {
+    let dir = fib_project(&INSTANCES.replace("examples.fib/fib", "examples.fib/nope"));
+    let output = hkc(&dir, &["report"]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).ends_with("note: in instance `fib_10`\n"),
+        "{}",
+        stderr(&output)
     );
 }
