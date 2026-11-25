@@ -2,7 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use hekate_core::errors;
+
 use crate::diag::Diagnostic;
+use crate::rt::field::Tower;
+use crate::rt::fill;
 use crate::source::Span;
 use crate::syntax::SyntaxError;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
@@ -12,7 +16,7 @@ use super::check::MAX_PATHS;
 use super::layout::BUDGET;
 use super::term::{Phase, Scalar};
 use super::types::{decimal, uint_name};
-use super::value::{Repr, Static, Tower, Value};
+use super::value::{Repr, Static, Value};
 
 /// Names the kind of a value in a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +311,22 @@ pub(crate) enum Fault {
     /// Constraint whose degree passes the budget layout plans.
     Degree(u32),
 
+    /// Table whose bytes per row pass the `:budget` of its definition.
+    Budget { bytes: u32, budget: u32 },
+
+    /// Name or type of the circuit with no Rust form `hkc build` prints.
+    Rust(&'static str),
+
+    /// Name of parameter, record field or struct left with characters
+    /// Rust refuses once its uppercase letters and `-` are mapped.
+    RustName(Sym),
+
+    /// Name printing as Rust name another name of the emitted file takes.
+    RustClash(Sym),
+
+    /// Refusal of one of hekate's circuit validators.
+    Circuit(errors::Error),
+
     /// Value the named reader reads with no column placed.
     Unplaced(&'static str),
 
@@ -393,6 +413,24 @@ pub(crate) enum Fault {
 
     /// A `recur` to a function that carries a term or leaves a selecting `if`.
     FnRecur,
+}
+
+impl From<fill::Error> for Fault {
+    fn from(error: fill::Error) -> Self {
+        match error {
+            fill::Error::Rows => Self::TableRows,
+            fill::Error::Trace => Self::Trace,
+            fill::Error::Miscount => Self::Miscount("call"),
+            fill::Error::Inputs { expected, got } => Self::Length {
+                expected: u64::from(expected),
+                got: u64::from(got),
+            },
+            fill::Error::NoRows => Self::NoRows,
+            fill::Error::Wide { width } => Self::SecretDoesNotFit {
+                into: Tag::Word(width),
+            },
+        }
+    }
 }
 
 /// Holds a fault with the span of the form that raised it.
@@ -643,6 +681,21 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::Degree(degree) => format!(
             "internal: constraint of degree {degree} passes the budget of {BUDGET} layout plans for"
         ),
+        Fault::Budget { bytes, budget } => {
+            format!("table takes {bytes} bytes per row, past its `:budget` of {budget}")
+        }
+        Fault::Rust(what) => format!("{what} has no Rust form for `hkc build` to print"),
+        Fault::RustName(sym) => format!(
+            "`{}` has no Rust name: `hkc build` takes letters, digits, `-` and `_` \
+             with no digit first, a record name opening with a letter, \
+             and refuses `_`, `self`, `super` and `crate`",
+            name(sym)
+        ),
+        Fault::RustClash(sym) => format!(
+            "`{}` prints as a Rust name another name of the emitted file takes",
+            name(sym)
+        ),
+        Fault::Circuit(error) => format!("hekate refuses the circuit: {error}"),
         Fault::Unplaced(reader) => {
             format!("internal: layout placed no column for the value `{reader}` reads")
         }
