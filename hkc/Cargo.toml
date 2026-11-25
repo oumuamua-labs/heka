@@ -25,6 +25,7 @@ required-features = ["cli"]
 [dependencies]
 hekate-math.workspace = true
 hekate-core.workspace = true
+hekate-crypto.workspace = true
 hekate-gadgets.workspace = true
 hekate-program.workspace = true
 serde.workspace = true

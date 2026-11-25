@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::iter;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
@@ -24,6 +24,23 @@ use crate::syntax::reader::read_first;
 /// Names a package's Heka directory when its manifest declares none.
 const DEFAULT_ROOT: &str = "hk";
 
+/// Names the directory `hkc build` writes into when the manifest declares none.
+const DEFAULT_OUT: &str = "src/heka";
+
+/// Names the module of the runtime beside
+/// the instances, which no instance takes.
+const RUNTIME: &str = "rt";
+
+/// Names Rust's keywords and reserved words,
+/// which no name that `hkc build` emits takes bare.
+pub(crate) const KEYWORDS: [&str; 51] = [
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+    "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
 /// The Heka roots a project's namespaces resolve under,
 /// with the package that owns each root.
 #[derive(Debug)]
@@ -33,6 +50,7 @@ pub struct Project {
     members: Vec<Member>,
     main: usize,
     dev: Vec<usize>,
+    target: Option<Target>,
 }
 
 impl Project {
@@ -57,6 +75,7 @@ impl Project {
             }],
             main: 0,
             dev: Vec::new(),
+            target: None,
         })
     }
 
@@ -158,18 +177,30 @@ impl Project {
 
         let (roots, owners) = found.into_iter().unzip();
 
+        let target = match root {
+            Some(root) => Some(target(&packages[root])?),
+            None => None,
+        };
+
         Ok(Self {
             roots,
             owners,
             members,
             main,
             dev: dev.iter().map(|package| member_of[package]).collect(),
+            target,
         })
     }
 
     /// Returns the roots, canonical and sorted.
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
+    }
+
+    /// Returns the package of the manifest, which `hkc build`
+    /// writes into, none for a virtual manifest.
+    pub fn target(&self) -> Option<&Target> {
+        self.target.as_ref()
     }
 
     /// Loads `entry` after every module it requires, dependencies
@@ -203,6 +234,33 @@ impl Project {
         let (file, _) = self.locate(sources, name, self.main, &visible, None)?;
 
         self.load(interp, sources, file)
+    }
+
+    /// Loads the namespace of `circuit`, written `namespace/name`,
+    /// then evaluates `statics` in order, each one Heka source.
+    pub fn load_circuit(
+        &self,
+        interp: &mut Interpreter,
+        sources: &mut SourceMap,
+        circuit: &str,
+        statics: &[String],
+    ) -> Result<Vec<Value>, Diagnostic> {
+        let Some((namespace, _)) = circuit.split_once('/') else {
+            return Err(Diagnostic::error(
+                None,
+                format!("circuit `{circuit}` needs its namespace, as `namespace/name`"),
+            ));
+        };
+
+        self.load_namespace(interp, sources, namespace)?;
+
+        let mut values = Vec::with_capacity(statics.len());
+        for (at, text) in statics.iter().enumerate() {
+            let file = sources.load(&format!("static {}", at + 1), text.as_bytes().to_vec())?;
+            values.push(interp.load(sources, file)?);
+        }
+
+        Ok(values)
     }
 
     fn order(
@@ -327,7 +385,7 @@ impl Project {
             Diagnostic::error(span, format!("cannot read {}: {error}", path.display()))
         })?;
 
-        let file = sources.load(&path.display().to_string(), bytes)?;
+        let file = sources.load_module(&self.roots[root], &module_label(name), bytes)?;
 
         Ok((file, self.owners[root]))
     }
@@ -378,6 +436,55 @@ impl Project {
     }
 }
 
+/// Instance one package lists, the circuit it compiles for
+/// one tuple of statics and the module its Rust is emitted as.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Instance {
+    /// Rust identifier naming its file and module.
+    pub name: String,
+
+    /// Circuit it compiles, as `namespace/name`.
+    pub circuit: String,
+
+    /// Static arguments in parameter order, each Heka source.
+    #[serde(default)]
+    pub statics: Vec<String>,
+}
+
+/// Package `hkc build` writes into, the directory its
+/// Rust goes to and the instances its manifest lists.
+#[derive(Debug)]
+pub struct Target {
+    dir: PathBuf,
+    out: PathBuf,
+    edition: String,
+    instances: Vec<Instance>,
+}
+
+impl Target {
+    /// Returns the directory of the package's manifest.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the Rust edition of the package,
+    /// which rustfmt formats the emitted files under.
+    pub fn edition(&self) -> &str {
+        &self.edition
+    }
+
+    /// Returns the directory the emitted Rust goes to.
+    pub fn out(&self) -> &Path {
+        &self.out
+    }
+
+    /// Returns the instances in manifest order, their names distinct.
+    pub fn instances(&self) -> &[Instance] {
+        &self.instances
+    }
+}
+
 /// A package of a project, and the packages
 /// its modules may require from, itself first.
 #[derive(Debug)]
@@ -399,6 +506,7 @@ struct Metadata {
 struct Package {
     id: String,
     name: String,
+    edition: String,
     manifest_path: PathBuf,
     metadata: Option<PackageMetadata>,
 }
@@ -437,11 +545,15 @@ struct PackageMetadata {
     heka: Option<serde_json::Value>,
 }
 
-/// The `[package.metadata.heka]` table, with no key but `root`.
+/// The `[package.metadata.heka]` table, with no key
+/// but `root`, `out` and the `[[instance]]` tables.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HekaTable {
-    root: String,
+    root: Option<String>,
+    out: Option<String>,
+    #[serde(default)]
+    instance: Vec<Instance>,
 }
 
 /// A module on the require path and the next of its requires to follow.
@@ -461,6 +573,15 @@ enum Mark {
 
     /// Ordered, after every module it requires.
     Done,
+}
+
+/// Gives the label of the module file of `namespace`, its path
+/// under its Heka root with `/` between segments on every system.
+pub fn module_label(namespace: &str) -> String {
+    let mut label = namespace.replace('.', "/");
+    label.push_str(".hk");
+
+    label
 }
 
 fn module(
@@ -587,7 +708,6 @@ fn package_root(package: &Package) -> Result<Option<PathBuf>, Diagnostic> {
     let Package {
         name,
         manifest_path,
-        metadata,
         ..
     } = package;
 
@@ -600,15 +720,7 @@ fn package_root(package: &Package) -> Result<Option<PathBuf>, Diagnostic> {
         )));
     };
 
-    let declared = match metadata.as_ref().and_then(|tables| tables.heka.as_ref()) {
-        Some(table) => {
-            let table = HekaTable::deserialize(table)
-                .map_err(|error| fail(format!("`[package.metadata.heka]`: {error}")))?;
-
-            Some(table.root)
-        }
-        None => None,
-    };
+    let declared = heka(package)?.and_then(|table| table.root);
 
     let path = match declared {
         Some(root) => dir.join(root),
@@ -640,6 +752,85 @@ fn package_root(package: &Package) -> Result<Option<PathBuf>, Diagnostic> {
     }
 }
 
+fn target(package: &Package) -> Result<Target, Diagnostic> {
+    let fail =
+        |message: String| Diagnostic::error(None, format!("package `{}`: {message}", package.name));
+
+    let Some(dir) = package.manifest_path.parent() else {
+        return Err(fail(format!(
+            "manifest {} has no directory",
+            package.manifest_path.display()
+        )));
+    };
+
+    let (out, instances) = match heka(package)? {
+        Some(table) => (table.out, table.instance),
+        None => (None, Vec::new()),
+    };
+
+    for (at, instance) in instances.iter().enumerate() {
+        if !identifier(&instance.name) {
+            return Err(fail(format!(
+                "instance `{}` is no lowercase Rust identifier",
+                instance.name
+            )));
+        }
+
+        if instances[..at]
+            .iter()
+            .any(|other| other.name == instance.name)
+        {
+            return Err(fail(format!(
+                "instance `{}` is listed twice",
+                instance.name
+            )));
+        }
+    }
+
+    let out = out.as_deref().unwrap_or(DEFAULT_OUT);
+
+    let named = Path::new(out)
+        .components()
+        .try_fold(false, |named, part| match part {
+            Component::Normal(_) => Some(true),
+            Component::CurDir => Some(named),
+            _ => None,
+        });
+
+    if named != Some(true) {
+        return Err(fail(format!(
+            "`out` {out} names no directory inside the package"
+        )));
+    }
+
+    Ok(Target {
+        dir: dir.to_path_buf(),
+        out: dir.join(out),
+        edition: package.edition.clone(),
+        instances,
+    })
+}
+
+fn heka(package: &Package) -> Result<Option<HekaTable>, Diagnostic> {
+    let Some(table) = package
+        .metadata
+        .as_ref()
+        .and_then(|tables| tables.heka.as_ref())
+    else {
+        return Ok(None);
+    };
+
+    HekaTable::deserialize(table).map(Some).map_err(|error| {
+        Diagnostic::error(
+            None,
+            format!(
+                "package `{}`: `[package.metadata.heka]`: {error}",
+                package.name
+            ),
+        )
+    })
+}
+
 fn directory(path: &Path) -> Result<PathBuf, String> {
     let root = fs::canonicalize(path)
         .map_err(|error| format!("cannot open the Heka root {}: {error}", path.display()))?;
@@ -658,4 +849,15 @@ fn module_path(namespace: &str) -> PathBuf {
     path.set_extension("hk");
 
     path
+}
+
+fn identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+
+    let starts = chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_lowercase());
+    let rest = chars.all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit());
+
+    starts && rest && name != "_" && name != RUNTIME && !KEYWORDS.contains(&name)
 }

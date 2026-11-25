@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use hkc::diag::Diagnostic;
+use hkc::emit::{self, Change, File};
 use hkc::eval::{Interpreter, Limits};
 use hkc::fmt::format;
 use hkc::project::Project;
@@ -53,6 +55,31 @@ enum Command {
         /// each evaluated as Heka source.
         statics: Vec<String>,
     },
+
+    /// Writes the Rust of each listed instance, the runtime
+    /// it fills through and `heka.lock` pinning their ids.
+    Build {
+        /// Writes nothing and fails when any file would change.
+        #[arg(long)]
+        check: bool,
+
+        /// Pins the program id this instance now computes,
+        /// which `hkc build` refuses to move unasked.
+        #[arg(long, value_name = "INSTANCE")]
+        repin: Vec<String>,
+
+        /// Cargo manifest of package whose instances are built.
+        #[arg(long, default_value = "Cargo.toml")]
+        manifest_path: PathBuf,
+    },
+
+    /// Prints each listed instance's tables with rows, bytes
+    /// per row, expander entries, roots, pins and public slots.
+    Report {
+        /// Cargo manifest of package whose instances are reported.
+        #[arg(long, default_value = "Cargo.toml")]
+        manifest_path: PathBuf,
+    },
 }
 
 /// The compiler pass `ir` prints.
@@ -84,7 +111,13 @@ fn main() -> ExitCode {
             manifest_path,
             circuit,
             statics,
-        } => print_pass(pass, &manifest_path, &circuit, &statics),
+        } => print(pass_text(pass, &manifest_path, &circuit, &statics)),
+        Command::Build {
+            check,
+            repin,
+            manifest_path,
+        } => build(check, &repin, &manifest_path),
+        Command::Report { manifest_path } => print(report_text(&manifest_path)),
     }
 }
 
@@ -154,8 +187,11 @@ fn format_file(path: &Path, check: bool) -> Result<bool, String> {
 }
 
 fn write(path: &Path, text: &str) -> io::Result<()> {
-    let target = fs::canonicalize(path)?;
-    let permissions = fs::metadata(&target)?.permissions();
+    let target = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
 
     let Some(directory) = target.parent() else {
         return Err(io::Error::new(
@@ -164,14 +200,38 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
         ));
     };
 
-    let mut temp = NamedTempFile::new_in(directory)?;
+    fs::create_dir_all(directory)?;
+
+    let kept = match fs::metadata(&target) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+
+    let mut temp = temporary(directory)?;
 
     temp.write_all(text.as_bytes())?;
-    temp.as_file().set_permissions(permissions)?;
+
+    if let Some(permissions) = kept {
+        temp.as_file().set_permissions(permissions)?;
+    }
+
     temp.as_file().sync_all()?;
     temp.persist(&target)?;
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn temporary(directory: &Path) -> io::Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .tempfile_in(directory)
+}
+
+#[cfg(not(unix))]
+fn temporary(directory: &Path) -> io::Result<NamedTempFile> {
+    NamedTempFile::new_in(directory)
 }
 
 fn collect(path: &Path, files: &mut Vec<PathBuf>) -> bool {
@@ -233,8 +293,8 @@ fn walk(directory: &Path, files: &mut Vec<PathBuf>) -> bool {
     complete
 }
 
-fn print_pass(pass: Pass, manifest: &Path, circuit: &str, statics: &[String]) -> ExitCode {
-    let text = match pass_text(pass, manifest, circuit, statics) {
+fn print(text: Result<String, String>) -> ExitCode {
+    let text = match text {
         Ok(text) => text,
         Err(message) => {
             eprint!("{message}");
@@ -263,32 +323,14 @@ fn pass_text(
     let shown =
         |diagnostic: Diagnostic, sources: &SourceMap| diagnostic.display(sources).to_string();
 
-    let Some((namespace, _)) = circuit.split_once('/') else {
-        return Err(format!(
-            "error: circuit `{circuit}` needs its namespace, as `namespace/name`\n"
-        ));
-    };
-
     let project = Project::discover(manifest).map_err(|diagnostic| shown(diagnostic, &sources))?;
 
     let mut interp =
         Interpreter::new(Limits::default()).map_err(|diagnostic| shown(diagnostic, &sources))?;
 
-    project
-        .load_namespace(&mut interp, &mut sources, namespace)
+    let values = project
+        .load_circuit(&mut interp, &mut sources, circuit, statics)
         .map_err(|diagnostic| shown(diagnostic, &sources))?;
-
-    let mut values = Vec::with_capacity(statics.len());
-    for (at, text) in statics.iter().enumerate() {
-        let file = sources
-            .load(&format!("static {}", at + 1), text.as_bytes().to_vec())
-            .map_err(|diagnostic| shown(diagnostic, &sources))?;
-        let value = interp
-            .load(&sources, file)
-            .map_err(|diagnostic| shown(diagnostic, &sources))?;
-
-        values.push(value);
-    }
 
     let text = match pass {
         Pass::Check => interp
@@ -309,4 +351,106 @@ fn pass_text(
     };
 
     text.map_err(|diagnostic| shown(diagnostic, &sources))
+}
+
+fn build(check: bool, repin: &[String], manifest: &Path) -> ExitCode {
+    let changes = Project::discover(manifest)
+        .map_err(|diagnostic| diagnostic.display(&SourceMap::default()).to_string())
+        .and_then(|project| emit::changes(&project, repin));
+
+    let changes = match changes {
+        Ok(changes) => changes,
+        Err(message) => {
+            eprint!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut stdout = io::stdout().lock();
+    let mut failed = false;
+
+    for change in &changes {
+        if check {
+            failed = true;
+
+            if let Err(error) = writeln!(stdout, "{}", change.path().display()) {
+                eprintln!("error: cannot write to stdout: {error}");
+                return ExitCode::FAILURE;
+            }
+
+            continue;
+        }
+
+        let made = match change {
+            Change::Write(File { path, text }) => write(path, text),
+            Change::Remove(path) => fs::remove_file(path),
+        };
+
+        if let Err(error) = made {
+            eprintln!("error: {}: {error}", change.path().display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    match failed {
+        true => ExitCode::FAILURE,
+        false => ExitCode::SUCCESS,
+    }
+}
+
+fn report_text(manifest: &Path) -> Result<String, String> {
+    let shown =
+        |diagnostic: Diagnostic, sources: &SourceMap| diagnostic.display(sources).to_string();
+    let unwritten = |_| String::from("error: cannot write the report\n");
+
+    let project = Project::discover(manifest)
+        .map_err(|diagnostic| shown(diagnostic, &SourceMap::default()))?;
+
+    let Some(target) = project.target() else {
+        return Err(format!(
+            "error: {} names no package to list instances\n",
+            manifest.display()
+        ));
+    };
+
+    if target.instances().is_empty() {
+        return Err(format!(
+            "error: {} lists no `[[package.metadata.heka.instance]]`\n",
+            manifest.display()
+        ));
+    }
+
+    let mut text = String::new();
+    for instance in target.instances() {
+        let mut sources = SourceMap::default();
+        let mut interp = Interpreter::new(Limits::default())
+            .map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+        let assembly = project
+            .load_circuit(
+                &mut interp,
+                &mut sources,
+                &instance.circuit,
+                &instance.statics,
+            )
+            .and_then(|values| interp.assemble(&sources, &instance.circuit, &values))
+            .map_err(|diagnostic| {
+                format!(
+                    "{}note: in instance `{}`\n",
+                    shown(diagnostic, &sources),
+                    instance.name
+                )
+            })?;
+
+        write!(text, "{} = {}", instance.name, instance.circuit).map_err(unwritten)?;
+
+        for value in &instance.statics {
+            write!(text, " {value}").map_err(unwritten)?;
+        }
+
+        writeln!(text).map_err(unwritten)?;
+        write!(text, "{}", assembly.report(&interp)).map_err(unwritten)?;
+    }
+
+    Ok(text)
 }

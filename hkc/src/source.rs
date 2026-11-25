@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::path::Path;
+
 use crate::diag::Diagnostic;
 
 /// Identifies a file of the [`SourceMap`] that added it.
@@ -96,9 +98,35 @@ impl SourceMap {
         }
     }
 
+    /// Adds module file `label` found under `root` as `load` does,
+    /// named by its full path and labeled by its path under that root.
+    pub fn load_module(
+        &mut self,
+        root: &Path,
+        label: &str,
+        bytes: Vec<u8>,
+    ) -> Result<FileId, Diagnostic> {
+        let count = self.files.len();
+        let loaded = self.load(&format!("{}/{label}", root.display()), bytes);
+
+        if let Some(file) = self.files.get_mut(count) {
+            file.label_start = file.name.len() - label.len();
+        }
+
+        loaded
+    }
+
     /// Returns the name a file was added under.
     pub fn name(&self, file: FileId) -> &str {
         &self.files[file.0 as usize].name
+    }
+
+    /// Returns name labels and emitted Rust give this file, its path
+    /// under its Heka root when loaded as module, else its name.
+    pub fn label(&self, file: FileId) -> &str {
+        let file = &self.files[file.0 as usize];
+
+        &file.name[file.label_start..]
     }
 
     /// Returns the one file added under `name`,
@@ -151,6 +179,7 @@ struct SourceFile {
     name: Box<str>,
     text: Box<str>,
     line_starts: Box<[u32]>,
+    label_start: usize,
 }
 
 impl SourceFile {
@@ -164,6 +193,7 @@ impl SourceFile {
             name: name.into(),
             text: text.into_boxed_str(),
             line_starts,
+            label_start: 0,
         }
     }
 }
