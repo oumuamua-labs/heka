@@ -481,8 +481,9 @@ const CALLEES: &str = "(defn ^:table f [^u32 x] (+% x 1))\n\
                          (loop [i 0, v v] (if (< i 1) (recur (inc i) (+% v 1)) v)))\n";
 
 /// Each order the bus ranks calls in and each kind of
-/// key it reads, across call sites, tables and loops.
-const CALLS: [&str; 8] = [
+/// key it reads, across call sites, tables and loops,
+/// and a call under an arm no iteration takes.
+const CALLS: [&str; 9] = [
     "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y]\n\
        (publish x) (publish y) (publish (f x)) (publish (f y)))",
     "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y]\n\
@@ -504,6 +505,12 @@ const CALLS: [&str; 8] = [
     "(defn ^:table b [^u32 x ^bit w] [(bit x 0) w])\n\
      (defcircuit c [^:secret ^u32 x ^:secret ^u32 y]\n\
        (publish x) (publish y) (publish (b y (bit x 2))))",
+    "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y]\n\
+       (publish x) (publish y)\n\
+       (loop [i 0, ^u32 a x]\n\
+         (if (< i 2)\n\
+           (recur (inc i) (+% a 1))\n\
+           (if (= i 9) (recur (inc i) (f a)) (publish a)))))",
 ];
 
 struct Session {
@@ -548,7 +555,7 @@ impl Session {
             .assemble(&self.sources, name, &statics)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
-        let program = assembly.build::<Block128>().unwrap();
+        let program = assembly.build::<Block128>(&self.interp).unwrap();
 
         let (instance, witness) = assembly
             .witness::<Block128>(&mut self.interp, &inputs)
@@ -594,7 +601,7 @@ impl Session {
         tamper: impl FnOnce(&mut ProgramWitness<Block128>),
     ) -> Vec<(usize, &'static str)> {
         let assembly = self.assembly(name, &[]);
-        let program = assembly.build::<Block128>().unwrap();
+        let program = assembly.build::<Block128>(&self.interp).unwrap();
         let inputs: Vec<Value> = inputs
             .iter()
             .map(|text| self.value("input.hk", text))
@@ -630,7 +637,7 @@ impl Session {
             .assemble(&self.sources, name, &statics)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
-        let program = assembly.build::<Block128>().unwrap();
+        let program = assembly.build::<Block128>(&self.interp).unwrap();
 
         let (instance, witness) = assembly
             .witness::<Block128>(&mut self.interp, &inputs)
@@ -643,7 +650,7 @@ impl Session {
 
     fn swept(&mut self, name: &str, inputs: &[&str]) -> Vec<Mutation> {
         let assembly = self.assembly(name, &[]);
-        let program = assembly.build::<Block128>().unwrap();
+        let program = assembly.build::<Block128>(&self.interp).unwrap();
         let inputs: Vec<Value> = inputs
             .iter()
             .map(|text| self.value("input.hk", text))
@@ -809,7 +816,7 @@ fn gf8_spare_bits_forgery() {
     let mut session = Session::new(&[("test.hk", source)]);
 
     let assembly = session.assembly("c", &[]);
-    let program = assembly.build::<Block256>().unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
 
     let image = |y: u8| {
         let y = Block8::from(y);
@@ -867,7 +874,7 @@ fn arena_tail_bit_forgery() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
     let assembly = session.assembly("examples.fib/fib", &["10"]);
-    let program = assembly.build::<Block128>().unwrap();
+    let program = assembly.build::<Block128>(&session.interp).unwrap();
 
     let (instance, mut witness) = assembly
         .witness::<Block128>(&mut session.interp, &[])
@@ -1196,7 +1203,7 @@ fn call_forgery() {
     let mut session = Session::new(&[("test.hk", source)]);
 
     let assembly = session.assembly("c", &[]);
-    let program = assembly.build::<Block256>().unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
     let honest = session.statement(&assembly, &["(as u32 4)"]);
 
     // `x` = 4 and `(f x)` = 5 publish in slots 0 and 1 from row 0.
@@ -1237,7 +1244,7 @@ fn pair_forgery() {
     let mut session = Session::new(&[("test.hk", source)]);
 
     let assembly = session.assembly("c", &[]);
-    let program = assembly.build::<Block256>().unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
     let honest = session.statement(&assembly, &["(as u32 4)"]);
 
     // `x` = 4 publishes from row 0 and `(g x)` = 5 from row 1,
@@ -1327,7 +1334,7 @@ fn port_forgery() {
     let mut session = Session::new(&[("test.hk", source)]);
 
     let assembly = session.assembly("c", &[]);
-    let program = assembly.build::<Block256>().unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
     let honest = session.statement(&assembly, &["(as u32 4)"]);
     let (instance, mut witness) = session.statement(&assembly, &["(as u32 4)"]);
 
@@ -1379,7 +1386,7 @@ fn rank_forgery() {
     let mut session = Session::new(&[("test.hk", source.as_str())]);
 
     let assembly = session.assembly("c", &[]);
-    let program = assembly.build::<Block256>().unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
     let inputs = ["(as u32 4)", "(as u32 9)"];
     let honest = session.statement(&assembly, &inputs);
     let (instance, mut witness) = session.statement(&assembly, &inputs);
@@ -1427,7 +1434,7 @@ fn taller_callee_forgery() {
     let mut session = Session::new(&[("test.hk", source)]);
 
     let assembly = session.assembly("c", &[]);
-    let program = assembly.build::<Block256>().unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
     let honest = session.statement(&assembly, &["(as u32 4)"]);
     let (instance, mut witness) = session.statement(&assembly, &["(as u32 4)"]);
 
@@ -1554,7 +1561,7 @@ fn check_gate_forgery() {
     let mut session = Session::new(&[("test.hk", source)]);
 
     let assembly = session.assembly("c", &[]);
-    let program = assembly.build::<Block256>().unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
     let honest = session.statement(&assembly, &["(as u32 4)", "(as u32 9)"]);
 
     // The filler computes the checked `+` without holding its check,
