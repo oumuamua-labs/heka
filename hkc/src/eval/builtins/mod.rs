@@ -9,6 +9,7 @@ mod seq;
 
 use std::borrow::Cow;
 
+use crate::rt::field::Tower;
 use crate::source::Span;
 use crate::syntax::forest::Datum;
 
@@ -17,7 +18,7 @@ use super::check;
 use super::fault::{Error, Fault, Result, Tag};
 use super::term::{self, Scalar, Term};
 use super::types::Type;
-use super::value::{Function, Kind, Map, Repr, Tower, Value, key_eq};
+use super::value::{Function, Kind, Map, Repr, Value, key_eq};
 
 const TYPES: [(&str, Type); 10] = [
     ("bit", Type::Uint(1)),

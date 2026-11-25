@@ -8,10 +8,9 @@ use core::ops::Deref;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use hekate_math::{
-    Block8, Block16, Block32, Block64, Block128, Flat, FlatPromote, HardwareField, PackableField,
-};
+use hekate_math::{Block8, Block16, Block32, Block64, Block128, Flat, PackableField};
 
+use crate::rt::field::{self, Raw, Tower};
 use crate::source::Span;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 
@@ -21,26 +20,6 @@ use super::expr::LambdaId;
 use super::fault::{Fault, Result, Tag};
 use super::term::{Scalar, Term};
 use super::types::{Record, Type};
-
-/// Reads the bits a hekate-math field type holds,
-/// the inverse of its `From<u128>`.
-trait Raw: HardwareField {
-    fn raw(self) -> u128;
-}
-
-macro_rules! impl_raw {
-    ($($block:ty),*) => {
-        $(
-            impl Raw for $block {
-                fn raw(self) -> u128 {
-                    u128::from(self.0)
-                }
-            }
-        )*
-    };
-}
-
-impl_raw!(Block8, Block16, Block32, Block64, Block128);
 
 thread_local! {
     /// Counts the cells of the values alive on this thread.
@@ -373,47 +352,6 @@ impl Word {
     }
 }
 
-/// The fields of the binary tower, by their degree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Tower {
-    /// GF(2^8), hekate-math's `Block8`.
-    B8,
-
-    /// GF(2^16), hekate-math's `Block16`.
-    B16,
-
-    /// GF(2^32), hekate-math's `Block32`.
-    B32,
-
-    /// GF(2^64), hekate-math's `Block64`.
-    B64,
-
-    /// GF(2^128), hekate-math's `Block128`.
-    B128,
-}
-
-impl Tower {
-    pub fn bits(self) -> u32 {
-        match self {
-            Self::B8 => 8,
-            Self::B16 => 16,
-            Self::B32 => 32,
-            Self::B64 => 64,
-            Self::B128 => 128,
-        }
-    }
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::B8 => "gf8",
-            Self::B16 => "gf16",
-            Self::B32 => "gf32",
-            Self::B64 => "gf64",
-            Self::B128 => "gf128",
-        }
-    }
-}
-
 /// An element of a tower field by its bits in the
 /// flat basis, where the engine stores and multiplies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,13 +376,7 @@ impl Field {
     }
 
     pub(crate) fn from_coordinates(tower: Tower, coordinates: u128) -> Self {
-        let flat = match tower {
-            Tower::B8 => to_flat::<Block8>(coordinates),
-            Tower::B16 => to_flat::<Block16>(coordinates),
-            Tower::B32 => to_flat::<Block32>(coordinates),
-            Tower::B64 => to_flat::<Block64>(coordinates),
-            Tower::B128 => to_flat::<Block128>(coordinates),
-        };
+        let flat = field::flat(tower, coordinates);
 
         Self::from_flat(tower, flat)
     }
@@ -470,15 +402,7 @@ impl Field {
     }
 
     pub(crate) fn coordinates(self) -> u128 {
-        let flat = self.flat();
-
-        match self.tower {
-            Tower::B8 => to_tower::<Block8>(flat),
-            Tower::B16 => to_tower::<Block16>(flat),
-            Tower::B32 => to_tower::<Block32>(flat),
-            Tower::B64 => to_tower::<Block64>(flat),
-            Tower::B128 => to_tower::<Block128>(flat),
-        }
+        field::coordinates(self.tower, self.flat())
     }
 
     pub(crate) fn coordinate(self, index: u32) -> Option<bool> {
@@ -486,15 +410,7 @@ impl Field {
             return None;
         }
 
-        let (flat, index) = (self.flat(), index as usize);
-
-        Some(match self.tower {
-            Tower::B8 => tower_bit::<Block8>(flat, index),
-            Tower::B16 => tower_bit::<Block16>(flat, index),
-            Tower::B32 => tower_bit::<Block32>(flat, index),
-            Tower::B64 => tower_bit::<Block64>(flat, index),
-            Tower::B128 => tower_bit::<Block128>(flat, index),
-        })
+        Some(field::tower_bit(self.tower, self.flat(), index) == 1)
     }
 
     pub(crate) fn is_zero(self) -> bool {
@@ -506,52 +422,20 @@ impl Field {
     }
 
     pub(crate) fn mul(self, other: Self) -> Self {
-        let (a, b) = (self.flat(), other.flat());
-
-        let product = match self.tower {
-            Tower::B8 => flat_mul::<Block8>(a, b),
-            Tower::B16 => flat_mul::<Block16>(a, b),
-            Tower::B32 => flat_mul::<Block32>(a, b),
-            Tower::B64 => flat_mul::<Block64>(a, b),
-            Tower::B128 => flat_mul::<Block128>(a, b),
-        };
+        let product = field::mul(self.tower, self.flat(), other.flat());
 
         Self::from_flat(self.tower, product)
     }
 
     pub(crate) fn invert(self) -> Self {
-        let flat = self.flat();
-
-        let inverse = match self.tower {
-            Tower::B8 => flat_invert::<Block8>(flat),
-            Tower::B16 => flat_invert::<Block16>(flat),
-            Tower::B32 => flat_invert::<Block32>(flat),
-            Tower::B64 => flat_invert::<Block64>(flat),
-            Tower::B128 => flat_invert::<Block128>(flat),
-        };
+        let inverse = field::invert(self.tower, self.flat());
 
         Self::from_flat(self.tower, inverse)
     }
 
     pub(crate) fn promote(self, to: Tower) -> Option<Self> {
-        let flat = self.flat();
-
-        let promoted = match (self.tower, to) {
-            (from, to) if from == to => flat,
-            (Tower::B8, Tower::B16) => promote::<Block8, Block16>(flat),
-            (Tower::B8, Tower::B32) => promote::<Block8, Block32>(flat),
-            (Tower::B8, Tower::B64) => promote::<Block8, Block64>(flat),
-            (Tower::B8, Tower::B128) => promote::<Block8, Block128>(flat),
-            (Tower::B16, Tower::B32) => promote::<Block16, Block32>(flat),
-            (Tower::B16, Tower::B64) => promote::<Block16, Block64>(flat),
-            (Tower::B16, Tower::B128) => promote::<Block16, Block128>(flat),
-            (Tower::B32, Tower::B64) => promote::<Block32, Block64>(flat),
-            (Tower::B32, Tower::B128) => promote::<Block32, Block128>(flat),
-            (Tower::B64, Tower::B128) => promote::<Block64, Block128>(flat),
-            _ => return None,
-        };
-
-        Some(Self::from_flat(to, promoted))
+        (to.bits() >= self.tower.bits())
+            .then(|| Self::from_flat(to, field::promote(self.tower, to, self.flat())))
     }
 }
 
@@ -1106,39 +990,6 @@ fn mask(width: u8) -> u64 {
         64.. => u64::MAX,
         _ => (1u64 << width) - 1,
     }
-}
-
-fn to_flat<F: Raw>(coordinates: u128) -> u128 {
-    F::from(coordinates).to_hardware().into_raw().raw()
-}
-
-fn to_tower<F: Raw>(flat: u128) -> u128 {
-    Flat::from_raw(F::from(flat)).to_tower().raw()
-}
-
-fn tower_bit<F: Raw>(flat: u128, index: usize) -> bool {
-    Flat::from_raw(F::from(flat)).tower_bit(index) == 1
-}
-
-fn flat_mul<F: Raw>(a: u128, b: u128) -> u128 {
-    (Flat::from_raw(F::from(a)) * Flat::from_raw(F::from(b)))
-        .into_raw()
-        .raw()
-}
-
-fn flat_invert<F: Raw>(flat: u128) -> u128 {
-    Flat::from_raw(F::from(flat))
-        .to_tower()
-        .invert()
-        .to_hardware()
-        .into_raw()
-        .raw()
-}
-
-fn promote<F: Raw, T: Raw + FlatPromote<F>>(flat: u128) -> u128 {
-    T::promote_flat(Flat::from_raw(F::from(flat)))
-        .into_raw()
-        .raw()
 }
 
 fn combine_in<F: Raw>(tower: Tower, op: Lanes, a: &[Field], b: &[Field]) -> Vec<Field> {

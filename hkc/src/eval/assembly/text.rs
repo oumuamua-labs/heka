@@ -7,9 +7,8 @@ use std::fmt;
 use hekate_program::permutation::Side;
 
 use crate::eval::layout::Gate;
-use crate::eval::stage::range;
-use crate::eval::stage::shape::Settled;
 use crate::eval::stage::text::shape;
+use crate::rt::shape::{Settled, range};
 
 use super::bus::Key;
 use super::{Assembly, Kind};

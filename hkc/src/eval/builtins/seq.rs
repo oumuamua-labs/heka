@@ -11,9 +11,10 @@ use crate::eval::check;
 use crate::eval::fault::{Fault, Result};
 use crate::eval::types::{Record, coerce};
 use crate::eval::value::{
-    Field, Function, Lanes, Map, Meta, Repr, Seq, Set, Static, Tower, Value, Word, combine,
-    depth_over, invert_all, key_eq,
+    Field, Function, Lanes, Map, Meta, Repr, Seq, Set, Static, Value, Word, combine, depth_over,
+    invert_all, key_eq,
 };
+use crate::rt::field::Tower;
 use crate::source::Span;
 use crate::syntax::forest::MAX_DEPTH;
 

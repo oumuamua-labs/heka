@@ -5,10 +5,10 @@
 use std::fmt;
 
 use crate::eval::prim::Need;
-use crate::eval::stage::range;
 use crate::eval::term::Scalar;
 use crate::eval::types::uint_name;
 use crate::eval::{Interpreter, VarId};
+use crate::rt::shape::range;
 
 use super::{Expansion, Holder, Layout, Storage};
 

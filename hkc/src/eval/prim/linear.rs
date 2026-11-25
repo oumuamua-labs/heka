@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{Backend, Gate, Index, Operand, Site, choose, mask, pick, word_of};
-use crate::eval::value::{Field, Tower};
+use super::{Backend, Site, choose, word_of};
+use crate::rt::kernel::{Gate, Index, mask};
 
 /// Applies `gate` to each pair of operand bits and commits nothing.
 /// XOR builds its word face from the operand words alone.
@@ -163,75 +163,4 @@ pub(super) fn field_mul<B: Backend>(site: &mut Site<'_, '_, B>) {
     if site.need.word {
         site.out.word = Some(site.backend.mul(words.0, words.1));
     }
-}
-
-/// Yields the gate on the operand values, bit by bit.
-pub(super) fn fill_gate(operands: &[Operand], gate: Gate) -> u128 {
-    let (x, y) = (operands[0].value, operands[1].value);
-    match gate {
-        Gate::And => x & y,
-        Gate::Or => x | y,
-        Gate::Xor => x ^ y,
-    }
-}
-
-/// Yields the complement of the operand's `width` bits.
-pub(super) fn fill_not(operands: &[Operand], width: u8) -> u128 {
-    !operands[0].value & mask(u32::from(width))
-}
-
-/// Yields the bits `index` picks, the operands laid end to end for slices.
-pub(super) fn fill_index(operands: &[Operand], index: Index) -> u128 {
-    let x = operands[0];
-    let n = u32::from(x.width);
-
-    match index {
-        Index::Shl(by) => (x.value << by) & mask(n),
-        Index::Shr(by) => x.value >> by,
-        Index::Rotl(by) => rotate(x.value, n, u32::from(by)),
-        Index::Rotr(by) => rotate(x.value, n, (n - u32::from(by)) % n),
-        Index::Bit(at) => (x.value >> at) & 1,
-        Index::Slice { from, to, .. } => window(operands, u32::from(from), u32::from(to)),
-    }
-}
-
-/// Yields the arm that bit `c` picks, masked without branch.
-pub(super) fn fill_select(operands: &[Operand]) -> u128 {
-    pick(operands[0].value, operands[1].value, operands[2].value)
-}
-
-/// Yields the field product in `tower`, multiplied flat.
-pub(super) fn fill_field_mul(operands: &[Operand], tower: Tower) -> u128 {
-    let x = Field::from_coordinates(tower, operands[0].value);
-    let y = Field::from_coordinates(tower, operands[1].value);
-
-    x.mul(y).coordinates()
-}
-
-/// Rotates the low `width` bits of `value` toward the top by `by` places.
-fn rotate(value: u128, width: u32, by: u32) -> u128 {
-    match by {
-        0 => value,
-        _ => ((value << by) | (value >> (width - by))) & mask(width),
-    }
-}
-
-/// Reads bits `from` to `to` of the operands laid end to end, the first lowest.
-fn window(operands: &[Operand], from: u32, to: u32) -> u128 {
-    let mut value = 0u128;
-    let mut start = 0u32;
-
-    for operand in operands {
-        let end = start + u32::from(operand.width);
-        let (low, high) = (from.max(start), to.min(end));
-
-        if low < high {
-            let bits = (operand.value >> (low - start)) & mask(high - low);
-            value |= bits << (low - from);
-        }
-
-        start = end;
-    }
-
-    value
 }

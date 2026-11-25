@@ -8,10 +8,10 @@ use std::rc::Rc;
 use crate::eval::Interpreter;
 use crate::eval::check;
 use crate::eval::fault::{Error, Fault, Result};
-use crate::eval::prim::divide;
 use crate::eval::term::{Op, Scalar, Term};
 use crate::eval::types;
 use crate::eval::value::{Kind, Map, Pair, Repr, Static, Value, Word, key_eq, pair};
+use crate::rt::divide;
 use crate::source::Span;
 
 use super::{Builtin, argument, index};

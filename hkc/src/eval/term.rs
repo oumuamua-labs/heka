@@ -2,12 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::rt::field::Tower;
+use crate::rt::shape::Pack;
 use crate::source::Span;
 use crate::syntax::forest::Sym;
 
 use super::fault::{Fault, Result};
 use super::prim::{self, Entry, Input};
-use super::value::{Kind, Repr, Tower, Value};
+use super::value::{Kind, Repr, Value};
 
 /// Builtins whose value of witness operands has no constraint
 /// form, which a term reaches only through `hint`.
@@ -62,6 +64,16 @@ pub enum Scalar {
 
     /// An integer of the width this variable of the graph holds.
     Int(u32),
+}
+
+impl Scalar {
+    pub(crate) fn pack(self) -> Pack {
+        match self {
+            Self::Word(1) => Pack::Bit,
+            Self::Field(tower) => Pack::Field(tower),
+            Self::Word(_) | Self::Int(_) => Pack::Word,
+        }
+    }
 }
 
 /// A scalar the compiler cannot know: its id, type and phase.

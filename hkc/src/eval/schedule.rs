@@ -4,11 +4,12 @@
 
 use std::fmt;
 
+use crate::rt::shape::range;
 use crate::source::Span;
 
 use super::check::Protocol;
 use super::fault::{Error, Fault, Result};
-use super::stage::{Loop, Staged, Table, range};
+use super::stage::{Loop, Staged, Table};
 use super::term::{Arg, Op, TermId};
 use super::{Interpreter, VarId};
 

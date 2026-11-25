@@ -7,12 +7,15 @@ use std::ops::Range;
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::{Gate, form};
-use crate::eval::prim::{self, Cell, Entry, Faces, Gating, Need, Out, Refusal, Roots, Trace};
-use crate::eval::stage::{Constant, range};
+use crate::eval::prim::{self, Entry, Faces, Gating, Need, Out, Refusal, Roots, Trace};
+use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, TermId};
+use crate::rt::kernel::Cell;
+use crate::rt::plan::Columns;
+use crate::rt::shape::range;
 use crate::source::Span;
 
-use super::{Assembly, Columns, Kind, Written, tower, width};
+use super::{Assembly, Kind, Written, tower, width};
 
 #[derive(Clone, Copy)]
 enum Row {
@@ -213,7 +216,7 @@ impl<B: Trace> Writer<'_, B> {
         self.cells.clear();
 
         let mut bit = cells.bits.0;
-        for group in entry.cells() {
+        for group in entry.kernel().cells() {
             match group {
                 Cell::Bits(count) => {
                     for _ in 0..count {

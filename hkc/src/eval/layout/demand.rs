@@ -12,8 +12,9 @@ use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::{BUDGET, Band, Gate, Gates, Override, Ports, Selection, Storage, form};
 use crate::eval::prim::{self, Entry, Input, Need};
 use crate::eval::schedule::Schedule;
-use crate::eval::stage::{Constant, Rows, Staged, Table, range};
+use crate::eval::stage::{Constant, Rows, Staged, Table};
 use crate::eval::term::{Arg, DIVISIONS, Op, Phase, Scalar, SeedKind, TermId};
+use crate::rt::shape::range;
 
 pub(super) struct Demand {
     pub(super) entries: Vec<Option<Entry>>,

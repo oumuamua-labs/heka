@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{Backend, Operand, Site, nonzero, word_of};
-use crate::eval::value::{Field, Tower};
+use super::{Backend, Site, word_of};
 
 /// Binds the bit of `x = y`. Wider than one bit, it commits the inverse `t`
 /// of `x + y` and the bit `e`, held by `(x + y)·t = 1 + e`, `(x + y)·e = 0`
@@ -76,45 +75,4 @@ pub(super) fn divide<B: Backend>(site: &mut Site<'_, '_, B>) {
     if site.need.word {
         site.out.word = Some(site.backend.mul(words.0, inverse));
     }
-}
-
-/// Writes the inverse of `x + y` and the bit `=` commits,
-/// zero inverting to zero, and yields the bit.
-pub(super) fn fill_equal(
-    operands: &[Operand],
-    cells: &mut [u128],
-    tower: Tower,
-    width: u8,
-) -> u128 {
-    let diff = operands[0].value ^ operands[1].value;
-    let bit = 1 ^ nonzero(diff);
-
-    if width > 1 {
-        cells[0] = Field::from_coordinates(tower, diff).invert().coordinates();
-        cells[1] = bit;
-    }
-
-    bit
-}
-
-/// Writes the inverse `inv` commits and yields it.
-pub(super) fn fill_inverse(operands: &[Operand], cells: &mut [u128], tower: Tower) -> u128 {
-    let inverse = Field::from_coordinates(tower, operands[0].value)
-        .invert()
-        .coordinates();
-
-    cells[0] = inverse;
-
-    inverse
-}
-
-/// Writes the inverse of `y` that `/` commits and yields `x` times it.
-pub(super) fn fill_divide(operands: &[Operand], cells: &mut [u128], tower: Tower) -> u128 {
-    let inverse = Field::from_coordinates(tower, operands[1].value).invert();
-
-    cells[0] = inverse.coordinates();
-
-    Field::from_coordinates(tower, operands[0].value)
-        .mul(inverse)
-        .coordinates()
 }

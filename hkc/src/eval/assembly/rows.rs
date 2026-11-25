@@ -6,9 +6,10 @@ use crate::eval::check::EffectKind;
 use crate::eval::fault::{Fault, Result};
 use crate::eval::layout::Band;
 use crate::eval::schedule::{Height, Schedule};
-use crate::eval::stage::shape::{Encoder, Settled};
-use crate::eval::stage::{Rows, Staged, Table, range};
+use crate::eval::stage::shape::Encoder;
+use crate::eval::stage::{Rows, Staged, Table};
 use crate::eval::term::Scalar;
+use crate::rt::shape::{Settled, range};
 
 use super::Values;
 
@@ -32,18 +33,6 @@ impl Grid {
         let (first, count, _) = self.loops[(looped - self.first) as usize];
 
         &self.starts[first as usize..(first + count) as usize]
-    }
-
-    /// Finds the iteration of loop `looped` whose rows hold row `row` of one block.
-    pub(in crate::eval) fn iteration(&self, looped: u32, row: u32) -> Option<u32> {
-        let block = self.loops[(looped - self.first) as usize].2;
-        let starts = self.starts(looped);
-
-        let at = starts
-            .partition_point(|&start| start <= row)
-            .checked_sub(1)?;
-
-        (row < starts[at] + block).then_some(at as u32)
     }
 
     pub(in crate::eval) fn new(schedule: &Schedule, table: usize) -> Self {

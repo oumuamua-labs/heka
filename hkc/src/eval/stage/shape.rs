@@ -5,8 +5,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem;
 
-use super::range;
 use crate::eval::term::Scalar;
+use crate::rt::shape::{Settled, Shape, Store, range};
 
 /// The dense rows the period search tabulates. Periods up
 /// to half of them are found in columns of any length.
@@ -14,218 +14,6 @@ const PERIOD_ROWS: usize = 1 << 20;
 
 /// The 8-byte words one encoder run takes.
 const RUN_WORDS: i64 = (mem::size_of::<(u128, u32)>() / 8) as i64;
-
-/// The values of every fixed column, packed by type. Bits take one
-/// bit each, words one `u64` and field elements their flat `u128`.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(in crate::eval) struct Store {
-    bits: Vec<u64>,
-    bit_count: u32,
-    words: Vec<u64>,
-    fields: Vec<u128>,
-}
-
-impl Store {
-    pub(super) fn push(&mut self, ty: Scalar, value: u128) -> u32 {
-        match ty {
-            Scalar::Word(1) => {
-                let at = self.bit_count;
-
-                if at.is_multiple_of(64) {
-                    self.bits.push(0);
-                }
-
-                if value != 0 {
-                    self.bits[(at / 64) as usize] |= 1 << (at % 64);
-                }
-
-                self.bit_count += 1;
-
-                at
-            }
-            Scalar::Field(_) => {
-                self.fields.push(value);
-
-                self.fields.len() as u32 - 1
-            }
-            _ => {
-                self.words.push(value as u64);
-
-                self.words.len() as u32 - 1
-            }
-        }
-    }
-
-    pub(in crate::eval) fn get(&self, ty: Scalar, at: u32) -> u128 {
-        match ty {
-            Scalar::Word(1) => u128::from((self.bits[(at / 64) as usize] >> (at % 64)) & 1),
-            Scalar::Field(_) => self.fields[at as usize],
-            _ => u128::from(self.words[at as usize]),
-        }
-    }
-
-    pub(super) fn len(&self, ty: Scalar) -> u32 {
-        match ty {
-            Scalar::Word(1) => self.bit_count,
-            Scalar::Field(_) => self.fields.len() as u32,
-            _ => self.words.len() as u32,
-        }
-    }
-
-    pub(super) fn truncate(&mut self, ty: Scalar, len: u32) {
-        match ty {
-            Scalar::Word(1) => {
-                self.bit_count = len;
-
-                self.bits.truncate(len.div_ceil(64) as usize);
-
-                if let Some(last) = self.bits.last_mut()
-                    && !len.is_multiple_of(64)
-                {
-                    *last &= (1 << (len % 64)) - 1;
-                }
-            }
-            Scalar::Field(_) => self.fields.truncate(len as usize),
-            _ => self.words.truncate(len as usize),
-        }
-    }
-
-    fn same(&self, ty: Scalar, a: (u32, u32), b: (u32, u32)) -> bool {
-        a.1 == b.1 && (0..a.1).all(|at| self.get(ty, a.0 + at) == self.get(ty, b.0 + at))
-    }
-}
-
-/// The values of each fixed column over its loop's rows, counted from
-/// the loop's first row. Each range is one run of values in the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::eval) enum Shape {
-    /// `values[(row - origin) % stride]` on rows
-    /// `[origin, origin + stride·count)`, zero elsewhere.
-    Cadence {
-        stride: u32,
-        count: u32,
-        origin: u32,
-        values: (u32, u32),
-    },
-
-    /// Disjoint runs of one value each, given as
-    /// `(origin, count)` pairs with one value per run.
-    Segments {
-        runs: (u32, u32),
-        values: (u32, u32),
-    },
-
-    /// Value on each of few rows, zero elsewhere.
-    Sparse {
-        rows: (u32, u32),
-        values: (u32, u32),
-    },
-
-    /// Value on every row.
-    Dense((u32, u32)),
-}
-
-impl Shape {
-    /// Reads the value the shape holds on row `row`, zero on each row it gives none.
-    pub(in crate::eval) fn at(
-        self,
-        ty: Scalar,
-        (store, runs, rows): (&Store, &[(u32, u32)], &[u32]),
-        row: u32,
-    ) -> u128 {
-        match self {
-            Self::Cadence {
-                stride,
-                count,
-                origin,
-                values,
-            } => match row.checked_sub(origin) {
-                Some(offset) if offset / stride < count => {
-                    store.get(ty, values.0 + offset % stride)
-                }
-                _ => 0,
-            },
-            Self::Segments { runs: at, values } => {
-                let runs = &runs[range(at)];
-                let after = runs.partition_point(|&(origin, _)| origin <= row);
-
-                match after.checked_sub(1) {
-                    Some(at) if row - runs[at].0 < runs[at].1 => {
-                        store.get(ty, values.0 + at as u32)
-                    }
-                    _ => 0,
-                }
-            }
-            Self::Sparse { rows: at, values } => match rows[range(at)].binary_search(&row) {
-                Ok(at) => store.get(ty, values.0 + at as u32),
-                Err(_) => 0,
-            },
-            Self::Dense(values) if row < values.1 => store.get(ty, values.0 + row),
-            Self::Dense(_) => 0,
-        }
-    }
-
-    /// Tells whether the shape pairs each stride row, run or row with
-    /// one value, its runs and rows ascending apart below `u32::MAX`.
-    pub(super) fn well_formed(self, runs: &[(u32, u32)], rows: &[u32]) -> bool {
-        match self {
-            Self::Cadence {
-                stride,
-                count,
-                origin,
-                values,
-            } => {
-                let end = u64::from(origin) + u64::from(stride) * u64::from(count);
-
-                stride > 0 && values.1 == stride && end <= u64::from(u32::MAX)
-            }
-            Self::Segments { runs: at, values } => {
-                let runs = &runs[range(at)];
-
-                values.1 == at.1
-                    && runs
-                        .iter()
-                        .all(|&(origin, count)| count > 0 && origin.checked_add(count).is_some())
-                    && runs
-                        .windows(2)
-                        .all(|pair| pair[0].0 + pair[0].1 <= pair[1].0)
-            }
-            Self::Sparse { rows: at, values } => {
-                values.1 == at.1 && rows[range(at)].windows(2).all(|pair| pair[0] < pair[1])
-            }
-            Self::Dense(_) => true,
-        }
-    }
-
-    /// Counts the rows on which the shape of bit column holds 1.
-    pub(super) fn ones(self, store: &Store, ty: Scalar, runs: &[(u32, u32)]) -> u64 {
-        let sum = |(start, len): (u32, u32)| {
-            (start..start + len)
-                .map(|at| store.get(ty, at) as u64)
-                .sum::<u64>()
-        };
-
-        match self {
-            Self::Cadence { count, values, .. } => u64::from(count) * sum(values),
-            Self::Segments { runs: at, values } => runs[range(at)]
-                .iter()
-                .zip(values.0..)
-                .map(|(&(_, count), at)| u64::from(count) * store.get(ty, at) as u64)
-                .sum(),
-            Self::Sparse { values, .. } | Self::Dense(values) => sum(values),
-        }
-    }
-}
-
-/// What each fixed column settles to when its loop ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::eval) enum Settled {
-    /// The one value it takes on every row.
-    Constant(u128),
-
-    /// Its shape.
-    Shaped(Shape),
-}
 
 /// The values each fixed column takes while the slice runs. It keeps runs of
 /// equal values and switches to one value per row once runs stop saving space.
@@ -350,12 +138,12 @@ impl Encoder {
 
         let shape = match period {
             Some((stride, count)) if cadence == Some(least) => {
-                let start = store.len(self.ty);
+                let start = store.len(self.ty.pack());
 
                 let mut left = stride;
 
                 column.walk(column.first, |value| {
-                    store.push(self.ty, value);
+                    store.push(self.ty.pack(), value);
                     left -= 1;
 
                     left > 0
@@ -369,38 +157,38 @@ impl Encoder {
                 }
             }
             _ if segments == least => {
-                let (first_run, first_value) = (runs.len() as u32, store.len(self.ty));
+                let (first_run, first_value) = (runs.len() as u32, store.len(self.ty.pack()));
 
                 column.each_run(|origin, count, value| {
                     runs.push((origin, count));
-                    store.push(self.ty, value);
+                    store.push(self.ty.pack(), value);
                 });
 
                 Shape::Segments {
                     runs: (first_run, runs.len() as u32 - first_run),
-                    values: (first_value, store.len(self.ty) - first_value),
+                    values: (first_value, store.len(self.ty.pack()) - first_value),
                 }
             }
             _ if sparse == least => {
-                let (first_row, first_value) = (rows.len() as u32, store.len(self.ty));
+                let (first_row, first_value) = (rows.len() as u32, store.len(self.ty.pack()));
 
                 column.each_run(|origin, count, value| {
                     for row in origin..origin + count {
                         rows.push(row);
-                        store.push(self.ty, value);
+                        store.push(self.ty.pack(), value);
                     }
                 });
 
                 Shape::Sparse {
                     rows: (first_row, rows.len() as u32 - first_row),
-                    values: (first_value, store.len(self.ty) - first_value),
+                    values: (first_value, store.len(self.ty.pack()) - first_value),
                 }
             }
             _ => {
-                let start = store.len(self.ty);
+                let start = store.len(self.ty.pack());
 
                 column.walk(0, |value| {
-                    store.push(self.ty, value);
+                    store.push(self.ty.pack(), value);
 
                     true
                 });
@@ -736,7 +524,7 @@ pub(super) fn same(
             },
         ) => {
             (stride, count, origin) == (other_stride, other_count, other_origin)
-                && store.same(ty, values, other_values)
+                && store.same(ty.pack(), values, other_values)
         }
         (
             Shape::Segments { runs: a, values },
@@ -744,15 +532,17 @@ pub(super) fn same(
                 runs: b,
                 values: other_values,
             },
-        ) => runs[range(a)] == runs[range(b)] && store.same(ty, values, other_values),
+        ) => runs[range(a)] == runs[range(b)] && store.same(ty.pack(), values, other_values),
         (
             Shape::Sparse { rows: a, values },
             Shape::Sparse {
                 rows: b,
                 values: other_values,
             },
-        ) => rows[range(a)] == rows[range(b)] && store.same(ty, values, other_values),
-        (Shape::Dense(values), Shape::Dense(other_values)) => store.same(ty, values, other_values),
+        ) => rows[range(a)] == rows[range(b)] && store.same(ty.pack(), values, other_values),
+        (Shape::Dense(values), Shape::Dense(other_values)) => {
+            store.same(ty.pack(), values, other_values)
+        }
         _ => false,
     }
 }
@@ -802,7 +592,7 @@ pub(super) fn key(
     };
 
     for at in values.0..values.0 + values.1 {
-        store.get(ty, at).hash(&mut hasher);
+        store.get(ty.pack(), at).hash(&mut hasher);
     }
 
     hasher.finish()

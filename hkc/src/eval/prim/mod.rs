@@ -6,15 +6,12 @@ mod chain;
 mod inverse;
 mod linear;
 
-pub mod divide;
-
 use hekate_gadgets::atoms::int_arith::{self, SchoolbookMulWitness};
 use hekate_math::TowerField;
 use hekate_program::constraint::builder::{ConstraintSystem, Expr};
-use zeroize::Zeroize;
 
 use super::term::{Op, Scalar};
-use super::value::Tower;
+use crate::rt::kernel::{Cell, Gate, Index, Kernel, Lowering};
 
 /// Destination of the constraints the primitive table writes.
 /// The in-process build hands each call to hekate's constraint
@@ -242,14 +239,6 @@ impl<E> Default for Out<E> {
     }
 }
 
-/// One operand's value for the witness, held as tower coordinates,
-/// which for words are their bits. `width` is the operand's bit width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Zeroize)]
-pub struct Operand {
-    pub value: u128,
-    pub width: u8,
-}
-
 /// One argument of staged node, as `entry` sorts it into operands and static amounts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
@@ -262,16 +251,6 @@ pub enum Input {
     /// Static integer, read as amount or bound by ops
     /// that take one, and as constant operand by the rest.
     Int(u128),
-}
-
-/// Group of committed cells, the unit that `fill` writes one value for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cell {
-    /// This many bit cells, packed lowest first into the group's value.
-    Bits(u8),
-
-    /// One cell holding this tower field's element.
-    Field(Tower),
 }
 
 /// Polynomial degrees one entry produces, of its result, of its
@@ -310,9 +289,9 @@ pub enum Refusal {
 /// and the row holds the constraints and witness that match it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
-    lowering: Lowering,
+    kernel: Kernel,
     result: Scalar,
-    operand: Scalar,
+    int: Scalar,
     operands: u8,
     widths: [u8; 3],
 }
@@ -330,6 +309,12 @@ impl Entry {
         self.widths[operand]
     }
 
+    /// Returns the type a static integer operand takes,
+    /// the operands' type, or the arms' type for `if`.
+    pub fn int(self) -> Scalar {
+        self.int
+    }
+
     /// Faces of operand `operand` this entry needs to produce
     /// result faces `need`. Layout expands exactly those faces.
     pub fn reads(self, operand: usize, need: Need) -> Need {
@@ -343,7 +328,7 @@ impl Entry {
             bits: true,
         };
 
-        match self.lowering {
+        match self.kernel.lowering {
             Lowering::Add { .. }
             | Lowering::Sub { .. }
             | Lowering::Negate { checked: false }
@@ -361,7 +346,7 @@ impl Entry {
             | Lowering::Below { .. }
             | Lowering::Gate(Gate::And | Gate::Or)
             | Lowering::Index(_) => bits,
-            Lowering::Gate(Gate::Xor) | Lowering::Not | Lowering::Widen => need,
+            Lowering::Gate(Gate::Xor) | Lowering::Not | Lowering::Widen { .. } => need,
             Lowering::Select => match operand {
                 0 => word,
                 _ => need,
@@ -373,7 +358,7 @@ impl Entry {
     /// elements read through bits commit, and layout expands their value.
     pub fn gives(self) -> Need {
         let bits = !matches!(
-            self.lowering,
+            self.kernel.lowering,
             Lowering::FieldAdd | Lowering::FieldMul | Lowering::Inverse | Lowering::Divide
         );
 
@@ -383,14 +368,14 @@ impl Entry {
     /// Whether the result is this entry's one committed cell,
     /// as `inv`'s is, which lets layout place the value in that cell.
     pub fn result_cell(self) -> bool {
-        matches!(self.lowering, Lowering::Inverse)
+        matches!(self.kernel.lowering, Lowering::Inverse)
     }
 
     /// Tells whether this entry writes checks, roots that
     /// hold only where its op runs, the rows its gate marks.
     pub fn checks(self) -> bool {
         matches!(
-            self.lowering,
+            self.kernel.lowering,
             Lowering::Add { checked: true }
                 | Lowering::Sub { checked: true }
                 | Lowering::Negate { checked: true }
@@ -400,16 +385,9 @@ impl Entry {
         )
     }
 
-    /// Tells whether its cells and result hold zero on the rows its
-    /// gate leaves off, where `constrain` holds the inverse cell at zero.
-    pub fn zeroed(self) -> bool {
-        matches!(self.lowering, Lowering::Inverse | Lowering::Divide)
-    }
-
-    /// Cell groups this entry commits, in the order `constrain`
-    /// reads their cells and `fill` writes their values.
-    pub fn cells(self) -> impl Iterator<Item = Cell> {
-        (0..self.groups()).map(move |at| self.group(at))
+    /// Returns this entry's witness side, which fills its cells and result.
+    pub fn kernel(self) -> Kernel {
+        self.kernel
     }
 
     /// Degrees this entry produces when its operands have degrees
@@ -429,7 +407,7 @@ impl Entry {
         let chain = x.max(1) + y.max(1);
         let wide = self.width() > 1;
 
-        let (result, constraints) = match self.lowering {
+        let (result, constraints) = match self.kernel.lowering {
             Lowering::Add { checked } | Lowering::Sub { checked } => match (wide, checked) {
                 (true, _) => (x.max(y).max(1), chain),
                 (false, true) => (x.max(y), x + y),
@@ -464,7 +442,7 @@ impl Entry {
             },
             Lowering::Gate(Gate::Xor) | Lowering::FieldAdd => (x.max(y), 0),
             Lowering::Gate(_) | Lowering::FieldMul => (x + y, 0),
-            Lowering::Not | Lowering::Widen | Lowering::Index(_) => {
+            Lowering::Not | Lowering::Widen { .. } | Lowering::Index(_) => {
                 (operands.iter().copied().max().unwrap_or(0), 0)
             }
             Lowering::Select => (x + y.max(at(2)), 0),
@@ -472,7 +450,7 @@ impl Entry {
             Lowering::Divide => (x + 1, y + 1),
         };
 
-        let checks = match (self.checks(), self.lowering) {
+        let checks = match (self.checks(), self.kernel.lowering) {
             (false, _) => 0,
             (true, Lowering::Mul { .. }) => 1,
             (true, _) => constraints,
@@ -513,7 +491,7 @@ impl Entry {
             out,
         };
 
-        match self.lowering {
+        match self.kernel.lowering {
             Lowering::Add { checked } => chain::sum(&mut site, false, checked),
             Lowering::Sub { checked } => chain::sum(&mut site, true, checked),
             Lowering::Negate { checked: true } => chain::zero(&mut site, self.width()),
@@ -528,7 +506,7 @@ impl Entry {
             Lowering::Gate(gate) => linear::gate(&mut site, gate),
             Lowering::Not => linear::not(&mut site, self.width()),
             Lowering::Index(index) => linear::index(&mut site, index),
-            Lowering::Widen => linear::widen(&mut site, width_of(self.result)),
+            Lowering::Widen { to } => linear::widen(&mut site, to),
             Lowering::Select => linear::select(&mut site, width_of(self.result)),
             Lowering::FieldAdd => linear::field_add(&mut site),
             Lowering::FieldMul => linear::field_mul(&mut site),
@@ -541,89 +519,8 @@ impl Entry {
         Ok(out.checks.len())
     }
 
-    /// Computes one row's witness, each committed group's value into
-    /// `cells` and the result as tower coordinates. It runs on every
-    /// row, branch-free over operand values and allocation-free.
-    pub fn fill(self, operands: &[Operand], cells: &mut [u128]) -> u128 {
-        let n = self.width();
-
-        match self.lowering {
-            Lowering::Add { .. } => chain::fill_sum(operands, cells, n, false),
-            Lowering::Sub { .. } => chain::fill_sum(operands, cells, n, true),
-            Lowering::Negate { checked: true } => 0,
-            Lowering::Negate { checked: false } => chain::fill_negate(operands, cells, n),
-            Lowering::Mul { checked: true } => chain::fill_schoolbook(operands, cells, n),
-            Lowering::Mul { checked: false } => chain::fill_truncated(operands, cells, n),
-            Lowering::Below { swap, flip } => chain::fill_below(operands, cells, n, swap, flip),
-            Lowering::Extreme { max } => chain::fill_extreme(operands, cells, n, max),
-            Lowering::Equal => inverse::fill_equal(operands, cells, self.tower(), n),
-            Lowering::Inverse => inverse::fill_inverse(operands, cells, self.tower()),
-            Lowering::Divide => inverse::fill_divide(operands, cells, self.tower()),
-            Lowering::Gate(gate) => linear::fill_gate(operands, gate),
-            Lowering::Not => linear::fill_not(operands, n),
-            Lowering::Index(index) => linear::fill_index(operands, index),
-            Lowering::Widen => operands[0].value,
-            Lowering::Select => linear::fill_select(operands),
-            Lowering::FieldAdd => operands[0].value ^ operands[1].value,
-            Lowering::FieldMul => linear::fill_field_mul(operands, self.tower()),
-        }
-    }
-
     fn width(self) -> u8 {
-        width_of(self.operand)
-    }
-
-    fn tower(self) -> Tower {
-        match self.operand {
-            Scalar::Field(tower) => tower,
-            _ => tower_of(self.width()),
-        }
-    }
-
-    fn groups(self) -> usize {
-        let n = usize::from(self.width());
-        match self.lowering {
-            Lowering::Add { .. }
-            | Lowering::Sub { .. }
-            | Lowering::Negate { checked: false }
-            | Lowering::Below { .. }
-            | Lowering::Extreme { .. } => usize::from(n > 1),
-            Lowering::Mul { checked: true } => n.saturating_sub(2) + n + 1,
-            Lowering::Mul { checked: false } => 1 + 2 * n.saturating_sub(2),
-            Lowering::Equal => 2 * usize::from(n > 1),
-            Lowering::Inverse | Lowering::Divide => 1,
-            _ => 0,
-        }
-    }
-
-    fn group(self, at: usize) -> Cell {
-        let n = self.width();
-        let sums = usize::from(n).saturating_sub(2);
-
-        match self.lowering {
-            Lowering::Mul { checked: true } => match at {
-                0 => Cell::Bits(n),
-                at if at <= sums => Cell::Bits(n + at as u8 + 1),
-                at if at < sums + usize::from(n) => Cell::Bits(n + (at - sums) as u8 + 1),
-                _ => Cell::Bits(2 * n),
-            },
-            Lowering::Mul { checked: false } => match at {
-                0 => Cell::Bits(n),
-                _ => {
-                    let stage = ((at - 1) / 2 + 1) as u8;
-                    match (at - 1) % 2 {
-                        0 => Cell::Bits(n - stage),
-                        _ => Cell::Bits(n - stage - 1),
-                    }
-                }
-            },
-            Lowering::Equal => match at {
-                0 => Cell::Field(self.tower()),
-                _ => Cell::Bits(1),
-            },
-            Lowering::Inverse | Lowering::Divide => Cell::Field(self.tower()),
-            _ => Cell::Bits(n - 1),
-        }
+        self.kernel.width
     }
 
     fn check<E>(self, operands: &[Faces<'_, E>], cells: &[E], need: Need) -> Result<(), Refusal> {
@@ -640,7 +537,7 @@ impl Entry {
             return Err(Refusal::Need);
         }
 
-        let short = match self.lowering {
+        let short = match self.kernel.lowering {
             Lowering::Index(Index::Slice { .. }) => {
                 operands.iter().position(|faces| faces.bits.is_empty())
             }
@@ -652,7 +549,7 @@ impl Entry {
             }),
         };
 
-        match (short, self.lowering) {
+        match (short, self.kernel.lowering) {
             (Some(operand), _) => Err(Refusal::Face { operand }),
             (None, Lowering::Index(Index::Slice { total, .. })) => {
                 let got = operands.iter().map(|faces| faces.bits.len()).sum();
@@ -668,6 +565,7 @@ impl Entry {
         }?;
 
         let expected = self
+            .kernel
             .cells()
             .map(|cell| match cell {
                 Cell::Bits(width) => usize::from(width),
@@ -683,95 +581,6 @@ impl Entry {
             }),
         }
     }
-}
-
-/// How one op becomes constraints, the case `constrain` and `fill` dispatch on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lowering {
-    /// `x + y`, its top carry held at zero when `checked`.
-    Add { checked: bool },
-
-    /// `x - y`, its top borrow held at zero when `checked`.
-    Sub { checked: bool },
-
-    /// `0 - x`. Checked, it accepts `x` only at zero and gives zero.
-    Negate { checked: bool },
-
-    /// `x · y`, its high half held at zero when `checked`.
-    Mul { checked: bool },
-
-    /// `x < y`, which `swap` and `flip` turn into `>`, `<=` or `>=`.
-    Below { swap: bool, flip: bool },
-
-    /// `max` or `min` of the operands, chosen by the bit of `x < y`.
-    Extreme { max: bool },
-
-    /// `x = y`, decided by committing the inverse of `x + y`.
-    Equal,
-
-    /// Gate applied bit by bit.
-    Gate(Gate),
-
-    /// Complement of each bit.
-    Not,
-
-    /// Shift, rotation, slice or bit pick, which only move bits.
-    Index(Index),
-
-    /// Same element in wider type.
-    Widen,
-
-    /// `if` on witness bit, both arms evaluated.
-    Select,
-
-    /// Sum of field elements.
-    FieldAdd,
-
-    /// Product of field elements.
-    FieldMul,
-
-    /// Inverse of nonzero element.
-    Inverse,
-
-    /// Quotient by nonzero element.
-    Divide,
-}
-
-/// Boolean gate, applied to each pair of bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Gate {
-    /// `x · y`.
-    And,
-
-    /// `x + y + x · y`.
-    Or,
-
-    /// `x + y`.
-    Xor,
-}
-
-/// Where each result bit comes from among the operand bits. Amounts
-/// arrive reduced to the width at most, which `fill` relies on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Index {
-    /// Bits moved toward the top by this many places, zeros below.
-    Shl(u8),
-
-    /// Bits moved toward the bottom by this many places, zeros above.
-    Shr(u8),
-
-    /// Bits rotated toward the top by this many places.
-    Rotl(u8),
-
-    /// Bits rotated toward the bottom by this many places.
-    Rotr(u8),
-
-    /// Bits `from` to `to` of operands laid end to end, the first
-    /// lowest, out of `total` bits the operands hold together.
-    Slice { from: u16, to: u16, total: u16 },
-
-    /// One bit at this place.
-    Bit(u8),
 }
 
 /// State of one `constrain` call, shared by the lowering functions.
@@ -865,27 +674,32 @@ pub fn entry(op: Op, ty: Scalar, inputs: &[Input]) -> Option<Entry> {
         Lowering::Below { .. } | Lowering::Equal | Lowering::Index(Index::Bit(_)) => {
             ty == Scalar::Word(1)
         }
-        Lowering::Index(Index::Slice { .. }) | Lowering::Widen | Lowering::Select => true,
+        Lowering::Index(Index::Slice { .. }) | Lowering::Widen { .. } | Lowering::Select => true,
         _ => ty == operand,
     };
 
     let int = match lowering {
-        Lowering::Select => width_of(ty),
-        _ => width_of(operand),
+        Lowering::Select => ty,
+        _ => operand,
     };
 
     let mut widths = [0; 3];
     for (width, input) in widths.iter_mut().zip(inputs) {
         *width = match *input {
             Input::Term(scalar) | Input::Constant(scalar) => width_of(scalar),
-            Input::Int(_) => int,
+            Input::Int(_) => width_of(int),
         };
     }
 
-    typed.then_some(Entry {
+    let kernel = Kernel {
         lowering,
+        width: width_of(operand),
+    };
+
+    typed.then_some(Entry {
+        kernel,
         result: ty,
-        operand,
+        int,
         operands,
         widths,
     })
@@ -999,6 +813,10 @@ fn lowering(name: &str, ty: Scalar, operand: Scalar, inputs: &[Input]) -> Option
                     from: u16::try_from(from).ok()?,
                     to: u16::try_from(to).ok()?,
                     total: u16::try_from(total).ok()?,
+                    field: match ty {
+                        Scalar::Field(tower) => Some(tower),
+                        Scalar::Word(_) | Scalar::Int(_) => None,
+                    },
                 }),
                 u8::try_from(pieces).ok()?,
             ))
@@ -1011,7 +829,7 @@ fn lowering(name: &str, ty: Scalar, operand: Scalar, inputs: &[Input]) -> Option
                 _ => false,
             };
 
-            widens.then_some((Lowering::Widen, 1))
+            widens.then_some((Lowering::Widen { to: width_of(ty) }, 1))
         }
         ("+" | "-" | "+%" | "-%" | "inc" | "dec" | "xor" | "bit-xor", Scalar::Field(_), 2) => {
             binary(Lowering::FieldAdd)
@@ -1081,18 +899,6 @@ fn width_of(scalar: Scalar) -> u8 {
     }
 }
 
-/// Smallest tower field holding `width` bits. Inverses that `=` commits
-/// for words live there, in the narrowest cell the word allows.
-fn tower_of(width: u8) -> Tower {
-    match width {
-        0..=8 => Tower::B8,
-        9..=16 => Tower::B16,
-        17..=32 => Tower::B32,
-        33..=64 => Tower::B64,
-        _ => Tower::B128,
-    }
-}
-
 /// Word face built from bit faces `bits`, lowest first,
 /// as the sum of each bit times the constant of its place.
 fn pack<B: Backend>(backend: &mut B, bits: &[B::Expr]) -> B::Expr {
@@ -1119,26 +925,4 @@ fn choose<B: Backend>(backend: &mut B, c: B::Expr, x: B::Expr, y: B::Expr) -> B:
     let lift = backend.mul(c, diff);
 
     backend.add(y, lift)
-}
-
-/// Mask of the low `width` bits. Widths of 128 and more
-/// give all ones, where the plain shift would overflow.
-fn mask(width: u32) -> u128 {
-    match width {
-        128.. => u128::MAX,
-        _ => (1 << width) - 1,
-    }
-}
-
-/// 1 for nonzero `x` and 0 for zero, by arithmetic alone.
-/// Equality fills feed it secret differences.
-fn nonzero(x: u128) -> u128 {
-    (x | x.wrapping_neg()) >> 127
-}
-
-/// `x` when bit `c` is 1 and `y` when it is 0, chosen by mask over secret bit `c`.
-fn pick(c: u128, x: u128, y: u128) -> u128 {
-    let all = 0u128.wrapping_sub(c & 1);
-
-    y ^ ((x ^ y) & all)
 }

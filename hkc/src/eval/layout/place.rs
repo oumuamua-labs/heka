@@ -4,11 +4,13 @@
 
 use std::iter;
 
-use crate::eval::prim::{Cell, Entry, Need};
+use crate::eval::prim::{Entry, Need};
 use crate::eval::schedule::Schedule;
-use crate::eval::stage::{Staged, Table, range};
+use crate::eval::stage::{Staged, Table};
 use crate::eval::term::{Op, Scalar};
-use crate::eval::value::Tower;
+use crate::rt::field::Tower;
+use crate::rt::kernel::Cell;
+use crate::rt::shape::range;
 
 use super::demand::Demand;
 use super::{Distinct, Expansion, Holder, Layout, Plan, Storage};
@@ -50,7 +52,7 @@ struct Groups {
 impl Groups {
     fn cells(&mut self, node: u32, entry: Entry) {
         let mut bits = 0;
-        for cell in entry.cells() {
+        for cell in entry.kernel().cells() {
             match cell {
                 Cell::Bits(width) => bits += u32::from(width),
                 Cell::Field(tower) => {
