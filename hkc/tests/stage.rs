@@ -40,7 +40,7 @@ const FIB_STAGED: &str = "[:files [\"fib.hk\"]]\n\
                           [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
                           [:loop [0 3] nil :every 10 1 [0 234 334] [[0 (c 0)] [1 (c 1)]] \
                           [[(marked 0) [1 2]]] [1]]\n\
-                          [:effect :publish [1] 0 (marked 1) 3 [0 321 332]]\n";
+                          [:effect :publish [1] 0 (marked 1) 3 [0 321 332] 0]\n";
 
 const ROUND_CONSTANTS: &str = "[:column u64 0 (dense [1 32898 9223372036854808714 \
                                9223372039002292224 32907 2147483649 9223372039002292353 \
@@ -594,8 +594,8 @@ fn malformed_staged_text_is_refused_where_it_breaks() {
             "9:14: error: expected loop of its table read before it",
         ),
         (
-            "3 [0 321 332]]",
-            "3 [0 321 332]]\n[:results []]\n[:results []]",
+            "3 [0 321 332] 0]",
+            "3 [0 321 332] 0]\n[:results []]\n[:results []]",
             "12:1: error: expected one results record per table",
         ),
     ];
