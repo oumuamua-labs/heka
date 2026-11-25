@@ -14,12 +14,13 @@ use hekate_program::constraint::{ConstraintAst, ConstraintExpr, ExprId};
 use hekate_program::{ProgramInstance, ProgramWitness};
 use hekate_scribble::{MutationKind, ScribbleConfig, assert_all_caught};
 use hkc::eval::prim::{
-    Backend, Build, Cell, Entry, Faces, Gating, Input, Need, Operand, Out, Refusal, Roots,
-    Schoolbook, divide, entry,
+    Backend, Build, Entry, Faces, Gating, Input, Need, Out, Refusal, Roots, Schoolbook, entry,
 };
 use hkc::eval::term::{Op, Scalar};
-use hkc::eval::value::Tower;
 use hkc::eval::{Interpreter, Limits};
+use hkc::rt::divide;
+use hkc::rt::field::Tower;
+use hkc::rt::kernel::{Cell, Operand};
 use hkc::source::{FileId, SourceMap};
 
 type F = Block256;
@@ -511,7 +512,7 @@ fn build<'a, B: Backend<Expr = Expr<'a, F>>>(
         .collect();
 
     let mut exprs = Vec::new();
-    for (group, &value) in case.entry.cells().zip(groups) {
+    for (group, &value) in case.entry.kernel().cells().zip(groups) {
         match group {
             Cell::Bits(width) => {
                 for k in 0..width {
@@ -546,16 +547,59 @@ fn fill(case: &Case) -> (Vec<u128>, u128) {
     let operands: Vec<Operand> = case
         .draws
         .iter()
-        .map(|draw| Operand {
-            value: draw.value,
-            width: draw.width,
+        .enumerate()
+        .map(|(at, draw)| match case.operands.get(at) {
+            Some(&Scalar::Field(tower)) => Operand {
+                value: flat(tower, draw.value),
+                width: draw.width,
+                field: Some(tower),
+            },
+            _ => Operand {
+                value: draw.value,
+                width: draw.width,
+                field: None,
+            },
         })
         .collect();
 
-    let mut groups = vec![0u128; case.entry.cells().count()];
-    let result = case.entry.fill(&operands, &mut groups);
+    let kernel = case.entry.kernel();
+
+    let mut groups = vec![0u128; kernel.cells().count()];
+
+    let result = kernel.fill(&operands, &mut groups);
+
+    for (group, value) in kernel.cells().zip(&mut groups) {
+        if let Cell::Field(tower) = group {
+            *value = coordinates(tower, *value);
+        }
+    }
+
+    let result = match case.result {
+        Scalar::Field(tower) => coordinates(tower, result),
+        _ => result,
+    };
 
     (groups, result)
+}
+
+fn flat(tower: Tower, coordinates: u128) -> u128 {
+    match tower {
+        Tower::B8 => u128::from(Block8::from(coordinates as u8).to_hardware().into_raw().0),
+        Tower::B16 => u128::from(Block16::from(coordinates as u16).to_hardware().into_raw().0),
+        Tower::B32 => u128::from(Block32::from(coordinates as u32).to_hardware().into_raw().0),
+        Tower::B64 => u128::from(Block64::from(coordinates as u64).to_hardware().into_raw().0),
+        Tower::B128 => Block128::from(coordinates).to_hardware().into_raw().0,
+    }
+}
+
+fn coordinates(tower: Tower, flat: u128) -> u128 {
+    match tower {
+        Tower::B8 => u128::from(Flat::from_raw(Block8::from(flat as u8)).to_tower().0),
+        Tower::B16 => u128::from(Flat::from_raw(Block16::from(flat as u16)).to_tower().0),
+        Tower::B32 => u128::from(Flat::from_raw(Block32::from(flat as u32)).to_tower().0),
+        Tower::B64 => u128::from(Flat::from_raw(Block64::from(flat as u64)).to_tower().0),
+        Tower::B128 => Flat::from_raw(Block128::from(flat)).to_tower().0,
+    }
 }
 
 fn agree(case: &Case, mutate: bool) {
@@ -805,7 +849,7 @@ fn scribble(rows: &[Case]) {
     }
 
     let mut cells_at = Vec::new();
-    for group in entry.cells() {
+    for group in entry.kernel().cells() {
         match group {
             Cell::Bits(width) => {
                 let columns = cx.columns(usize::from(width), ColumnType::Bit);
@@ -893,7 +937,7 @@ fn scribble(rows: &[Case]) {
         }
 
         let mut at = 0;
-        for (group, &group_value) in entry.cells().zip(&groups) {
+        for (group, &group_value) in entry.kernel().cells().zip(&groups) {
             match group {
                 Cell::Bits(width) => {
                     for k in 0..width {
@@ -997,6 +1041,7 @@ fn witnesses(case: &Case, skip: Option<usize>, flat: &[Flat<F>]) -> (usize, usiz
 
     let radix: Vec<usize> = case
         .entry
+        .kernel()
         .cells()
         .flat_map(|group| match group {
             Cell::Bits(width) => vec![2; usize::from(width)],
