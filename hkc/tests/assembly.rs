@@ -96,7 +96,7 @@ fn fib_builds() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
     let assembly = session.assemble("examples.fib/fib", &["10"]).unwrap();
-    let program = assembly.build::<Block128>().unwrap();
+    let program = assembly.build::<Block128>(&session.interp).unwrap();
 
     assert_eq!(program.num_columns(), 99);
     assert_eq!(program.constraint_ast().roots.len(), 34);
@@ -216,5 +216,211 @@ fn entry_roots_gated_apart() {
     assert!(
         roots.iter().any(|line| line.contains(":entry (bit")),
         "{report}"
+    );
+}
+
+#[test]
+fn published_leaves_print() {
+    let mut session = Session::new(&[(
+        "view.hk",
+        "(ns view)\n\
+         (defcircuit c [^:secret ^gf128 x ^:secret ^gf64 y]\n\
+           (publish (bit x 100)) (publish x) (publish y))",
+    )]);
+
+    let assembly = session.assemble("view/c", &[]).unwrap();
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+
+    let printed = [
+        "(published_0: bool, published_1: Block128, published_2: Block64, )",
+        "vec![F::from(u128::from(published_0)), F::from(published_1.0), \
+         F::from(u128::from(published_2.0)), ]",
+        "leaves.push(x.to_hardware().into_raw().0);",
+        "leaves.push(u128::from(y.to_hardware().into_raw().0));",
+    ];
+
+    for line in printed {
+        assert!(rust.contains(line), "{line}\n{rust}");
+    }
+}
+
+#[test]
+fn published_values_typed() {
+    let mut session = Session::new(&[(
+        "typed.hk",
+        "(ns typed)\n\
+         (defstruct Pair {:lo u32 :hi u32})\n\
+         (defcircuit c [^:secret ^[u32 4] xs ^:secret ^Pair p]\n\
+           (publish xs) (publish p) (publish [xs xs]))",
+    )]);
+
+    let assembly = session.assemble("typed/c", &[]).unwrap();
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+
+    let printed = [
+        "(published_0: [u32; 4], published_1: types::Pair, published_2: [[u32; 4]; 2], )",
+        "for x0 in &published_0 {\npublics.push(F::from(u128::from(*x0)));\n}\n",
+        "publics.push(F::from(u128::from(published_1.lo)));\n\
+         publics.push(F::from(u128::from(published_1.hi)));\n",
+        "for x0 in &published_2 {\nfor x1 in x0 {\npublics.push(F::from(u128::from(*x1)));\n}\n}\n",
+    ];
+
+    for line in printed {
+        assert!(rust.contains(line), "{line}\n{rust}");
+    }
+
+    let mut session = Session::new(&[(
+        "mixed.hk",
+        "(ns mixed) (defcircuit c [^:secret ^u32 x ^:secret ^u64 y] (publish [x y]))",
+    )]);
+
+    let assembly = session.assemble("mixed/c", &[]).unwrap();
+    let refused = assembly.rust(&session.interp).err().unwrap();
+
+    assert_eq!(
+        refused.display(&session.sources).to_string(),
+        "mixed.hk:1:60: error: published value has no Rust form for `hkc build` to print\n"
+    );
+}
+
+#[test]
+fn rust_names() {
+    let mut session = Session::new(&[(
+        "names.hk",
+        "(ns names) (defcircuit c [^:secret ^u32 A ^:secret ^u32 keccak-f] (publish (+% A keccak-f)))",
+    )]);
+
+    let assembly = session.assemble("names/c", &[]).unwrap();
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+
+    assert!(
+        rust.contains("pub fn witness<F: TowerField>(a: u32, keccak_f: u32, )"),
+        "{rust}"
+    );
+
+    let clash = "prints as a Rust name another name of the emitted file takes";
+    let refusals = [
+        (
+            "[^:secret ^u32 a ^:secret ^u32 A] (publish a)",
+            "names.hk:1:87",
+            "`A`",
+            clash,
+        ),
+        (
+            "[^:secret ^u32 leaves] (publish leaves)",
+            "names.hk:1:71",
+            "`leaves`",
+            clash,
+        ),
+        ("[^:secret ^P p] (publish p)", "names.hk:1:69", "`A`", clash),
+        (
+            "[^:secret ^u32 x?] (publish x?)",
+            "names.hk:1:71",
+            "`x?`",
+            "has no Rust name",
+        ),
+    ];
+
+    for (body, site, name, refusal) in refusals {
+        let source = format!("(ns names) (defstruct P {{:a u32 :A u32}}) (defcircuit c {body})");
+        let mut session = Session::new(&[("names.hk", source.as_str())]);
+
+        let assembly = session.assemble("names/c", &[]).unwrap();
+        let refused = assembly
+            .rust(&session.interp)
+            .err()
+            .unwrap()
+            .display(&session.sources)
+            .to_string();
+
+        assert!(
+            refused.starts_with(&format!("{site}: error: {name} {refusal}")),
+            "{refused}"
+        );
+    }
+
+    let mut session = Session::new(&[(
+        "records.hk",
+        "(ns records) (defstruct Circuit {:x gf64}) (defstruct Block64 {:c Circuit})\n\
+         (defcircuit c [^:secret ^Block64 p] (publish p))",
+    )]);
+
+    let assembly = session.assemble("records/c", &[]).unwrap();
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+
+    let printed = [
+        "pub mod types {\n",
+        "pub struct Circuit {\npub x: hekate_math::Block64,\n}\n",
+        "pub struct Block64 {\npub c: Circuit,\n}\n",
+        "pub fn witness<F: TowerField>(p: types::Block64, )",
+    ];
+
+    for line in printed {
+        assert!(rust.contains(line), "{line}\n{rust}");
+    }
+
+    let mut session = Session::new(&[(
+        "selfish.hk",
+        "(ns selfish) (defstruct self {:a u32}) (defcircuit c [^:secret ^self p] (publish p))",
+    )]);
+
+    let assembly = session.assemble("selfish/c", &[]).unwrap();
+    let refused = assembly
+        .rust(&session.interp)
+        .err()
+        .unwrap()
+        .display(&session.sources)
+        .to_string();
+
+    assert!(
+        refused.starts_with("selfish.hk:1:70: error: `self` has no Rust name"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn loop_publishes_grouped() {
+    let mut session = Session::new(&[(
+        "runs.hk",
+        "(ns runs)\n\
+         (defcircuit c [^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 a x]\n\
+             (if (< i 3) (do (publish a) (recur (inc i) (+% a 1))) (publish a))))",
+    )]);
+
+    let assembly = session.assemble("runs/c", &[]).unwrap();
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+
+    let printed = [
+        "(published_0: [u32; 3], published_1: u32, )",
+        "for x0 in &published_0 {\npublics.push(F::from(u128::from(*x0)));\n}\n\
+         publics.push(F::from(u128::from(published_1)));\n",
+    ];
+
+    for line in printed {
+        assert!(rust.contains(line), "{line}\n{rust}");
+    }
+}
+
+#[test]
+fn many_arguments_allowed() {
+    let params: Vec<String> = (0..8).map(|at| format!("^:secret ^u32 p{at}")).collect();
+    let source = format!(
+        "(ns wide) (defcircuit c [{}] (publish (+% p0 p7)))",
+        params.join(" ")
+    );
+
+    let mut session = Session::new(&[("wide.hk", source.as_str())]);
+
+    let assembly = session.assemble("wide/c", &[]).unwrap();
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+
+    assert!(
+        rust.contains("#[allow(clippy::too_many_arguments)]\npub fn witness"),
+        "{rust}"
+    );
+    assert!(
+        !rust.contains("#[allow(clippy::too_many_arguments)]\npub fn instance"),
+        "{rust}"
     );
 }
