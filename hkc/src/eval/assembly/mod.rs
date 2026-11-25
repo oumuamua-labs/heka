@@ -3,16 +3,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod bus;
+mod plan;
+mod report;
 mod roots;
+mod rust;
 mod text;
 
 pub(super) mod rows;
 
+pub use report::Report;
+pub use rust::Rust;
 pub use text::Text;
 
 use std::collections::{HashMap, HashSet};
-use std::iter;
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::{iter, slice};
 
 use hekate_core::errors;
 use hekate_core::trace::{ColumnType, TraceCompatibleField};
@@ -21,19 +26,24 @@ use hekate_program::chiplet::ChipletDef;
 use hekate_program::circuit::{Circuit, CircuitProgram, Col, Packed, PhysRange};
 use hekate_program::constraint::builder::ConstraintSystem;
 use hekate_program::constraint::{ConstraintAst, ConstraintExpr, ExprId};
-use hekate_program::{CadenceSegment, FixedShape, ProgramInstance, ProgramWitness};
+use hekate_program::permutation::{Source, validate_fixed_selectors};
+use hekate_program::{
+    Air, CadenceSegment, FixedColumn, FixedShape, ProgramInstance, ProgramWitness,
+    validate_fixed_columns,
+};
 
-use super::check::EffectKind;
+use super::Interpreter;
+use super::check::{EffectKind, Signature};
 use super::fault::{self, Error, Fault, Result};
 use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Storage};
 use super::prim::Build;
-use super::schedule::Height;
-use super::stage::shape::{Settled, Shape, Store};
-use super::stage::{Constant, Staged, range};
+use super::stage::{Constant, Staged};
 use super::term::{Arg, Op, Scalar, Seed, SeedKind, TermId};
 use super::value::{Field, Value};
-use super::{Interpreter, witness};
 use crate::diag::Diagnostic;
+use crate::rt::ast;
+use crate::rt::plan::{Cells, Columns, Place};
+use crate::rt::shape::{Settled, Shape, Store, range};
 use crate::source::{SourceMap, Span};
 
 use bus::Buses;
@@ -45,7 +55,7 @@ use rows::Grid;
 #[derive(Debug)]
 pub struct Assembly {
     layout: Layout,
-    params: Vec<(Value, Seed)>,
+    signature: Signature,
     sheets: Vec<Sheet>,
     placed: Placed,
     pins: Pins,
@@ -62,27 +72,58 @@ impl Assembly {
         Text { assembly: self }
     }
 
+    /// Shows every table's rows, bytes per row, expander entries,
+    /// roots, pins and public slots, as `hkc report` prints them.
+    pub fn report<'a>(&'a self, interp: &'a Interpreter) -> Report<'a> {
+        Report {
+            assembly: self,
+            interp,
+        }
+    }
+
+    /// Gathers the Rust of this assembly's instance,
+    /// which `hkc build` writes under its header.
+    ///
+    /// # Errors
+    /// Parameter whose name or type has no Rust form, at its span.
+    pub fn rust<'a>(
+        &'a self,
+        interp: &'a Interpreter,
+    ) -> core::result::Result<Rust<'a>, Diagnostic> {
+        Rust::new(self, interp).map_err(|error| fault::diagnostic(interp, error))
+    }
+
     /// Builds the main table's circuit program, each called
     /// table attached as chiplet with its own trace.
     ///
     /// # Errors
-    /// hekate's refusal of one recorded table.
-    pub fn build<F>(&self) -> errors::Result<CircuitProgram<F>>
+    /// hekate's refusal of one recorded table, at that table's definition.
+    pub fn build<F>(
+        &self,
+        interp: &Interpreter,
+    ) -> core::result::Result<CircuitProgram<F>, Diagnostic>
     where
         F: TowerField + HardwareField + TraceCompatibleField + PackableField + 'static,
         <F as PackableField>::Packed: Copy + Send + Sync,
     {
-        let mut main = self.circuit::<F>(0)?;
+        let refused = |table, error| fault::diagnostic(interp, self.refused(table, None, error));
+
+        let mut main = self.circuit::<F>(0).map_err(|error| refused(0, error))?;
         for table in 1..self.sheets.len() {
             if self.sheets[table].grid.height.height == 0 {
                 continue;
             }
 
-            let program = self.circuit::<F>(table)?.compile()?;
-            main.attach(ChipletDef::from_air(&program)?);
+            let chiplet = self
+                .circuit::<F>(table)
+                .and_then(Circuit::compile)
+                .and_then(|program| ChipletDef::from_air(&program))
+                .map_err(|error| refused(table, error))?;
+
+            main.attach(chiplet);
         }
 
-        main.compile()
+        main.compile().map_err(|error| refused(0, error))
     }
 
     /// Fills every table's trace from the circuit's non-static `inputs`,
@@ -96,78 +137,11 @@ impl Assembly {
         interp: &mut Interpreter,
         inputs: &[Value],
     ) -> core::result::Result<(ProgramInstance<F>, ProgramWitness<F>), Diagnostic> {
-        witness::fill(self, interp, inputs).map_err(|error| fault::diagnostic(interp, error))
-    }
-
-    pub(super) fn layout(&self) -> &Layout {
-        &self.layout
+        plan::witness(self, interp, inputs).map_err(|error| fault::diagnostic(interp, error))
     }
 
     pub(super) fn params(&self) -> &[(Value, Seed)] {
-        &self.params
-    }
-
-    pub(super) fn grid(&self, table: usize) -> &Grid {
-        &self.sheets[table].grid
-    }
-
-    pub(super) fn values(&self, node: u32) -> Columns {
-        self.placed.values[node as usize]
-    }
-
-    pub(super) fn cells(&self, node: u32) -> Cells {
-        self.placed.cells[node as usize]
-    }
-
-    pub(super) fn places(&self, table: usize) -> &[Place] {
-        &self.placed.places[range(self.sheets[table].places)]
-    }
-
-    pub(super) fn types(&self, table: usize) -> &[ColumnType] {
-        &self.placed.types[range(self.sheets[table].types)]
-    }
-
-    pub(super) fn slots(&self, table: usize) -> &[(u32, u32)] {
-        &self.pins.slots[range(self.sheets[table].slots)]
-    }
-
-    pub(super) fn on(&self, table: usize, gate: Gate, row: u32) -> bool {
-        match gate {
-            Gate::Always => true,
-            Gate::Never => false,
-            Gate::Bit(selector) => {
-                let first = self.layout.selection().tables[table].0;
-                let at = self.sheets[table].pins.0 + selector - first;
-
-                self.pins.value(self.pins.shapes[at as usize], row) != 0
-            }
-        }
-    }
-
-    /// Reads the value fixed column `column` of table
-    /// `table` holds on row `row`, as tower coordinates.
-    pub(super) fn fixed(&self, table: usize, column: u32, row: u32) -> u128 {
-        let staged = self.layout.schedule().staged();
-        let fixed = staged.columns()[column as usize];
-        let grid = &self.sheets[table].grid;
-        let Height { block, blocks, .. } = grid.height;
-
-        if row >= block * blocks {
-            return 0;
-        }
-
-        match grid.iteration(fixed.owner, row % block) {
-            Some(iteration) => tower(fixed.ty, staged.value(column, iteration)),
-            None => 0,
-        }
-    }
-
-    /// Calls `each` with every virtual column of table `table`
-    /// fixed to a shape and the value the shape gives row `row`.
-    pub(super) fn pinned(&self, table: usize, row: u32, each: &mut impl FnMut(u32, u128)) {
-        for &pin in &self.pins.shapes[range(self.sheets[table].pins)] {
-            each(pin.column, self.pins.value(pin, row));
-        }
+        &self.signature.params
     }
 
     fn sheet(&mut self, interp: &Interpreter, table: usize) -> Result<()> {
@@ -217,8 +191,15 @@ impl Assembly {
         let var = interp.var(data.var);
         let names = &interp.forest;
 
+        let defined = interp
+            .defined
+            .iter()
+            .find(|&&(known, _)| known == data.var)
+            .map(|&(_, span)| span);
+
         sheets.push(Sheet {
             name: format!("{}/{}", names.name(var.ns), names.name(var.name)),
+            defined,
             grid,
             pins: since(shapes, pins.shapes.len()),
             bounds: since(bounds, pins.bounds.len()),
@@ -268,7 +249,10 @@ impl Assembly {
         Ok(())
     }
 
-    fn circuit<F: TowerField + HardwareField>(&self, table: usize) -> errors::Result<Circuit<F>> {
+    fn columns<F: TowerField + HardwareField>(
+        &self,
+        table: usize,
+    ) -> errors::Result<(Circuit<F>, Vec<Col>)> {
         let sheet = &self.sheets[table];
 
         let mut circuit = Circuit::new(&sheet.name, sheet.grid.height.height as usize)?;
@@ -320,6 +304,14 @@ impl Assembly {
             }
         }
 
+        Ok((circuit, cols))
+    }
+
+    fn circuit<F: TowerField + HardwareField>(&self, table: usize) -> errors::Result<Circuit<F>> {
+        let sheet = &self.sheets[table];
+
+        let (mut circuit, cols) = self.columns::<F>(table)?;
+
         for &pin in &self.pins.shapes[range(sheet.pins)] {
             circuit.fix(cols[pin.column as usize], self.shape(pin));
         }
@@ -337,19 +329,113 @@ impl Assembly {
             circuit.bus(endpoint.bus, self.buses.spec(endpoint, &cols));
         }
 
-        roots::write(self, table, &mut Build::new(circuit.cs()), &mut Vec::new()).map_err(
-            |_| errors::Error::InvariantViolation {
+        let constraints =
+            plan::constraints(self, table).map_err(|_| errors::Error::InvariantViolation {
                 message: "roots that assembly wrote fail on build",
-            },
-        )?;
+            })?;
+
+        ast::replay(circuit.cs(), &constraints)?;
 
         Ok(circuit)
+    }
+
+    /// Runs hekate's validators on each fixed column, boundary, public
+    /// slot and bus endpoint of `table` alone, refusing at the span of
+    /// the one refused, or at the table's definition when it has none.
+    fn validate(&self, table: usize) -> Result<()> {
+        let sheet = &self.sheets[table];
+
+        let refused = |span, error| self.refused(table, span, error);
+
+        let (circuit, cols) = self
+            .columns::<Block128>(table)
+            .map_err(|error| refused(None, error))?;
+
+        let program = circuit.compile().map_err(|error| refused(None, error))?;
+        let layout = program.virtual_column_layout();
+
+        let width = cols.len();
+        let rows = sheet.grid.height.height as usize;
+        let vars = Some(rows.trailing_zeros() as usize);
+
+        let pins = &self.pins.shapes[range(sheet.pins)];
+        let fixed: Vec<FixedColumn<Block128>> = pins
+            .iter()
+            .map(|&pin| FixedColumn {
+                col_idx: cols[pin.column as usize].index(),
+                shape: self.shape(pin),
+            })
+            .collect();
+
+        for (at, pin) in pins.iter().enumerate() {
+            let current = &fixed[at];
+
+            validate_fixed_columns(slice::from_ref(current), layout, vars)
+                .map_err(|error| refused(pin.span, error))?;
+
+            if let Some(prior) = fixed[..at]
+                .iter()
+                .find(|prior| prior.col_idx == current.col_idx)
+            {
+                validate_fixed_columns(&[prior.clone(), current.clone()], layout, vars)
+                    .map_err(|error| refused(pin.span, error))?;
+            }
+        }
+
+        let outside = errors::Error::Protocol {
+            protocol: "circuit",
+            message: "boundary constraint outside the trace",
+        };
+
+        for bound in &self.pins.bounds[range(sheet.bounds)] {
+            if bound.column as usize >= width || bound.row as usize >= rows {
+                return Err(refused(Some(bound.span), outside));
+            }
+        }
+
+        let slots = &self.pins.slots[range(sheet.slots)];
+        for (&(column, row), &span) in slots.iter().zip(&self.pins.sites[range(sheet.slots)]) {
+            if column as usize >= width || row as usize >= rows {
+                return Err(refused(Some(span), outside));
+            }
+        }
+
+        let unread = errors::Error::Protocol {
+            protocol: "circuit",
+            message: "bus source column out of range",
+        };
+
+        for endpoint in &self.buses.endpoints[range(sheet.buses)] {
+            let spec = self.buses.spec(endpoint, &cols);
+
+            spec.validate_clock_stitching(endpoint.bus)
+                .map_err(|error| refused(endpoint.span, error))?;
+
+            for (source, _) in &spec.sources {
+                if matches!(*source, Source::Column(column) if column >= width) {
+                    return Err(refused(endpoint.span, unread));
+                }
+            }
+
+            validate_fixed_selectors(&[(String::from(endpoint.bus), spec)], &fixed)
+                .map_err(|error| refused(endpoint.span, error))?;
+        }
+
+        Ok(())
+    }
+
+    fn refused(&self, table: usize, span: Option<Span>, error: errors::Error) -> Error {
+        let error = Error::from(Fault::Circuit(error));
+        match span.or(self.sheets[table].defined) {
+            Some(span) => error.at(span),
+            None => error,
+        }
     }
 
     fn shape<F: TowerField>(&self, pin: Pin) -> FixedShape<F> {
         let Values { store, runs, rows } = &self.pins.values;
 
-        let get = |at: u32| F::from(store.get(pin.ty, at));
+        let get = |at: u32| F::from(store.get(pin.ty.pack(), at));
         let many = |(start, count): (u32, u32)| (start..start + count).map(get).collect();
 
         match pin.shape {
@@ -403,6 +489,7 @@ impl Assembly {
 #[derive(Debug)]
 struct Sheet {
     name: String,
+    defined: Option<Span>,
     grid: Grid,
     pins: (u32, u32),
     bounds: (u32, u32),
@@ -485,45 +572,19 @@ impl Placed {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Columns {
-    pub(super) word: Option<u32>,
-    pub(super) bits: (u32, u32),
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Cells {
-    pub(super) field: Option<u32>,
-    pub(super) bits: (u32, u32),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Place {
-    Whole(u32),
-    Bit(u32, u8),
-}
-
 #[derive(Debug, Default)]
 struct Pins {
     values: Values,
     shapes: Vec<Pin>,
     bounds: Vec<Bound>,
     slots: Vec<(u32, u32)>,
-}
-
-impl Pins {
-    fn value(&self, pin: Pin, row: u32) -> u128 {
-        let Values { store, runs, rows } = &self.values;
-        match pin.shape {
-            Settled::Constant(value) => value,
-            Settled::Shaped(shape) => shape.at(pin.ty, (store, runs, rows), row),
-        }
-    }
+    sites: Vec<Span>,
+    publishes: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
 struct Values {
-    store: Store,
+    store: Store<'static>,
     runs: Vec<(u32, u32)>,
     rows: Vec<u32>,
 }
@@ -535,6 +596,7 @@ struct Pin {
     column: u32,
     ty: Scalar,
     shape: Settled,
+    span: Option<Span>,
 }
 
 /// Constant virtual column `column` takes on row `row`, as tower coordinates.
@@ -543,6 +605,7 @@ struct Bound {
     column: u32,
     row: u32,
     value: u128,
+    span: Span,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,7 +680,7 @@ struct Written {
 /// and each entry that refuses the faces layout planned for it.
 pub(crate) fn assemble(
     layout: Layout,
-    params: Vec<(Value, Seed)>,
+    signature: Signature,
     interp: &Interpreter,
     sources: &SourceMap,
 ) -> Result<Assembly> {
@@ -630,7 +693,7 @@ pub(crate) fn assemble(
 
     let mut assembly = Assembly {
         layout,
-        params,
+        signature,
         sheets: Vec::with_capacity(tables),
         placed: Placed {
             values: vec![Columns::default(); nodes],
@@ -670,6 +733,10 @@ pub(crate) fn assemble(
 
     for table in 0..tables {
         assembly.check(table)?;
+
+        if assembly.sheets[table].grid.height.height > 0 {
+            assembly.validate(table)?;
+        }
     }
 
     Ok(assembly)
@@ -688,9 +755,14 @@ fn replay(layout: &Layout, table: usize, placed: &mut Placed) -> Result<()> {
                     placed.whole(holder, virtuals + offset as u32);
                 }
 
-                placed
-                    .places
-                    .extend((physical..physical + count).map(Place::Whole));
+                placed.places.extend((0..count).map(|offset| {
+                    let column = physical + offset;
+                    match holders.get(offset as usize) {
+                        Some(&holder) if flat(staged, holder) => Place::Flat(column),
+                        _ => Place::Whole(column),
+                    }
+                }));
+
                 placed
                     .types
                     .extend(iter::repeat_n(column_type(storage), count as usize));
@@ -784,6 +856,7 @@ fn fix(
             column: placed.gates[selector],
             ty: Scalar::Word(1),
             shape,
+            span: None,
         });
     }
 
@@ -793,7 +866,9 @@ fn fix(
         }
 
         let (key, ty) = ((at as u32, column.owner), column.ty);
+
         let fixed = placed.fixed[at];
+        let span = Some(staged.loops()[column.owner as usize].span);
 
         if let Some(word) = fixed.word {
             let shape = grid.fixed(staged, key, ty, |raw| tower(ty, raw), &mut pins.values)?;
@@ -801,6 +876,7 @@ fn fix(
                 column: word,
                 ty,
                 shape,
+                span,
             });
         }
 
@@ -814,6 +890,7 @@ fn fix(
                     column: first + k,
                     ty: Scalar::Word(1),
                     shape,
+                    span,
                 });
             }
         }
@@ -832,6 +909,7 @@ fn fix(
                 column: hot.0 + k as u32,
                 ty: Scalar::Word(1),
                 shape,
+                span,
             });
         }
     }
@@ -841,6 +919,7 @@ fn fix(
             column,
             ty: Scalar::Word(1),
             shape: Settled::Constant(0),
+            span: None,
         }));
     }
 
@@ -867,15 +946,22 @@ fn bound(layout: &Layout, table: usize, grid: &Grid, placed: &Placed, pins: &mut
 
             let value = staged.consts()[start as usize].coordinates();
             let columns = placed.values[state.node as usize];
+            let span = staged.nodes()[state.node as usize].span;
 
             match columns.word {
-                Some(column) => pins.bounds.push(Bound { column, row, value }),
+                Some(column) => pins.bounds.push(Bound {
+                    column,
+                    row,
+                    value,
+                    span,
+                }),
                 None => {
                     let (first, count) = columns.bits;
                     pins.bounds.extend((0..count).map(|k| Bound {
                         column: first + k,
                         row,
                         value: (value >> k) & 1,
+                        span,
                     }));
                 }
             }
@@ -906,12 +992,18 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
         let unplaced = || Error::from(Fault::Unplaced("^:public")).at(node.span);
 
         pins.slots.push(slot.ok_or_else(unplaced)?);
+        pins.sites.push(node.seed.span);
     }
 
     let mut refused = None;
 
-    grid.publishes(staged, &mut |effect, iteration| {
-        let effect = &staged.effects()[effect as usize];
+    grid.publishes(staged, &mut |at, iteration| {
+        let effect = &staged.effects()[at as usize];
+
+        if effect.args.1 > 0 {
+            pins.publishes.push(at);
+        }
+
         let base = effect
             .owner
             .map_or(0, |owner| grid.starts(owner)[iteration as usize]);
@@ -926,7 +1018,10 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
             let ready = schedule.ready_in(leaf, effect.owner);
 
             match (column(layout, placed, leaf), ready) {
-                (Some(column), Some(ready)) => pins.slots.push((column, base + ready)),
+                (Some(column), Some(ready)) => {
+                    pins.slots.push((column, base + ready));
+                    pins.sites.push(effect.span);
+                }
                 (None, _) => refused = refused.or(Some((Fault::Unplaced("publish"), effect.span))),
                 (_, None) => refused = refused.or(Some((Fault::Unready("publish"), effect.span))),
             }
@@ -1004,7 +1099,7 @@ fn positions(staged: &Staged, sources: &SourceMap) -> HashMap<Span, String> {
 
             format!(
                 "{}:{}:{}",
-                sources.name(span.file),
+                sources.label(span.file),
                 location.line,
                 location.column
             )
@@ -1069,6 +1164,17 @@ fn tower(ty: Scalar, raw: u128) -> u128 {
     }
 }
 
+/// Tells whether tape writes this pass-through holder flat,
+/// which it does for field values and cells and never for
+/// fixed columns, whose pins hold tower coordinates.
+fn flat(staged: &Staged, holder: Holder) -> bool {
+    match holder {
+        Holder::Value { node, .. } => matches!(staged.nodes()[node as usize].ty, Scalar::Field(_)),
+        Holder::Cells { .. } => true,
+        _ => false,
+    }
+}
+
 fn taken(staged: &Staged, holder: Holder) -> u32 {
     match holder {
         Holder::Value { node, .. } => width(staged.nodes()[node as usize].ty),
@@ -1124,4 +1230,85 @@ fn column_type(storage: Storage) -> ColumnType {
 
 fn since(start: usize, end: usize) -> (u32, u32) {
     (start as u32, (end - start) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bus::Key;
+    use super::*;
+    use crate::eval::Limits;
+
+    const SOURCE: &str = "(defn ^:table f [^u32 x] (+% x 1))\n\
+                          (defcircuit c [^:secret ^u32 x]\n\
+                            (loop [i 0, ^u32 a 1]\n\
+                              (if (< i 2) (recur (inc i) (f (+% a x))) (publish a))))";
+
+    fn assembled() -> Assembly {
+        let mut interp = Interpreter::new(Limits::default()).unwrap();
+        let mut sources = SourceMap::default();
+
+        let file = sources.load("test.hk", SOURCE.as_bytes().to_vec()).unwrap();
+        interp.load(&sources, file).unwrap();
+
+        let assembly = interp.assemble(&sources, "c", &[]).unwrap();
+
+        assert!(assembly.validate(0).is_ok());
+
+        assembly
+    }
+
+    #[test]
+    fn validators_refuse_at_spans() {
+        let mut assembly = assembled();
+
+        let height = assembly.sheets[0].grid.height.height;
+        let at = assembly.sheets[0].bounds.0 as usize;
+        let span = assembly.pins.bounds[at].span;
+
+        assembly.pins.bounds[at].row = height;
+
+        assert_eq!(assembly.validate(0).unwrap_err().span, Some(span));
+
+        let mut assembly = assembled();
+
+        let at = assembly.sheets[0].slots.0 as usize;
+        let span = assembly.pins.sites[at];
+
+        assembly.pins.slots[at].1 = height;
+
+        assert_eq!(assembly.validate(0).unwrap_err().span, Some(span));
+
+        let mut assembly = assembled();
+
+        let at = range(assembly.sheets[0].pins)
+            .find(|&at| {
+                matches!(
+                    assembly.pins.shapes[at].shape,
+                    Settled::Shaped(Shape::Cadence { .. })
+                )
+            })
+            .unwrap();
+
+        let span = assembly.pins.shapes[at].span.or(assembly.sheets[0].defined);
+
+        if let Settled::Shaped(Shape::Cadence { stride, .. }) = &mut assembly.pins.shapes[at].shape
+        {
+            *stride = 0;
+        }
+
+        assert_eq!(assembly.validate(0).unwrap_err().span, span);
+
+        let mut assembly = assembled();
+
+        let at = assembly.sheets[0].buses.0 as usize;
+        let span = assembly.buses.endpoints[at].span;
+        let Key::Column(column) = assembly.buses.keys(&assembly.buses.endpoints[at])[0] else {
+            panic!("call key placed in no column");
+        };
+
+        assembly.buses.endpoints[at].selector = column;
+
+        assert!(span.is_some());
+        assert_eq!(assembly.validate(0).unwrap_err().span, span);
+    }
 }

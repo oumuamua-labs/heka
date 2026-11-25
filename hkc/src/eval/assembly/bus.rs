@@ -7,8 +7,9 @@ use hekate_program::permutation::{EMIT_RANK_LABEL, PermutationCheckSpec, Side, S
 
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::{Layout, Ports};
-use crate::eval::stage::range;
 use crate::eval::term::{Arg, Op};
+use crate::rt::shape::range;
+use crate::source::Span;
 
 use super::{Placed, Sheet, intern, whole};
 
@@ -46,11 +47,35 @@ impl Buses {
                         .iter()
                         .map(|&arg| key(layout, placed, arg));
 
-                    self.push(service(name, "args"), Side::Request, sent, placed, keys)?;
-                    self.push(service(name, "ret"), Side::Request, ret, placed, results)?;
+                    let span = Some(call.span);
+
+                    self.push(
+                        service(name, "args"),
+                        Side::Request,
+                        span,
+                        sent,
+                        placed,
+                        keys,
+                    )?;
+                    self.push(
+                        service(name, "ret"),
+                        Side::Request,
+                        span,
+                        ret,
+                        placed,
+                        results,
+                    )?;
                 }
                 Ports::Pair(port) => {
-                    self.push(service(name, "pair"), Side::Request, port, placed, results)?;
+                    let span = Some(call.span);
+                    self.push(
+                        service(name, "pair"),
+                        Side::Request,
+                        span,
+                        port,
+                        placed,
+                        results,
+                    )?;
                 }
             }
         }
@@ -66,11 +91,32 @@ impl Buses {
                     .filter(|&at| staged.nodes()[at].op == Op::Input)
                     .map(|at| column(layout, placed, at as u32));
 
-                self.push(service(name, "args"), Side::Response, taken, placed, inputs)?;
-                self.push(service(name, "ret"), Side::Response, ret, placed, results)?;
+                self.push(
+                    service(name, "args"),
+                    Side::Response,
+                    None,
+                    taken,
+                    placed,
+                    inputs,
+                )?;
+                self.push(
+                    service(name, "ret"),
+                    Side::Response,
+                    None,
+                    ret,
+                    placed,
+                    results,
+                )?;
             }
             Ports::Pair(port) => {
-                self.push(service(name, "pair"), Side::Response, port, placed, results)?;
+                self.push(
+                    service(name, "pair"),
+                    Side::Response,
+                    None,
+                    port,
+                    placed,
+                    results,
+                )?;
             }
         }
 
@@ -109,6 +155,7 @@ impl Buses {
         &mut self,
         bus: &'static str,
         side: Side,
+        span: Option<Span>,
         selector: Option<u32>,
         placed: &Placed,
         keys: impl Iterator<Item = Result<Key>>,
@@ -125,6 +172,7 @@ impl Buses {
         self.endpoints.push(Endpoint {
             bus,
             side,
+            span,
             selector: placed.gates[selector as usize],
             keys: (start, self.keys.len() as u32 - start),
         });
@@ -139,6 +187,7 @@ impl Buses {
 pub(super) struct Endpoint {
     pub(super) bus: &'static str,
     pub(super) side: Side,
+    pub(super) span: Option<Span>,
     pub(super) selector: u32,
 
     keys: (u32, u32),
