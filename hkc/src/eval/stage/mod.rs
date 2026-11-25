@@ -11,9 +11,9 @@ pub(super) mod text;
 use std::cmp::Reverse;
 use std::fmt;
 use std::mem;
-use std::ops::Range;
 
 use crate::diag::Diagnostic;
+use crate::rt::shape::{Shape, Store, range};
 use crate::source::{SourceMap, Span};
 
 use super::check::{Checked, EffectKind, Protocol};
@@ -22,7 +22,6 @@ use super::term::{Arg, Op, Phase, Scalar, Seed};
 use super::value::{Field, Static, Word};
 use super::{Interpreter, VarId};
 
-use shape::{Shape, Store};
 use slice::Slice;
 
 /// The index of no loop, term, node, constant or column.
@@ -40,7 +39,7 @@ pub struct Staged {
     states: Vec<State>,
     paths: Vec<Path>,
     columns: Vec<Column>,
-    store: Store,
+    store: Store<'static>,
     runs: Vec<(u32, u32)>,
     rows: Vec<u32>,
     calls: Vec<Call>,
@@ -108,6 +107,10 @@ impl Staged {
         &self.effects
     }
 
+    pub(super) fn stores(&self) -> (&Store<'static>, &[(u32, u32)], &[u32]) {
+        (&self.store, &self.runs, &self.rows)
+    }
+
     /// Gives the rows of its loop where witness node `node`
     /// runs, which its checks hold on and its free value
     /// arises on, every row for a node no fixed arm guards.
@@ -128,7 +131,7 @@ impl Staged {
         | Shape::Sparse { values, .. }
         | Shape::Dense(values)) = column.shape;
 
-        range(values).map(move |at| self.store.get(column.ty, at as u32))
+        range(values).map(move |at| self.store.get(column.ty.pack(), at as u32))
     }
 
     /// Reads the value fixed column `column` holds on row
@@ -137,7 +140,7 @@ impl Staged {
         let column = &self.columns[column as usize];
         let stores = (&self.store, self.runs.as_slice(), self.rows.as_slice());
 
-        column.shape.at(column.ty, stores, row)
+        column.shape.at(column.ty.pack(), stores, row)
     }
 
     /// Counts the rows of loop `owner` that `rows` marks over all
@@ -154,7 +157,7 @@ impl Staged {
             (Rows::Marked(column), _) => {
                 let column = &self.columns[column as usize];
 
-                column.shape.ones(&self.store, column.ty, &self.runs)
+                column.shape.ones(&self.store, column.ty.pack(), &self.runs)
             }
         }
     }
@@ -251,6 +254,12 @@ pub(super) struct Column {
     shape: Shape,
 }
 
+impl Column {
+    pub(super) fn shape(self) -> Shape {
+        self.shape
+    }
+}
+
 /// Call of the table `table` on the rows of loop `owner`,
 /// or at table top, whose results are consecutive nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +282,7 @@ pub(super) struct Effect {
     pub(super) selector: Rows,
     pub(super) at: u32,
     pub(super) span: Span,
+    pub(super) ty: Option<u32>,
 }
 
 /// The rows of its loop each path, call or effect runs on.
@@ -442,8 +452,4 @@ pub(crate) fn stage(interp: &mut Interpreter, checked: &Checked) -> Result<Stage
     slice.run(interp)?;
 
     build::build(checked, &plan, &kept, &wants, slice)
-}
-
-pub(super) fn range((start, len): (u32, u32)) -> Range<usize> {
-    start as usize..(start + len) as usize
 }

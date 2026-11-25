@@ -6,6 +6,8 @@ use std::fmt::{self, Write as _};
 use std::ops::Range;
 
 use crate::diag::Diagnostic;
+use crate::rt::field::Tower;
+use crate::rt::shape::{Shape, Store, range};
 use crate::source::{FileId, SourceMap, Span};
 use crate::syntax::forest::{Datum, Forest, Kind};
 use crate::syntax::reader;
@@ -16,11 +18,10 @@ use crate::eval::data;
 use crate::eval::fault;
 use crate::eval::term::{Arg, Op, Phase, Scalar, Seed, SeedKind, TermId};
 use crate::eval::types::uint_name;
-use crate::eval::value::{Field, Repr, Static, Tower, Value, Word};
+use crate::eval::value::{Field, Repr, Static, Value, Word};
 use crate::eval::{Interpreter, VarId};
 
-use super::shape::{Shape, Store};
-use super::{Call, Column, Constant, Effect, Loop, Node, Path, Rows, Staged, State, Table, range};
+use super::{Call, Column, Constant, Effect, Loop, Node, Path, Rows, Staged, State, Table};
 
 const OPS: [Op; 9] = [
     Op::Placeholder,
@@ -113,6 +114,8 @@ impl Text<'_> {
             f.write_char(' ')?;
             write!(f, "{} {} ", effect.selector, effect.at)?;
             self.span(f, effect.span)?;
+            f.write_char(' ')?;
+            optional(f, effect.ty)?;
             f.write_str("]\n")?;
         }
 
@@ -520,7 +523,7 @@ impl<'a> Reading<'a> {
     fn effect(&mut self, form: Datum) -> Result<(), Diagnostic> {
         self.within(form)?;
 
-        let [_, kind, args, owner, selector, at, span] = self.tuple(form)?;
+        let [_, kind, args, owner, selector, at, span, ty] = self.tuple(form)?;
         let word = self.keyword(kind)?;
 
         let kind = EFFECTS
@@ -541,6 +544,10 @@ impl<'a> Reading<'a> {
                 "node of its table or its end",
             )?,
             span: self.span(span)?,
+            ty: match self.forest.kind(ty) {
+                Kind::Nil => None,
+                _ => Some(self.index(ty)?),
+            },
         };
 
         self.staged.effects.push(effect);
@@ -638,17 +645,17 @@ impl<'a> Reading<'a> {
     }
 
     fn values(&mut self, datum: Datum, ty: Scalar, bits: u32) -> Result<(u32, u32), Diagnostic> {
-        let start = self.staged.store.len(ty);
+        let start = self.staged.store.len(ty.pack());
         for &item in self.vector(datum)? {
             let value = self.int(item)?;
             if bits < 128 && value >> bits != 0 {
                 return Err(self.expected(item, "value its type holds"));
             }
 
-            self.staged.store.push(ty, value);
+            self.staged.store.push(ty.pack(), value);
         }
 
-        Ok((start, self.staged.store.len(ty) - start))
+        Ok((start, self.staged.store.len(ty.pack()) - start))
     }
 
     fn constant(&self, datum: Datum) -> Result<Constant, Diagnostic> {
@@ -1112,7 +1119,7 @@ fn stored(
     ty: Scalar,
     (start, len): (u32, u32),
 ) -> fmt::Result {
-    numbers(f, (start..start + len).map(|at| store.get(ty, at)))
+    numbers(f, (start..start + len).map(|at| store.get(ty.pack(), at)))
 }
 
 fn numbers(f: &mut fmt::Formatter<'_>, values: impl Iterator<Item = u128>) -> fmt::Result {

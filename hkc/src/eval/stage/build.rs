@@ -10,11 +10,12 @@ use crate::eval::check::{Checked, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::term::{Arg, Op, Phase, Scalar, TermId};
 use crate::eval::value::{Field, Repr, Static, Value, Word};
+use crate::rt::shape::{Settled, range};
 
-use super::shape::{self, Encoder, Settled};
+use super::shape::{self, Encoder};
 use super::slice::{Context, Request, Slice, Source, Wants};
 use super::{
-    Call, Column, Constant, Effect, Loop, NONE, Node, Path, Plan, Rows, Staged, State, Table, range,
+    Call, Column, Constant, Effect, Loop, NONE, Node, Path, Plan, Rows, Staged, State, Table,
 };
 
 /// What each request of the slice settled into once its loop ended.
@@ -83,7 +84,7 @@ impl Builder<'_> {
             0 => (checked.circuit, Protocol::Args, (0, 0)),
             _ => {
                 let tabled = &checked.tabled[table as usize - 1];
-                let leaves = &checked.args[super::range(tabled.results)];
+                let leaves = &checked.args[crate::rt::shape::range(tabled.results)];
 
                 let results = match leaves.is_empty() {
                     true => (0, 0),
@@ -240,6 +241,7 @@ impl Builder<'_> {
                 selector,
                 at: self.positions[index as usize],
                 span: effect.span,
+                ty: effect.ty,
             });
         }
 
@@ -721,7 +723,11 @@ fn settle(
     ty: Scalar,
     owner: u32,
 ) -> Resolved {
-    let marks = (staged.store.len(ty), staged.runs.len(), staged.rows.len());
+    let marks = (
+        staged.store.len(ty.pack()),
+        staged.runs.len(),
+        staged.rows.len(),
+    );
 
     let shape = match encoder.settle(false, &mut staged.store, &mut staged.runs, &mut staged.rows) {
         Settled::Constant(bits) => {
@@ -749,7 +755,7 @@ fn settle(
             );
 
         if equal {
-            staged.store.truncate(ty, marks.0);
+            staged.store.truncate(ty.pack(), marks.0);
             staged.runs.truncate(marks.1);
             staged.rows.truncate(marks.2);
 

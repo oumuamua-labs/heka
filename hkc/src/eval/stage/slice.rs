@@ -12,12 +12,13 @@ use crate::eval::check::{Arm, Checked, EffectKind, Looped};
 use crate::eval::fault::{Error, Fault, Result, Tag};
 use crate::eval::prim::Entry;
 use crate::eval::term::{Arg, Graph, Op, Phase, Scalar, TermId};
-use crate::eval::types::{self, Type};
+use crate::eval::types;
 use crate::eval::value::{Field, Repr, Value, Word};
+use crate::rt::shape::range;
 use crate::source::Span;
 
 use super::shape::Encoder;
-use super::{NONE, Plan, range};
+use super::{NONE, Plan};
 
 /// What each column of the slice records on each row of its loop.
 #[derive(Clone, Copy)]
@@ -682,12 +683,14 @@ impl<'a> Slice<'a> {
 
                     call(interp, builtin, &scratch, span)
                 }
-                Step::Cast(builtin) => type_of(ty).and_then(|ty| {
-                    scratch.push(ty);
-                    scratch.push(self.operand(args[0]));
+                Step::Cast(builtin) => types::scalar(ty)
+                    .ok_or_else(|| Error::from(Fault::Form("stage", "cast to sized type")))
+                    .and_then(|ty| {
+                        scratch.push(ty);
+                        scratch.push(self.operand(args[0]));
 
-                    call(interp, builtin, &scratch, span)
-                }),
+                        call(interp, builtin, &scratch, span)
+                    }),
                 Step::Slice => {
                     let (leaves, bounds) = args.split_at(args.len() - 2);
 
@@ -1195,14 +1198,6 @@ fn number(value: &Value) -> Result<u128> {
             .unsigned()
             .ok_or_else(|| Fault::Form("stage", "natural number in every index column").into()),
         _ => Err(Fault::Form("stage", "word or field in every fixed column").into()),
-    }
-}
-
-fn type_of(ty: Scalar) -> Result<Value> {
-    match ty {
-        Scalar::Word(width) => Ok(Value(Repr::Type(Type::Uint(width)))),
-        Scalar::Field(tower) => Ok(Value(Repr::Type(Type::Field(tower)))),
-        Scalar::Int(_) => Err(Fault::Form("stage", "cast to sized type").into()),
     }
 }
 

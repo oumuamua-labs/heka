@@ -6,13 +6,14 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+use crate::rt::field::Tower;
 use crate::source::Span;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 
 use super::fault::{Fault, Result, Tag};
 use super::term::{Op, Scalar, Term};
 use super::value::{
-    Field, Kind, Map, Repr, Static, Tower, Value, Word, depth_over, hold, keys_eq, release,
+    Field, Kind, Map, Repr, Static, Value, Word, depth_over, hold, keys_eq, release,
 };
 use super::{Interpreter, Meter, check};
 
@@ -689,6 +690,37 @@ pub(crate) fn array(ty: &Value) -> Option<(&Value, usize)> {
     }
 }
 
+/// Returns the type of a word or field scalar, none for an integer.
+pub(crate) fn scalar(ty: Scalar) -> Option<Value> {
+    match ty {
+        Scalar::Word(width) => Some(Value(Repr::Type(Type::Uint(width)))),
+        Scalar::Field(tower) => Some(Value(Repr::Type(Type::Field(tower)))),
+        Scalar::Int(_) => None,
+    }
+}
+
+/// Returns the type of a value built of terms, sequences and
+/// records, none for an empty sequence or one of mixed items.
+pub(crate) fn of(value: &Value) -> Option<Value> {
+    match &value.0 {
+        Repr::Term(term) => scalar(term.ty),
+        Repr::Vector(seq) | Repr::List(seq) => {
+            let items = seq.items();
+            let element = of(items.first()?)?;
+
+            for item in &items[1..] {
+                if !same(&of(item)?, &element) {
+                    return None;
+                }
+            }
+
+            Value::vector(vec![element, Value::count(items.len())]).ok()
+        }
+        Repr::Record(record) => Some(Value(Repr::Type(Type::Struct(Rc::clone(record.ty()))))),
+        _ => None,
+    }
+}
+
 /// Names the word type of `width` bits as source writes it.
 pub(crate) fn uint_name(width: u8) -> Cow<'static, str> {
     match width {
@@ -1020,5 +1052,15 @@ fn low_wide(width: u32) -> u128 {
     match width {
         128.. => u128::MAX,
         _ => (1u128 << width) - 1,
+    }
+}
+
+fn same(a: &Value, b: &Value) -> bool {
+    match (&a.0, &b.0) {
+        (Repr::Type(a), Repr::Type(b)) => a == b,
+        _ => match (array(a), array(b)) {
+            (Some((x, n)), Some((y, m))) => n == m && same(x, y),
+            _ => false,
+        },
     }
 }

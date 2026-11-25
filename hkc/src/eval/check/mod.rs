@@ -39,9 +39,8 @@ pub struct Checked {
     pub(super) args: Vec<Arg>,
     pub(super) guards: Vec<(TermId, bool)>,
 
-    /// Type and seed of each secret and public parameter in order,
-    /// which the filler coerces the circuit's inputs through.
-    pub(super) params: Vec<(Value, Seed)>,
+    /// Parameters and published values, which staging leaves to assembly.
+    pub(super) signature: Signature,
 }
 
 impl Checked {
@@ -61,6 +60,19 @@ impl Checked {
     pub fn render_terms(&self) -> Terms<'_> {
         Terms { checked: self }
     }
+}
+
+/// Parameters and published values of one circuit,
+/// which assembly lowers and the emitted Rust takes.
+#[derive(Debug, Default)]
+pub(crate) struct Signature {
+    /// Type and seed of each secret and public parameter in order,
+    /// which the filler coerces the circuit's inputs through.
+    pub(crate) params: Vec<(Value, Seed)>,
+
+    /// Type of each published value with a Rust form, which `instance()`
+    /// takes and the `ty` of its `publish` effect indexes.
+    pub(crate) published: Vec<Value>,
 }
 
 /// The loops of a check, shown with the lines and columns of their spans.
@@ -259,6 +271,7 @@ pub(crate) struct Check {
     tabled: Vec<Tabled>,
     sites: Vec<Site>,
     effects: Vec<Effect>,
+    published: Vec<Value>,
     args: Vec<Arg>,
     guards: Vec<(TermId, bool)>,
     looped: Vec<Looped>,
@@ -383,10 +396,16 @@ impl Check {
         (start, self.guards.len() as u32 - start)
     }
 
-    fn effect(&mut self, kind: EffectKind, start: usize, span: Span) {
+    fn effect(&mut self, kind: EffectKind, start: usize, span: Span, ty: Option<Value>) {
         let table = self.open_table();
         let args = (start as u32, (self.args.len() - start) as u32);
         let guards = self.guarded();
+
+        let ty = ty.map(|ty| {
+            self.published.push(ty);
+
+            self.published.len() as u32 - 1
+        });
 
         self.effects.push(Effect {
             kind,
@@ -396,6 +415,7 @@ impl Check {
             guards,
             at: self.graph.len() as u32,
             span,
+            ty,
         });
     }
 
@@ -538,6 +558,7 @@ pub(super) struct Effect {
     pub(super) guards: (u32, u32),
     pub(super) at: u32,
     pub(super) span: Span,
+    pub(super) ty: Option<u32>,
 }
 
 /// What an effect does with the leaves it reads.
@@ -683,6 +704,7 @@ pub(crate) fn start(interp: &mut Interpreter, circuit: VarId) {
         tabled: Vec::new(),
         sites: Vec::new(),
         effects: Vec::new(),
+        published: Vec::new(),
         args: Vec::new(),
         guards: Vec::new(),
         looped: Vec::new(),
@@ -816,7 +838,10 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
         effects: mem::take(&mut check.effects),
         args: mem::take(&mut check.args),
         guards: mem::take(&mut check.guards),
-        params: mem::take(&mut check.params),
+        signature: Signature {
+            params: mem::take(&mut check.params),
+            published: mem::take(&mut check.published),
+        },
     })
 }
 

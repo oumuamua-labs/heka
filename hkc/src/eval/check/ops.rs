@@ -216,7 +216,7 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Re
             Err(Fault::Known(phase).into())
         }
         None => {
-            check.effect(EffectKind::Publish, start, span);
+            check.effect(EffectKind::Publish, start, span, types::of(value));
 
             Ok(value.clone())
         }
@@ -279,7 +279,7 @@ pub(crate) fn sink(interp: &mut Interpreter, term: Term, span: Span) -> Result<(
 
     check.sinks.push(term.id);
     check.args.push(Arg::Term(term.id));
-    check.effect(EffectKind::Assert, start, span);
+    check.effect(EffectKind::Assert, start, span, None);
 
     Ok(())
 }
