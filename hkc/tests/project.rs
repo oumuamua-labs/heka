@@ -510,7 +510,8 @@ fn discover_refuses_roots_out_of_place() {
         (
             "rot = \"hk\"",
             None,
-            "package `bad`: `[package.metadata.heka]`: unknown field `rot`, expected `root`",
+            "package `bad`: `[package.metadata.heka]`: unknown field `rot`, \
+             expected one of `root`, `out`, `instance`",
         ),
     ];
 
@@ -709,5 +710,134 @@ proptest! {
         path in prop::collection::vec((any::<bool>(), prop::array::uniform8(any::<u32>())), 0..=4),
     ) {
         prop_assert_eq!(merkle_root(&leaf, &path), reference_root(&leaf, &path));
+    }
+}
+
+#[test]
+fn discover_reads_instances() {
+    let manifest = package(
+        "app",
+        "\n[package.metadata.heka]\nout = \"gen\"\n\n\
+         [[package.metadata.heka.instance]]\nname = \"fib_10\"\n\
+         circuit = \"examples.fib/fib\"\nstatics = [\"10\"]\n\n\
+         [[package.metadata.heka.instance]]\nname = \"bare\"\ncircuit = \"examples.fib/fib\"\n\n\
+         [workspace]\n",
+    );
+
+    let (_dir, base) = scratch(&[
+        ("app/Cargo.toml", manifest.as_str()),
+        ("app/src/lib.rs", ""),
+    ]);
+
+    lock(&base.join("app/Cargo.toml"));
+
+    let project = Project::discover(&base.join("app/Cargo.toml")).unwrap();
+    let target = project.target().unwrap();
+
+    assert_eq!(target.dir(), base.join("app"));
+    assert_eq!(target.out(), base.join("app/gen"));
+    assert_eq!(target.edition(), "2024");
+
+    let instances: Vec<(&str, &str, &[String])> = target
+        .instances()
+        .iter()
+        .map(|instance| {
+            (
+                instance.name.as_str(),
+                instance.circuit.as_str(),
+                instance.statics.as_slice(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        instances,
+        [
+            ("fib_10", "examples.fib/fib", &[String::from("10")][..]),
+            ("bare", "examples.fib/fib", &[][..]),
+        ]
+    );
+}
+
+#[test]
+fn discover_refuses_bad_instances() {
+    let cases = [
+        (
+            "name = \"Fib\"\ncircuit = \"a/b\"",
+            "package `bad`: instance `Fib` is no lowercase Rust identifier",
+        ),
+        (
+            "name = \"rt\"\ncircuit = \"a/b\"",
+            "package `bad`: instance `rt` is no lowercase Rust identifier",
+        ),
+        (
+            "name = \"type\"\ncircuit = \"a/b\"",
+            "package `bad`: instance `type` is no lowercase Rust identifier",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\n\n\
+             [[package.metadata.heka.instance]]\nname = \"fib\"\ncircuit = \"a/c\"",
+            "package `bad`: instance `fib` is listed twice",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\nseed = 1",
+            "package `bad`: `[package.metadata.heka]`: unknown field `seed`",
+        ),
+    ];
+
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|&(table, expected)| {
+            let manifest = package(
+                "bad",
+                &format!("\n[[package.metadata.heka.instance]]\n{table}\n\n[workspace]\n"),
+            );
+
+            let (_dir, base) = scratch(&[
+                ("bad/Cargo.toml", manifest.as_str()),
+                ("bad/src/lib.rs", ""),
+            ]);
+
+            lock(&base.join("bad/Cargo.toml"));
+
+            let got = Project::discover(&base.join("bad/Cargo.toml"))
+                .unwrap_err()
+                .message;
+
+            (!got.starts_with(expected))
+                .then(|| format!("{table}\n    want: {expected}\n    got:  {got}"))
+        })
+        .collect();
+
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn discover_confines_out() {
+    for out in ["../elsewhere", "/tmp/heka", "", "."] {
+        let manifest = package(
+            "bad",
+            &format!(
+                "\n[package.metadata.heka]\nout = \"{out}\"\n\n\
+                 [[package.metadata.heka.instance]]\nname = \"fib\"\ncircuit = \"a/b\"\n\n\
+                 [workspace]\n"
+            ),
+        );
+
+        let (_dir, base) = scratch(&[
+            ("bad/Cargo.toml", manifest.as_str()),
+            ("bad/src/lib.rs", ""),
+        ]);
+
+        lock(&base.join("bad/Cargo.toml"));
+
+        let got = Project::discover(&base.join("bad/Cargo.toml"))
+            .unwrap_err()
+            .message;
+
+        assert_eq!(
+            got,
+            format!("package `bad`: `out` {out} names no directory inside the package")
+        );
     }
 }
