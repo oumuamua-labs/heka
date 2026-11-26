@@ -21,14 +21,14 @@ use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
 
-const BLAKE3: &str = include_str!("programs/chiplets/blake3.hk");
-const FIB: &str = include_str!("programs/examples/fib.hk");
-const ITYPE: &str = include_str!("programs/examples/itype.hk");
-const KECCAK: &str = include_str!("programs/bench/keccak.hk");
+const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
+const FIB: &str = include_str!("programs/app/fib.hk");
+const ITYPE: &str = include_str!("programs/lib/itype.hk");
+const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const MERKLE: &str = include_str!("programs/lib/merkle.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
 
-const COMPRESS: &str = "(ns app.b3 (:require [chiplets.blake3 :as b3]))\n\
+const COMPRESS: &str = "(ns app.b3 (:require [lib.blake3 :as b3]))\n\
                         (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
                                               ^:secret ^u32 len ^:secret ^u32 flags]\n\
                           (publish (b3/compress h m t len flags)))";
@@ -40,14 +40,14 @@ const ROOT: &str = "(ns app.root (:require [lib.merkle :as merkle]))\n\
 const PATH: &str = "(ns app.path (:require [lib.merkle :as merkle]))\n\
                     (as (merkle/Path 2) {:bits [1 0] :sibs [[1 1 1 1 1 1 1 1] [2 2 2 2 2 2 2 2]]})";
 
-const PERMUTE: &str = "(ns app.keccak (:require [bench.keccak :as k]))\n\
+const PERMUTE: &str = "(ns app.keccak (:require [lib.keccak :as k]))\n\
                        (defcircuit f [^:secret ^[u64 25] A] (publish (k/keccak-f A)))";
 
-const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [bench.keccak :as k]))\n\
+const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [lib.keccak :as k]))\n\
                     (defcircuit hash [^:secret ^[[u64 17] 2] blocks]\n\
                       (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))";
 
-const ROUND_TRIP: &str = "(ns app.itype (:require [examples.itype :as it]))\n\
+const ROUND_TRIP: &str = "(ns app.itype (:require [lib.itype :as it]))\n\
                           (defcircuit c [^:secret ^u32 w] (assert= (it/encode (it/decode w)) w))";
 
 /// Each reader against the place of the value it reads.
@@ -696,15 +696,18 @@ impl Session {
     }
 
     fn published(&mut self, name: &str, statics: &[&str], inputs: &[&str]) -> Vec<Block128> {
-        let args: Vec<Value> = statics
+        let statics: Vec<Value> = statics
             .iter()
-            .chain(inputs)
-            .map(|text| self.value("arg.hk", text))
+            .map(|text| self.value("static.hk", text))
+            .collect();
+        let inputs: Vec<Value> = inputs
+            .iter()
+            .map(|text| self.value("input.hk", text))
             .collect();
 
         let run = self
             .interp
-            .run(name, &args)
+            .run(name, &statics, &inputs)
             .unwrap_or_else(|_| panic!("run of {name}"));
 
         let mut words = Vec::new();
@@ -873,7 +876,7 @@ fn gf8_spare_bits_forgery() {
 fn arena_tail_bit_forgery() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
-    let assembly = session.assembly("examples.fib/fib", &["10"]);
+    let assembly = session.assembly("app.fib/fib", &["10"]);
     let program = assembly.build::<Block128>(&session.interp).unwrap();
 
     let (instance, mut witness) = assembly
@@ -892,7 +895,7 @@ fn arena_tail_bit_forgery() {
         .map(|violation| (violation.row_idx, violation.label))
         .collect();
 
-    assert_eq!(failed, [(5, Some("tail examples.fib/fib"))]);
+    assert_eq!(failed, [(5, Some("tail app.fib/fib"))]);
 }
 
 #[test]
@@ -992,9 +995,9 @@ fn root_corpus() {
 #[test]
 fn fib_witness() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
-    let publics = session.witnessed("examples.fib/fib", &["10"], &[]);
+    let publics = session.witnessed("app.fib/fib", &["10"], &[]);
 
-    assert_eq!(publics, session.published("examples.fib/fib", &["10"], &[]));
+    assert_eq!(publics, session.published("app.fib/fib", &["10"], &[]));
     assert_eq!(publics, [Block128::from(89u128)]);
 }
 
@@ -1085,7 +1088,7 @@ fn itype_round_trip_witness() {
 #[test]
 fn fib_scribble() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
-    session.scribbled("examples.fib/fib", &["10"], &[]);
+    session.scribbled("app.fib/fib", &["10"], &[]);
 }
 
 #[test]
@@ -1099,7 +1102,7 @@ fn countdown_scribble() {
 
 #[test]
 fn keccak_twin_scribble() {
-    let source = "(ns app.keccak (:require [bench.keccak :as k]))\n\
+    let source = "(ns app.keccak (:require [lib.keccak :as k]))\n\
                   (defcircuit f [^:secret ^[u64 25] A] (publish A) (publish (k/keccak-f A)))";
 
     let mut session = Session::new(&[("keccak.hk", KECCAK), ("test.hk", source)]);
@@ -1111,7 +1114,7 @@ fn keccak_twin_scribble() {
 
 #[test]
 fn blake3_compress_scribble() {
-    let source = "(ns app.b3 (:require [chiplets.blake3 :as b3]))\n\
+    let source = "(ns app.b3 (:require [lib.blake3 :as b3]))\n\
                   (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
                                         ^:secret ^u32 len ^:secret ^u32 flags]\n\
                     (publish h) (publish m) (publish t) (publish len) (publish flags)\n\
@@ -1132,7 +1135,7 @@ fn blake3_compress_scribble() {
 
 #[test]
 fn itype_round_trip_scribble() {
-    let source = "(ns app.itype (:require [examples.itype :as it]))\n\
+    let source = "(ns app.itype (:require [lib.itype :as it]))\n\
                   (defcircuit c [^:secret ^u32 w] (publish w) (assert= (it/encode (it/decode w)) w))";
 
     let mut session = Session::new(&[("itype.hk", ITYPE), ("test.hk", source)]);

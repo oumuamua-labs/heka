@@ -7,18 +7,9 @@ use hkc::syntax::forest::{Datum, Forest, Int, Quote, Radix};
 use proptest::prelude::*;
 
 pub const PROGRAMS: [(&str, &str); 10] = [
-    (
-        "examples/fib.hk",
-        include_str!("../programs/examples/fib.hk"),
-    ),
-    (
-        "examples/itype.hk",
-        include_str!("../programs/examples/itype.hk"),
-    ),
-    (
-        "chiplets/blake3.hk",
-        include_str!("../programs/chiplets/blake3.hk"),
-    ),
+    ("app/fib.hk", include_str!("../programs/app/fib.hk")),
+    ("lib/itype.hk", include_str!("../programs/lib/itype.hk")),
+    ("lib/blake3.hk", include_str!("../programs/lib/blake3.hk")),
     ("lib/merkle.hk", include_str!("../programs/lib/merkle.hk")),
     ("app/claim.hk", include_str!("../programs/app/claim.hk")),
     ("app/sig.hk", include_str!("../programs/app/sig.hk")),
@@ -34,10 +25,7 @@ pub const PROGRAMS: [(&str, &str); 10] = [
         "hekate/pqc/mldsa.hk",
         include_str!("../programs/hekate/pqc/mldsa.hk"),
     ),
-    (
-        "bench/keccak.hk",
-        include_str!("../programs/bench/keccak.hk"),
-    ),
+    ("lib/keccak.hk", include_str!("../programs/lib/keccak.hk")),
 ];
 
 #[derive(Clone, Debug)]

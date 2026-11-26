@@ -6,13 +6,13 @@ use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
 
-const BLAKE3: &str = include_str!("programs/chiplets/blake3.hk");
-const FIB: &str = include_str!("programs/examples/fib.hk");
-const KECCAK: &str = include_str!("programs/bench/keccak.hk");
+const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
+const FIB: &str = include_str!("programs/app/fib.hk");
+const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const MERKLE: &str = include_str!("programs/lib/merkle.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
 
-const COMPRESS: &str = "(ns app.b3 (:require [chiplets.blake3 :as b3]))\n\
+const COMPRESS: &str = "(ns app.b3 (:require [lib.blake3 :as b3]))\n\
                         (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
                                               ^:secret ^u32 len ^:secret ^u32 flags]\n\
                           (publish (b3/compress h m t len flags)))";
@@ -21,10 +21,10 @@ const ROOT: &str = "(ns app.root (:require [lib.merkle :as merkle]))\n\
                     (defcircuit root [^:static depth ^:secret ^[u32 8] leaf ^:secret ^(merkle/Path depth) path]\n\
                       (publish (merkle/root leaf path)))";
 
-const PERMUTE: &str = "(ns app.keccak (:require [bench.keccak :as k]))\n\
+const PERMUTE: &str = "(ns app.keccak (:require [lib.keccak :as k]))\n\
                        (defcircuit f [^:secret ^[u64 25] A] (publish (k/keccak-f A)))";
 
-const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [bench.keccak :as k]))\n\
+const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [lib.keccak :as k]))\n\
                     (defcircuit hash [^:secret ^[[u64 17] 2] blocks]\n\
                       (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))";
 
@@ -95,8 +95,8 @@ fn fib_takes_one_block_of_eleven_rows_in_sixteen() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
     assert_eq!(
-        session.schedule("examples.fib/fib", &["10"]),
-        "[:table examples.fib/fib 11 1 16]\n\
+        session.schedule("app.fib/fib", &["10"]),
+        "[:table app.fib/fib 11 1 16]\n\
          [:loop 0 1 11]\n"
     );
 }
@@ -111,10 +111,10 @@ fn merkle_root_of_depth_two_calls_compress_once_per_level() {
 
     assert_eq!(
         session.schedule("app.root/root", &["2"]),
-        "[:table app.root/root 3 1 4]\n\
+        "[:table app.root/root 3 1 16]\n\
          [:loop 0 1 3]\n\
-         [:call chiplets.blake3/compress 0 0 0 2]\n\
-         [:table chiplets.blake3/compress 8 2 16]\n\
+         [:call lib.blake3/compress 0 0 0 2]\n\
+         [:table lib.blake3/compress 8 2 16]\n\
          [:loop 0 1 8]\n"
     );
 }
@@ -131,8 +131,8 @@ fn merkle_root_of_depth_thirty_two_fills_sixty_four_rows() {
         session.schedule("app.root/root", &["32"]),
         "[:table app.root/root 33 1 64]\n\
          [:loop 0 1 33]\n\
-         [:call chiplets.blake3/compress 0 0 0 32]\n\
-         [:table chiplets.blake3/compress 8 32 256]\n\
+         [:call lib.blake3/compress 0 0 0 32]\n\
+         [:table lib.blake3/compress 8 32 256]\n\
          [:loop 0 1 8]\n"
     );
 }
@@ -143,9 +143,9 @@ fn keccak_twin_pair_call_takes_two_caller_rows_and_two_ranks() {
 
     assert_eq!(
         session.schedule("app.keccak/f", &[]),
-        "[:table app.keccak/f 2 1 2]\n\
-         [:call bench.keccak/keccak-f nil 0 0 2]\n\
-         [:table bench.keccak/keccak-f 25 1 32]\n\
+        "[:table app.keccak/f 2 1 16]\n\
+         [:call lib.keccak/keccak-f nil 0 0 2]\n\
+         [:table lib.keccak/keccak-f 25 1 32]\n\
          [:loop 0 1 25]\n"
     );
 }
@@ -160,10 +160,10 @@ fn sponge_pair_call_takes_two_rows_per_absorbed_block() {
 
     assert_eq!(
         session.schedule("app.sponge/hash", &[]),
-        "[:table app.sponge/hash 6 1 8]\n\
+        "[:table app.sponge/hash 6 1 16]\n\
          [:loop 0 2 6]\n\
-         [:call bench.keccak/keccak-f 0 0 0 4]\n\
-         [:table bench.keccak/keccak-f 25 2 64]\n\
+         [:call lib.keccak/keccak-f 0 0 0 4]\n\
+         [:table lib.keccak/keccak-f 25 2 64]\n\
          [:loop 0 1 25]\n"
     );
 }
@@ -174,9 +174,9 @@ fn blake3_compress_takes_eight_rows_per_call() {
 
     assert_eq!(
         session.schedule("app.b3/compress", &[]),
-        "[:table app.b3/compress 1 1 1]\n\
-         [:call chiplets.blake3/compress nil 0 0 1]\n\
-         [:table chiplets.blake3/compress 8 1 8]\n\
+        "[:table app.b3/compress 1 1 16]\n\
+         [:call lib.blake3/compress nil 0 0 1]\n\
+         [:table lib.blake3/compress 8 1 8]\n\
          [:loop 0 1 8]\n"
     );
 }
@@ -222,7 +222,7 @@ fn two_call_sites_of_one_table_rank_in_call_order() {
             "(defn ^:table f [^u32 x] (+% x 1))\n\
              (defcircuit c [^:secret ^u32 x ^:secret ^u32 y] (publish (f x)) (publish (f y)))"
         ),
-        "[:table user/c 1 1 1]\n\
+        "[:table user/c 1 1 16]\n\
          [:call user/f nil 0 0 1]\n\
          [:call user/f nil 0 1 1]\n\
          [:table user/f 1 2 2]\n"
@@ -237,7 +237,7 @@ fn table_called_from_table_counts_blocks_through_both() {
              (defn ^:table f [^u32 x] (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) (g a)) a)))\n\
              (defcircuit c [^:secret ^u32 x ^:secret ^u32 y] (publish (f x)) (publish (f y)))"
         ),
-        "[:table user/c 1 1 1]\n\
+        "[:table user/c 1 1 16]\n\
          [:call user/f nil 0 0 1]\n\
          [:call user/f nil 0 1 1]\n\
          [:table user/f 4 2 8]\n\
@@ -258,7 +258,7 @@ fn table_whose_only_call_never_runs_gets_no_block() {
                    (recur (inc i) (if (> i 100) (f a) a))\n\
                    (publish a))))"
         ),
-        "[:table user/c 4 1 4]\n\
+        "[:table user/c 4 1 16]\n\
          [:loop 0 1 4]\n\
          [:call user/f 0 0 0 0]\n\
          [:table user/f 1 0 0]\n"
@@ -287,7 +287,7 @@ fn stream_of_computed_vector_waits_for_its_elements() {
                (let [v (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) (+% a 1)) [a a]))]\n\
                  (loop [j 0, ^u32 acc 0] (if (< j 2) (recur (inc j) (+% acc (nth v j))) (publish acc)))))"
         ),
-        "[:table user/c 6 1 8]\n\
+        "[:table user/c 6 1 16]\n\
          [:loop 0 1 4]\n\
          [:loop 3 1 3]\n"
     );
@@ -303,7 +303,7 @@ fn stream_of_pair_results_waits_for_their_row() {
                (let [v (f xs)]\n\
                  (loop [j 0, ^u32 acc 0] (if (< j 2) (recur (inc j) (+% acc (nth v j))) (publish acc)))))"
         ),
-        "[:table user/c 4 1 4]\n\
+        "[:table user/c 4 1 16]\n\
          [:loop 1 1 3]\n\
          [:call user/f nil 0 0 2]\n\
          [:table user/f 2 1 2]\n\
@@ -321,7 +321,7 @@ fn call_on_every_row_of_its_loop_emits_on_each() {
                  (let [b (f a)]\n\
                    (if (< i 3) (recur (inc i) b) (publish b)))))"
         ),
-        "[:table user/c 4 1 4]\n\
+        "[:table user/c 4 1 16]\n\
          [:loop 0 1 4]\n\
          [:call user/f 0 0 0 4]\n\
          [:table user/f 1 4 4]\n"
@@ -345,7 +345,7 @@ fn call_on_sparse_rows_emits_on_each_row_marked() {
     assert!(text.contains(" (sparse [0 2 5] [1 1 1])]\n"), "{text}");
     assert_eq!(
         session.schedule("c", &[]),
-        "[:table user/c 7 1 8]\n\
+        "[:table user/c 7 1 16]\n\
          [:loop 0 1 7]\n\
          [:call user/f 0 0 0 3]\n\
          [:table user/f 1 3 4]\n"
@@ -441,7 +441,7 @@ fn unrolled_loop_rows() {
             "(defcircuit c [^:secret ^u32 x]\n\
                (loop ^{:unroll 2} [i 0, ^u32 a x] (if (< i 4) (recur (inc i) (+% a 1)) (publish a))))"
         ),
-        "[:table user/c 3 1 4]\n\
+        "[:table user/c 3 1 16]\n\
          [:loop 0 1 3]\n"
     );
 

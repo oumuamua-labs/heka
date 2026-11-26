@@ -7,9 +7,9 @@ use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
 
-const BLAKE3: &str = include_str!("programs/chiplets/blake3.hk");
-const FIB: &str = include_str!("programs/examples/fib.hk");
-const KECCAK: &str = include_str!("programs/bench/keccak.hk");
+const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
+const FIB: &str = include_str!("programs/app/fib.hk");
+const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const MERKLE: &str = include_str!("programs/lib/merkle.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
 
@@ -109,7 +109,7 @@ fn blake3_compress() -> Session {
     let mut session = Session::new(&[("blake3.hk", BLAKE3)]);
     session.load(
         "test.hk",
-        "(ns app.b3 (:require [chiplets.blake3 :as b3]))\n\
+        "(ns app.b3 (:require [lib.blake3 :as b3]))\n\
          (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
                                ^:secret ^u32 len ^:secret ^u32 flags]\n\
            (publish (b3/compress h m t len flags)))",
@@ -123,7 +123,7 @@ fn fib_is_one_table_of_witness_words() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
     assert_eq!(
-        session.check("examples.fib/fib", &["10"]),
+        session.check("app.fib/fib", &["10"]),
         "table fib.hk:8:3\n  i integer fixed\n  a u32 witness\n  b u32 witness\n  \
          recur when fib.hk:9:9\n  exit u32\n"
     );
@@ -160,7 +160,7 @@ fn keccak_twin_streams_round_constants() {
     let mut session = Session::new(&[("keccak.hk", KECCAK)]);
     session.load(
         "test.hk",
-        "(ns app.keccak (:require [bench.keccak :as k]))\n\
+        "(ns app.keccak (:require [lib.keccak :as k]))\n\
          (defcircuit f [^:secret ^[u64 25] A] (publish (k/keccak-f A)))",
     );
 
@@ -172,7 +172,7 @@ fn sponge_absorbs_over_heka_permutation() {
     let mut session = Session::new(&[("keccak.hk", KECCAK), ("sponge.hk", SPONGE)]);
     session.load(
         "test.hk",
-        "(ns app.sponge (:require [hekate.sponge :as sponge] [bench.keccak :as k]))\n\
+        "(ns app.sponge (:require [hekate.sponge :as sponge] [lib.keccak :as k]))\n\
          (defcircuit hash [^:secret ^[[u64 17] 2] blocks]\n\
            (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))",
     );

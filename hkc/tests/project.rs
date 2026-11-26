@@ -719,8 +719,8 @@ fn discover_reads_instances() {
         "app",
         "\n[package.metadata.heka]\nout = \"gen\"\n\n\
          [[package.metadata.heka.instance]]\nname = \"fib_10\"\n\
-         circuit = \"examples.fib/fib\"\nstatics = [\"10\"]\n\n\
-         [[package.metadata.heka.instance]]\nname = \"bare\"\ncircuit = \"examples.fib/fib\"\n\n\
+         circuit = \"app.fib/fib\"\nstatics = [\"10\"]\n\n\
+         [[package.metadata.heka.instance]]\nname = \"bare\"\ncircuit = \"app.fib/fib\"\n\n\
          [workspace]\n",
     );
 
@@ -753,8 +753,8 @@ fn discover_reads_instances() {
     assert_eq!(
         instances,
         [
-            ("fib_10", "examples.fib/fib", &[String::from("10")][..]),
-            ("bare", "examples.fib/fib", &[][..]),
+            ("fib_10", "app.fib/fib", &[String::from("10")][..]),
+            ("bare", "app.fib/fib", &[][..]),
         ]
     );
 }

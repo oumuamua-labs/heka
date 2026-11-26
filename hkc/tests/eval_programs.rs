@@ -6,8 +6,8 @@ use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
 use proptest::prelude::*;
 
-const BLAKE3: &str = include_str!("programs/chiplets/blake3.hk");
-const KECCAK: &str = include_str!("programs/bench/keccak.hk");
+const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
+const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 
 const CHUNK_START_END_ROOT: u32 = 11;
 

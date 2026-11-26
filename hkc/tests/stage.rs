@@ -8,13 +8,13 @@ use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
 
-const BLAKE3: &str = include_str!("programs/chiplets/blake3.hk");
-const FIB: &str = include_str!("programs/examples/fib.hk");
-const KECCAK: &str = include_str!("programs/bench/keccak.hk");
+const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
+const FIB: &str = include_str!("programs/app/fib.hk");
+const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const MERKLE: &str = include_str!("programs/lib/merkle.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
 
-const COMPRESS: &str = "(ns app.b3 (:require [chiplets.blake3 :as b3]))\n\
+const COMPRESS: &str = "(ns app.b3 (:require [lib.blake3 :as b3]))\n\
                         (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
                                               ^:secret ^u32 len ^:secret ^u32 flags]\n\
                           (publish (b3/compress h m t len flags)))";
@@ -23,10 +23,10 @@ const ROOT: &str = "(ns app.root (:require [lib.merkle :as merkle]))\n\
                     (defcircuit root [^:static depth ^:secret ^[u32 8] leaf ^:secret ^(merkle/Path depth) path]\n\
                       (publish (merkle/root leaf path)))";
 
-const PERMUTE: &str = "(ns app.keccak (:require [bench.keccak :as k]))\n\
+const PERMUTE: &str = "(ns app.keccak (:require [lib.keccak :as k]))\n\
                        (defcircuit f [^:secret ^[u64 25] A] (publish (k/keccak-f A)))";
 
-const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [bench.keccak :as k]))\n\
+const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [lib.keccak :as k]))\n\
                     (defcircuit hash [^:secret ^[[u64 17] 2] blocks]\n\
                       (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))";
 
@@ -34,13 +34,13 @@ const FIB_STAGED: &str = "[:files [\"fib.hk\"]]\n\
                           [:consts [(as u32 0) (as u32 1)]]\n\
                           [:column bit 0 (cadence 1 10 0 [1])]\n\
                           [:column bit 0 (sparse [10] [1])]\n\
-                          [:table examples.fib/fib :args]\n\
-                          [0 state u32 :witness [] [0 251 252] [:state a [0 251 252]]]\n\
-                          [1 state u32 :witness [] [0 261 262] [:state b [0 261 262]]]\n\
-                          [2 (prim +%) u32 :witness [0 1] [0 305 313] [:state a [0 251 252]]]\n\
-                          [:loop [0 3] nil :every 10 1 [0 234 334] [[0 (c 0)] [1 (c 1)]] \
+                          [:table app.fib/fib :args]\n\
+                          [0 state u32 :witness [] [0 246 247] [:state a [0 246 247]]]\n\
+                          [1 state u32 :witness [] [0 256 257] [:state b [0 256 257]]]\n\
+                          [2 (prim +%) u32 :witness [0 1] [0 300 308] [:state a [0 246 247]]]\n\
+                          [:loop [0 3] nil :every 10 1 [0 229 329] [[0 (c 0)] [1 (c 1)]] \
                           [[(marked 0) [1 2]]] [1]]\n\
-                          [:effect :publish [1] 0 (marked 1) 3 [0 321 332] 0]\n";
+                          [:effect :publish [1] 0 (marked 1) 3 [0 316 327] 0]\n";
 
 const ROUND_CONSTANTS: &str = "[:column u64 0 (dense [1 32898 9223372036854808714 \
                                9223372039002292224 32907 2147483649 9223372039002292353 \
@@ -129,11 +129,7 @@ fn corpus() -> Vec<(Session, &'static str, &'static [&'static str])> {
     hash.load("test.hk", HASH);
 
     vec![
-        (
-            Session::new(&[("fib.hk", FIB)]),
-            "examples.fib/fib",
-            &["10"],
-        ),
+        (Session::new(&[("fib.hk", FIB)]), "app.fib/fib", &["10"]),
         (root, "app.root/root", &["2"]),
         (compress, "app.b3/compress", &[]),
         (permute, "app.keccak/f", &[]),
@@ -152,7 +148,7 @@ fn staged_text(source: &str) -> String {
 fn fib_stages_one_table_of_two_word_states() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
-    assert_eq!(session.stage("examples.fib/fib", &["10"]), FIB_STAGED);
+    assert_eq!(session.stage("app.fib/fib", &["10"]), FIB_STAGED);
 }
 
 #[test]
@@ -233,8 +229,7 @@ fn merkle_root_stages_compress_once_with_one_call_per_level() {
         .collect();
 
     assert_eq!(
-        text.matches("[:table chiplets.blake3/compress :args]")
-            .count(),
+        text.matches("[:table lib.blake3/compress :args]").count(),
         1,
         "{text}"
     );
@@ -535,7 +530,7 @@ fn dense_and_sparse_columns_read_back_to_equal_text() {
 #[test]
 fn staged_text_naming_file_loaded_twice_is_refused() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
-    let text = session.stage("examples.fib/fib", &["10"]);
+    let text = session.stage("app.fib/fib", &["10"]);
 
     session
         .sources
@@ -554,8 +549,8 @@ fn staged_text_naming_file_loaded_twice_is_refused() {
 fn malformed_staged_text_is_refused_where_it_breaks() {
     let cases = [
         (
-            "[0 1] [0 305",
-            "[0 2] [0 305",
+            "[0 1] [0 300",
+            "[0 2] [0 300",
             "8:30: error: expected node of its table read before it",
         ),
         (
@@ -594,8 +589,8 @@ fn malformed_staged_text_is_refused_where_it_breaks() {
             "9:14: error: expected loop of its table read before it",
         ),
         (
-            "3 [0 321 332] 0]",
-            "3 [0 321 332] 0]\n[:results []]\n[:results []]",
+            "3 [0 316 327] 0]",
+            "3 [0 316 327] 0]\n[:results []]\n[:results []]",
             "12:1: error: expected one results record per table",
         ),
     ];

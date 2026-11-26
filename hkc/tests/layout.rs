@@ -9,14 +9,14 @@ use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
 
-const BLAKE3: &str = include_str!("programs/chiplets/blake3.hk");
-const FIB: &str = include_str!("programs/examples/fib.hk");
-const ITYPE: &str = include_str!("programs/examples/itype.hk");
-const KECCAK: &str = include_str!("programs/bench/keccak.hk");
+const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
+const FIB: &str = include_str!("programs/app/fib.hk");
+const ITYPE: &str = include_str!("programs/lib/itype.hk");
+const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const MERKLE: &str = include_str!("programs/lib/merkle.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
 
-const COMPRESS: &str = "(ns app.b3 (:require [chiplets.blake3 :as b3]))\n\
+const COMPRESS: &str = "(ns app.b3 (:require [lib.blake3 :as b3]))\n\
                         (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
                                               ^:secret ^u32 len ^:secret ^u32 flags]\n\
                           (publish (b3/compress h m t len flags)))";
@@ -25,14 +25,14 @@ const ROOT: &str = "(ns app.root (:require [lib.merkle :as merkle]))\n\
                     (defcircuit root [^:static depth ^:secret ^[u32 8] leaf ^:secret ^(merkle/Path depth) path]\n\
                       (publish (merkle/root leaf path)))";
 
-const PERMUTE: &str = "(ns app.keccak (:require [bench.keccak :as k]))\n\
+const PERMUTE: &str = "(ns app.keccak (:require [lib.keccak :as k]))\n\
                        (defcircuit f [^:secret ^[u64 25] A] (publish (k/keccak-f A)))";
 
-const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [bench.keccak :as k]))\n\
+const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [lib.keccak :as k]))\n\
                     (defcircuit hash [^:secret ^[[u64 17] 2] blocks]\n\
                       (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))";
 
-const ROUND_TRIP: &str = "(ns app.itype (:require [examples.itype :as it]))\n\
+const ROUND_TRIP: &str = "(ns app.itype (:require [lib.itype :as it]))\n\
                           (defcircuit c [^:secret ^u32 w] (assert= (it/encode (it/decode w)) w))";
 
 const OVERRIDES: &str = "(defn f [^{:store b64} x] x)\n\
@@ -143,8 +143,8 @@ fn fib_lays_out_in_thirteen_bytes_and_lists_every_column() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
     assert_eq!(
-        session.layout("examples.fib/fib", &["10"]),
-        "[:table examples.fib/fib 13 4 99]\n\
+        session.layout("app.fib/fib", &["10"]),
+        "[:table app.fib/fib 13 4 99]\n\
          [:expand-bits 2 b32 [0 u32 :both] [1 u32 :both]]\n\
          [:expand-bits 1 b32 [2 :cells 31] [:tail 1]]\n\
          [:reuse-pass-through 0 2]\n\
@@ -194,7 +194,7 @@ fn every_corpus_layout_builds_in_hekate_expander() {
     let mut fib = Session::new(&[("fib.hk", FIB)]);
 
     let corpus: [(&mut Session, &str, &[&str], usize); 5] = [
-        (&mut fib, "examples.fib/fib", &["10"], 1),
+        (&mut fib, "app.fib/fib", &["10"], 1),
         (&mut root, "app.root/root", &["2"], 2),
         (&mut compress, "app.b3/compress", &[], 2),
         (&mut permute, "app.keccak/f", &[], 2),
@@ -299,9 +299,10 @@ fn itype_round_trip_commits_only_its_word() {
 
     assert_eq!(
         session.layout("app.itype/c", &[]),
-        "[:table app.itype/c 4 1 33]\n\
+        "[:table app.itype/c 5 2 34]\n\
          [:expand-bits 1 b32 [0 u32 :both]]\n\
-         [:reuse-pass-through 0 1]\n"
+         [:reuse-pass-through 0 1]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
     );
 }
 
@@ -311,9 +312,10 @@ fn published_narrow_word_reads_its_bits_and_takes_packed_column() {
 
     assert_eq!(
         text,
-        "[:table user/c 5 2 33]\n\
+        "[:table user/c 6 3 34]\n\
          [:expand-bits 1 b32 [0 (u 7) :word] [:tail 25]]\n\
-         [:pass-through 1 b8 [0 :packed]]\n"
+         [:pass-through 1 b8 [0 :packed]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
     );
 }
 
@@ -323,9 +325,10 @@ fn overrides_place_values_and_refusals_land_at_their_spans() {
 
     assert_eq!(
         session.layout("wide", &[]),
-        "[:table user/wide 8 1 65]\n\
+        "[:table user/wide 9 2 66]\n\
          [:expand-bits 1 b64 [0 u32 :both :override] [:tail 32]]\n\
-         [:reuse-pass-through 0 1]\n"
+         [:reuse-pass-through 0 1]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
     );
 
     let kept = session.layout("kept", &[]);
@@ -405,7 +408,7 @@ fn pinned_circuit_runs_through_evaluator() {
     let mut session = Session::new(&[("over.hk", OVERRIDES)]);
     let input = session.loaded("input.hk", "(as u32 5)").unwrap();
 
-    assert!(session.interp.run("wide", &[input]).is_ok());
+    assert!(session.interp.run("wide", &[], &[input]).is_ok());
 }
 
 #[test]
@@ -421,9 +424,10 @@ fn field_values_read_through_bits_expand_in_their_tower() {
 
     assert_eq!(
         inverse,
-        "[:table user/c 2 2 9]\n\
+        "[:table user/c 3 3 10]\n\
          [:expand-bits 1 b8 [1 gf8 :bits]]\n\
-         [:pass-through 1 b8 [0 gf8 :word]]\n"
+         [:pass-through 1 b8 [0 gf8 :word]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
     );
     assert!(
         product.contains("[:expand-bits 1 b8 [2 gf8 :bits]]\n"),
@@ -623,14 +627,16 @@ fn values_read_one_way_take_one_entry() {
 
     assert_eq!(
         whole,
-        "[:table user/c 4 1 1]\n\
-         [:pass-through 1 b32 [0 u32 :word]]\n"
+        "[:table user/c 5 2 2]\n\
+         [:pass-through 1 b32 [0 u32 :word]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
     );
     assert_eq!(
         bits,
-        "[:table user/c 12 3 96]\n\
+        "[:table user/c 13 4 97]\n\
          [:expand-bits 2 b32 [0 u32 :bits] [1 u32 :bits]]\n\
-         [:expand-bits 1 b32 [2 :cells 31] [:tail 1]]\n"
+         [:expand-bits 1 b32 [2 :cells 31] [:tail 1]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
     );
 }
 
@@ -857,12 +863,13 @@ fn streamed_only_input_takes_no_column_of_its_own() {
 
     assert_eq!(
         text,
-        "[:table user/c 18 6 101]\n\
+        "[:table user/c 19 7 102]\n\
          [:expand-bits 2 b32 [4 u32 :both] [5 u32 :both]]\n\
          [:expand-bits 1 b32 [6 :cells 31] [:tail 1]]\n\
          [:pass-through 1 b32 [3 u32 :word]]\n\
          [:reuse-pass-through 0 2]\n\
-         [:control-bits 2 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]]]\n"
+         [:control-bits 3 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
+         [:gate [0 :every 0 0]]]\n"
     );
 }
 
@@ -975,9 +982,10 @@ fn product_chain_commits_only_links_its_roots_need() {
 
     assert_eq!(
         text,
-        "[:table user/c 72 9 9]\n\
+        "[:table user/c 73 10 10]\n\
          [:pass-through 9 b64 [0 gf64 :word] [1 gf64 :word] [2 gf64 :word] [3 gf64 :word] \
-         [4 gf64 :word] [5 gf64 :word] [7 gf64 :word] [9 gf64 :word] [10 gf64 :word]]\n"
+         [4 gf64 :word] [5 gf64 :word] [7 gf64 :word] [9 gf64 :word] [10 gf64 :word]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
     );
 }
 
