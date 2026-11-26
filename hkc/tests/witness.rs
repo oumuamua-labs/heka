@@ -1590,3 +1590,29 @@ fn check_gate_forgery() {
         &config(),
     );
 }
+
+#[test]
+fn cut_corpus() {
+    let source = "(defn- shared [a b c d e f g h] (+ (+ (* a b) (* c d)) (+ (* e f) (* g h))))\n\
+                  (defcircuit ^{:budget {:terms-per-cell 1}} c\n\
+                    [^:secret ^gf64 a ^:secret ^gf64 b ^:secret ^gf64 c ^:secret ^gf64 d\n\
+                     ^:secret ^gf64 e ^:secret ^gf64 f ^:secret ^gf64 g ^:secret ^gf64 h]\n\
+                    (let [s (shared a b c d e f g h)] (publish (* s a)) (publish (* s b)) (publish (* s c))))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+    let layout = session.interp.layout("c", &[]).unwrap();
+
+    // Eight inputs, the cut sum s and the three published products
+    let cut = Expansion::PassThrough {
+        count: 12,
+        storage: Storage::B64,
+    };
+
+    assert!(layout.expansions(0).unwrap().contains(&cut));
+
+    // The first eight primes, every product of them nonzero
+    let inputs = [2, 3, 5, 7, 11, 13, 17, 19].map(|value| format!("(as gf64 {value})"));
+    let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+
+    corpus(source, &inputs);
+}
