@@ -181,6 +181,129 @@ impl<'a, F: TowerField> Trace for Build<'a, F> {
     }
 }
 
+/// Size of one expression in the sum of products the prover
+/// distributes it into, its linear part one term.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Terms {
+    degree: u32,
+    linear: bool,
+    products: u32,
+}
+
+impl Terms {
+    /// Column or committed cell, one linear term.
+    pub const CELL: Self = Self {
+        degree: 1,
+        linear: true,
+        products: 0,
+    };
+
+    /// Constant, which joins the linear part.
+    pub const CONSTANT: Self = Self {
+        degree: 0,
+        linear: true,
+        products: 0,
+    };
+
+    /// Counts the terms, each product and the linear part.
+    pub fn count(self) -> u32 {
+        self.products.saturating_add(u32::from(self.linear))
+    }
+
+    /// Gives the form of `self + other`.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            degree: self.degree.max(other.degree),
+            linear: self.linear || other.linear,
+            products: self.products.saturating_add(other.products),
+        }
+    }
+
+    /// Gives the form of `self · other`, every
+    /// term of one times every term of the other.
+    pub fn times(self, other: Self) -> Self {
+        match (self.degree, other.degree) {
+            (0, _) => other,
+            (_, 0) => self,
+            _ => {
+                let across = |linear: bool, products: u32| match linear {
+                    true => products,
+                    false => 0,
+                };
+
+                let products = u32::from(self.linear && other.linear)
+                    .saturating_add(across(self.linear, other.products))
+                    .saturating_add(across(other.linear, self.products))
+                    .saturating_add(self.products.saturating_mul(other.products));
+
+                Self {
+                    degree: self.degree.saturating_add(other.degree),
+                    linear: false,
+                    products,
+                }
+            }
+        }
+    }
+
+    /// Bounds `self` and `other` from above, part by part.
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            degree: self.degree.max(other.degree),
+            linear: self.linear || other.linear,
+            products: self.products.max(other.products),
+        }
+    }
+}
+
+/// Backend that counts the terms of every expression an entry
+/// builds and writes no constraint, the cost layout cuts by.
+pub struct TermCount;
+
+impl Backend for TermCount {
+    type Expr = Terms;
+
+    fn constant(&mut self, _: u128) -> Terms {
+        Terms::CONSTANT
+    }
+
+    fn add(&mut self, x: Terms, y: Terms) -> Terms {
+        x.plus(y)
+    }
+
+    fn mul(&mut self, x: Terms, y: Terms) -> Terms {
+        x.times(y)
+    }
+
+    fn scale(&mut self, _: u128, x: Terms) -> Terms {
+        x
+    }
+
+    fn sum(&mut self, terms: &[Terms]) -> Terms {
+        terms
+            .iter()
+            .fold(Terms::default(), |sum, &term| sum.plus(term))
+    }
+
+    fn carry_out(&mut self, x: Terms, y: Terms, carry: Option<Terms>) -> Terms {
+        match carry {
+            Some(c) => x.plus(c).times(y.plus(c)).plus(c),
+            None => x.times(y),
+        }
+    }
+
+    fn borrow_out(&mut self, x: Terms, y: Terms, borrow: Option<Terms>) -> Terms {
+        let flipped = Terms::CONSTANT.plus(x);
+        match borrow {
+            Some(w) => flipped.plus(w).times(y.plus(w)).plus(w),
+            None => flipped.times(y),
+        }
+    }
+
+    fn schoolbook_mul(&mut self, _: &[Terms], _: &[Terms], _: &[Terms], _: Schoolbook<'_, Terms>) {}
+
+    fn constrain(&mut self, _: &'static str, _: Terms) {}
+}
+
 /// Which faces of one value its readers take. The word face is the
 /// value as one field element, the bit face its bits, one cell each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
