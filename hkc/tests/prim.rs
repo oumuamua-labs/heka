@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod terms;
+
 use std::collections::BTreeSet;
 
 use hekate_core::trace::{ColumnType, TraceBuilder};
@@ -14,7 +16,8 @@ use hekate_program::constraint::{ConstraintAst, ConstraintExpr, ExprId};
 use hekate_program::{ProgramInstance, ProgramWitness};
 use hekate_scribble::{MutationKind, ScribbleConfig, assert_all_caught};
 use hkc::eval::prim::{
-    Backend, Build, Entry, Faces, Gating, Input, Need, Out, Refusal, Roots, Schoolbook, entry,
+    Backend, Build, Entry, Faces, Gating, Input, Need, Out, Refusal, Roots, Schoolbook, TermCount,
+    Terms, entry,
 };
 use hkc::eval::term::{Op, Scalar};
 use hkc::eval::{Interpreter, Limits};
@@ -22,6 +25,7 @@ use hkc::rt::divide;
 use hkc::rt::field::Tower;
 use hkc::rt::kernel::{Cell, Operand};
 use hkc::source::{FileId, SourceMap};
+use terms::measure;
 
 type F = Block256;
 
@@ -797,6 +801,172 @@ fn gated(ast: &ConstraintAst<F>, gate: usize) -> u32 {
         .unwrap_or(0)
 }
 
+fn sweep(session: &mut Session, rng: &mut Rng, mut check: impl FnMut(&Case)) {
+    for width in [1u8, 2, 3, 8, 32, 64] {
+        let ty = Scalar::Word(width);
+        let bits = u32::from(width);
+
+        for name in WORD_BINARY {
+            check(&session.binary(name, ty, rng.value(bits), rng.value(bits)));
+        }
+
+        for name in ["-%", "-", "not"] {
+            check(&session.unary(name, ty, rng.value(bits)));
+        }
+
+        for name in AMOUNTS {
+            check(&session.amount(name, ty, rng.value(bits), 1));
+        }
+
+        check(&session.bit(ty, rng.value(bits), 0));
+        check(&session.widen(ty, Scalar::Word(64), rng.value(bits)));
+        check(&session.select(ty, 1, rng.value(bits), rng.value(bits)));
+    }
+
+    for tower in TOWERS {
+        let ty = Scalar::Field(tower);
+        let bits = tower.bits();
+
+        for name in FIELD_BINARY {
+            check(&session.binary(name, ty, rng.value(bits), rng.value(bits)));
+        }
+
+        check(&session.unary("inv", ty, rng.value(bits)));
+        check(&session.select(ty, 0, rng.value(bits), rng.value(bits)));
+    }
+}
+
+fn terms(case: &Case) {
+    let entry = case.entry;
+    let need = entry.gives();
+
+    let cs = ConstraintSystem::<F>::new();
+
+    let mut next = 0;
+
+    let shape = Terms::CELL.times(Terms::CELL).plus(Terms::CELL);
+
+    let mut bits = Vec::new();
+    let mut words = Vec::new();
+    let mut counts = Vec::new();
+
+    for draw in &case.draws {
+        let width = usize::from(draw.width);
+        match draw.constant {
+            true => {
+                bits.push(vec![cs.constant(F::from(0u128)); width]);
+                words.push(cs.constant(F::from(0u128)));
+                counts.push((Terms::CONSTANT, vec![Terms::CONSTANT; width]));
+            }
+            false => {
+                bits.push((0..width).map(|_| product_plus(&cs, &mut next)).collect());
+                words.push(product_plus(&cs, &mut next));
+                counts.push((shape, vec![shape; width]));
+            }
+        }
+    }
+
+    let cells: usize = entry
+        .kernel()
+        .cells()
+        .map(|cell| match cell {
+            Cell::Bits(width) => usize::from(width),
+            Cell::Field(_) => 1,
+        })
+        .sum();
+
+    let exprs: Vec<Expr<'_, F>> = (next..next + cells).map(|at| cs.col(at)).collect();
+
+    let faces: Vec<Faces<'_, Expr<'_, F>>> = bits
+        .iter()
+        .zip(&words)
+        .enumerate()
+        .map(|(at, (bits, &word))| {
+            let read = entry.reads(at, need);
+
+            Faces {
+                word: read.word.then_some(word),
+                bits: match read.bits {
+                    true => bits.as_slice(),
+                    false => &[],
+                },
+            }
+        })
+        .collect();
+
+    let counted: Vec<Faces<'_, Terms>> = counts
+        .iter()
+        .enumerate()
+        .map(|(at, (word, bits))| {
+            let read = entry.reads(at, need);
+
+            Faces {
+                word: read.word.then_some(*word),
+                bits: match read.bits {
+                    true => bits.as_slice(),
+                    false => &[],
+                },
+            }
+        })
+        .collect();
+
+    let mut out = Out::default();
+    let roots = Roots {
+        label: "prim",
+        gate: Gating::Always,
+    };
+
+    entry
+        .constrain(
+            &mut Quiet(Build::new(&cs)),
+            roots,
+            &faces,
+            &exprs,
+            need,
+            &mut out,
+        )
+        .unwrap();
+
+    if let Some(word) = out.word {
+        cs.constrain(word);
+    }
+
+    for &bit in &out.bits {
+        cs.constrain(bit);
+    }
+
+    let mut tallied = Out::default();
+    let roots = Roots {
+        label: "prim",
+        gate: Gating::Always,
+    };
+
+    entry
+        .constrain(
+            &mut TermCount,
+            roots,
+            &counted,
+            &vec![Terms::CELL; cells],
+            need,
+            &mut tallied,
+        )
+        .unwrap();
+
+    let declared: Vec<Terms> = tallied
+        .word
+        .into_iter()
+        .chain(tallied.bits.iter().copied())
+        .collect();
+
+    assert_eq!(measure(&cs.build()), declared, "{entry:?}");
+}
+
+fn product_plus<'a>(cs: &'a ConstraintSystem<F>, next: &mut usize) -> Expr<'a, F> {
+    *next += 3;
+
+    cs.col(*next - 3) * cs.col(*next - 2) + cs.col(*next - 1)
+}
+
 fn rows(rng: &mut Rng, bits: u32, mut draw: impl FnMut(&mut Rng, u32) -> Case) -> Vec<Case> {
     (0..16)
         .map(|_| {
@@ -1377,38 +1547,7 @@ fn declared_degrees_match_constraints_and_results() {
     let mut session = Session::new();
     let mut rng = Rng(4);
 
-    for width in [1u8, 2, 3, 8, 32, 64] {
-        let ty = Scalar::Word(width);
-        let bits = u32::from(width);
-
-        for name in WORD_BINARY {
-            degrees(&session.binary(name, ty, rng.value(bits), rng.value(bits)));
-        }
-
-        for name in ["-%", "-", "not"] {
-            degrees(&session.unary(name, ty, rng.value(bits)));
-        }
-
-        for name in AMOUNTS {
-            degrees(&session.amount(name, ty, rng.value(bits), 1));
-        }
-
-        degrees(&session.bit(ty, rng.value(bits), 0));
-        degrees(&session.widen(ty, Scalar::Word(64), rng.value(bits)));
-        degrees(&session.select(ty, 1, rng.value(bits), rng.value(bits)));
-    }
-
-    for tower in TOWERS {
-        let ty = Scalar::Field(tower);
-        let bits = tower.bits();
-
-        for name in FIELD_BINARY {
-            degrees(&session.binary(name, ty, rng.value(bits), rng.value(bits)));
-        }
-
-        degrees(&session.unary("inv", ty, rng.value(bits)));
-        degrees(&session.select(ty, 0, rng.value(bits), rng.value(bits)));
-    }
+    sweep(&mut session, &mut rng, degrees);
 }
 
 #[test]
@@ -1819,4 +1958,28 @@ fn never_gate_drops_checks() {
     let inverse = session.unary("inv", gf8, 0);
 
     assert!(!holds_never(&inverse, Some(1)), "{:?}", inverse.entry);
+}
+
+#[test]
+fn declared_terms_match() {
+    let mut session = Session::new();
+    let mut rng = Rng(4);
+
+    sweep(&mut session, &mut rng, terms);
+}
+
+#[test]
+fn products_distribute_into_terms() {
+    let sum = Terms::CELL.times(Terms::CELL).plus(Terms::CELL);
+
+    // (xy + z)(uv + w) spreads to xyuv + xyw + zuv + zw
+    assert_eq!(sum.times(sum).count(), 4);
+
+    // (1 + x)·y stays one product of two linear factors
+    assert_eq!(
+        Terms::CONSTANT.plus(Terms::CELL).times(Terms::CELL).count(),
+        1
+    );
+
+    assert_eq!(Terms::CONSTANT.times(sum), sum);
 }
