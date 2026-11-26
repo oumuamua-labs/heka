@@ -63,4 +63,9 @@ name = "checked"
 circuit = "app.itype/checked"
 vectors = [["5308563", "{:op 19 :rd 1 :funct3 0 :rs1 2 :imm 5}"]]
 
+[[package.metadata.heka.instance]]
+name = "chain"
+circuit = "app.matrix/chain"
+statics = ["7", "3"]
+
 [workspace]

@@ -1,0 +1,27 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.matrix)
+
+(def ZERO (as gf128 0))
+
+(defn product [x y]
+  (let [n (count x)]
+    (mapv (fn [i]
+            (mapv (fn [j] (reduce (fn [sum k] (+ sum (* ((x i) k) ((y k) j)))) ZERO (range n)))
+                  (range n)))
+          (range n))))
+
+(defn twist [n]
+  (mapv (fn [i] (mapv (fn [j] (as gf128 (+ 1 (* n i) j))) (range n))) (range n)))
+
+(defn chained [n m a b]
+  (let [g (twist n)]
+    (loop [i 0, ^[[gf128 n] n] x a]
+      (if (< i m)
+        (recur (inc i) (product (product x b) g))
+        (publish x)))))
+
+(defcircuit chain [^:static n ^:static m ^:secret ^[[gf128 n] n] a ^:secret ^[[gf128 n] n] b]
+  (chained n m a b))

@@ -55,3 +55,9 @@ name = "checked"
 circuit = "app.itype/checked"
 statics = []
 program-id = "d34bc803cca257dd49b9d1f655d794579ed2d9cf7c8495c05fcaad8593482da5"
+
+[[instance]]
+name = "chain"
+circuit = "app.matrix/chain"
+statics = ["7", "3"]
+program-id = "53b6f939cd3e086882afe6d583c57b5645e17a65d112de093972a954f16aa06a"
