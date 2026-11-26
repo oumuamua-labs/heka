@@ -6,7 +6,7 @@ hasher = "hekate_crypto::blake3::Blake3Hasher"
 name = "fib"
 circuit = "app.fib/fib"
 statics = ["10"]
-program-id = "2b95e370da55bf3a9a10e74992be03d9c2ae652faaadd7db307a8f4b978e47ba"
+program-id = "8b1e6edb1bd3eea6f1c38a990ea4d3f467d43e13f8a95a4a752e278937d6f526"
 
 [[instance]]
 name = "compress"
@@ -24,13 +24,13 @@ program-id = "942b7b9e3e8d9a1fb26903455678a1df24fd216cfd3322442c9356c1f80ca273"
 name = "permute"
 circuit = "app.keccak/f"
 statics = []
-program-id = "8e65d5970251f2f6db8c6aa6ac3852c6a593140e56d2500e01028d50b36387ef"
+program-id = "7cead28ccc1e0eb0a2717f7bc724ec445fe002d9053914ad8c2445042983495c"
 
 [[instance]]
 name = "hash"
 circuit = "app.sponge/hash"
 statics = []
-program-id = "f0da6662d02fac251b2504e6c9eb8c40388f217f620a79a0ed3775c0d24bc091"
+program-id = "2e2321281b51af94573412ea37299249a53d995a11287f0ca8887267d8cba85f"
 
 [[instance]]
 name = "round_trip"

@@ -413,8 +413,8 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
     })
 }
 
-/// Writes one table's roots into a scratch builder and lowers
-/// its arena to the constraints `rt::ast::replay` builds.
+/// Writes one table's roots into a scratch builder and lowers the
+/// nodes they reach to the constraints `rt::ast::replay` builds.
 pub(super) fn constraints(assembly: &Assembly, table: usize) -> Result<ast::Constraints<'static>> {
     let cs = ConstraintSystem::<Block128>::new();
 
@@ -423,11 +423,39 @@ pub(super) fn constraints(assembly: &Assembly, table: usize) -> Result<ast::Cons
     let built = cs.build();
     let count = built.arena.len();
 
-    let mut nodes = Vec::with_capacity(count);
+    let mut live = vec![false; count];
+    for root in &built.roots {
+        live[root.0 as usize] = true;
+    }
+
+    for at in (0..count).rev() {
+        if !live[at] {
+            continue;
+        }
+
+        match built.arena.get(ExprId(at as u32)) {
+            ConstraintExpr::Add(x, y) | ConstraintExpr::Mul(x, y) => {
+                live[x.0 as usize] = true;
+                live[y.0 as usize] = true;
+            }
+            ConstraintExpr::Scale(_, x) => live[x.0 as usize] = true,
+            ConstraintExpr::Sum(parts) => {
+                for part in parts {
+                    live[part.0 as usize] = true;
+                }
+            }
+            ConstraintExpr::Cell(_) | ConstraintExpr::Const(_) => {}
+        }
+    }
+
+    let survivors = live.iter().filter(|live| **live).count();
+
+    let mut index = vec![u32::MAX; count];
+    let mut nodes = Vec::with_capacity(survivors);
     let mut terms = Vec::new();
     let mut values = Vec::new();
 
-    for at in 0..count {
+    for at in (0..count).filter(|&at| live[at]) {
         let node = match built.arena.get(ExprId(at as u32)) {
             ConstraintExpr::Cell(cell) if cell.next_row => ast::Node::Next(cell.col_idx as u32),
             ConstraintExpr::Cell(cell) => ast::Node::Col(cell.col_idx as u32),
@@ -436,21 +464,23 @@ pub(super) fn constraints(assembly: &Assembly, table: usize) -> Result<ast::Cons
 
                 ast::Node::Constant(values.len() as u32 - 1)
             }
-            ConstraintExpr::Add(x, y) => ast::Node::Add(x.0, y.0),
-            ConstraintExpr::Mul(x, y) => ast::Node::Mul(x.0, y.0),
+            ConstraintExpr::Add(x, y) => ast::Node::Add(index[x.0 as usize], index[y.0 as usize]),
+            ConstraintExpr::Mul(x, y) => ast::Node::Mul(index[x.0 as usize], index[y.0 as usize]),
             ConstraintExpr::Scale(scale, x) => {
                 values.push(scale.0);
 
-                ast::Node::Scale(values.len() as u32 - 1, x.0)
+                ast::Node::Scale(values.len() as u32 - 1, index[x.0 as usize])
             }
             ConstraintExpr::Sum(parts) => {
                 let start = terms.len() as u32;
 
-                terms.extend(parts.iter().map(|part| part.0));
+                terms.extend(parts.iter().map(|part| index[part.0 as usize]));
 
                 ast::Node::Sum(start, parts.len() as u32)
             }
         };
+
+        index[at] = nodes.len() as u32;
 
         nodes.push(node);
     }
@@ -459,7 +489,7 @@ pub(super) fn constraints(assembly: &Assembly, table: usize) -> Result<ast::Cons
         .roots
         .iter()
         .zip(&built.labels)
-        .map(|(root, &label)| (root.0, label))
+        .map(|(root, &label)| (index[root.0 as usize], label))
         .collect();
 
     Ok(ast::Constraints {
