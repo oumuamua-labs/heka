@@ -2,17 +2,23 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod terms;
+
 use hekate_core::trace::ColumnType;
+use hekate_math::Block128;
+use hekate_program::Air;
 use hekate_program::expander::VirtualExpander;
 use hkc::eval::layout::{Expansion, Storage};
 use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
+use terms::measure;
 
 const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
 const FIB: &str = include_str!("programs/app/fib.hk");
 const ITYPE: &str = include_str!("programs/lib/itype.hk");
 const KECCAK: &str = include_str!("programs/lib/keccak.hk");
+const MATRIX: &str = include_str!("programs/app/matrix.hk");
 const MERKLE: &str = include_str!("programs/lib/merkle.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
 
@@ -43,6 +49,28 @@ const OVERRIDES: &str = "(defn f [^{:store b64} x] x)\n\
                          (defcircuit faces [^:secret ^{:views #{:word}} ^u32 x] (publish (bit x 3)))\n\
                          (defcircuit plain [^:secret ^u64 y] (publish (f y)))\n\
                          (defcircuit order [^:secret ^{:views #{:bits :word} :store b8} ^u32 x] (publish x))";
+
+const SHARED: &str = "(defn- shared [a b c d e f g h] (+ (+ (* a b) (* c d)) (+ (* e f) (* g h))))\n\
+                      (defcircuit ^{:budget {:terms-per-cell 1}} taken\n\
+                        [^:secret ^gf64 a ^:secret ^gf64 b ^:secret ^gf64 c ^:secret ^gf64 d\n\
+                         ^:secret ^gf64 e ^:secret ^gf64 f ^:secret ^gf64 g ^:secret ^gf64 h]\n\
+                        (let [s (shared a b c d e f g h)] (publish (* s a)) (publish (* s b)) (publish (* s c))))\n\
+                      (defcircuit ^{:budget {:terms-per-cell 4}} kept\n\
+                        [^:secret ^gf64 a ^:secret ^gf64 b ^:secret ^gf64 c ^:secret ^gf64 d\n\
+                         ^:secret ^gf64 e ^:secret ^gf64 f ^:secret ^gf64 g ^:secret ^gf64 h]\n\
+                        (let [s (shared a b c d e f g h)] (publish (* s a)) (publish (* s b)) (publish (* s c))))\n\
+                      (defcircuit ^{:budget {:bytes-per-row 96 :terms-per-cell 1}} wide\n\
+                        [^:secret ^gf64 a ^:secret ^gf64 b ^:secret ^gf64 c ^:secret ^gf64 d\n\
+                         ^:secret ^gf64 e ^:secret ^gf64 f ^:secret ^gf64 g ^:secret ^gf64 h]\n\
+                        (let [s (shared a b c d e f g h)] (publish (* s a)) (publish (* s b)) (publish (* s c))))";
+
+const CHAINS: &str = "(ns test.chains (:require [app.matrix :as matrix]))\n\
+                      (defcircuit ^{:budget {:terms-per-cell 1}} taken\n\
+                        [^:static n ^:static m ^:secret ^[[gf128 n] n] a ^:secret ^[[gf128 n] n] b]\n\
+                        (matrix/chained n m a b))\n\
+                      (defcircuit ^{:budget {:terms-per-cell 1000000}} none\n\
+                        [^:static n ^:static m ^:secret ^[[gf128 n] n] a ^:secret ^[[gf128 n] n] b]\n\
+                        (matrix/chained n m a b))";
 
 struct Session {
     sources: SourceMap,
@@ -99,6 +127,25 @@ impl Session {
         (0..tables)
             .map(|table| expander(layout.expansions(table).unwrap()))
             .collect()
+    }
+
+    fn terms(&mut self, name: &str, statics: &[&str]) -> u64 {
+        let statics: Vec<Value> = statics
+            .iter()
+            .map(|text| self.loaded("static.hk", text).unwrap())
+            .collect();
+
+        let assembly = self
+            .interp
+            .assemble(&self.sources, name, &statics)
+            .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
+
+        let program = assembly.build::<Block128>(&self.interp).unwrap();
+
+        measure(&program.constraint_ast())
+            .iter()
+            .map(|form| u64::from(form.count()))
+            .sum()
     }
 }
 
@@ -1030,19 +1077,28 @@ fn budget_forms_refused_at_their_spans() {
     let refusals = [
         (
             "(defcircuit ^{:budget {:bytes-per-row 0}} c [] (publish 1))",
-            "test.hk:1:39: error: `:budget` expects `{:bytes-per-row count}`, count 1 or more",
+            "test.hk:1:39: error: `:budget` expects `{:bytes-per-row count :terms-per-cell \
+             count}`, either key or both, count 1 or more",
+        ),
+        (
+            "(defcircuit ^{:budget {:terms-per-cell 0}} c [] (publish 1))",
+            "test.hk:1:40: error: `:budget` expects `{:bytes-per-row count :terms-per-cell \
+             count}`, either key or both, count 1 or more",
         ),
         (
             "(defcircuit ^{:budget {:rows 5}} c [] (publish 1))",
-            "test.hk:1:24: error: `:budget` expects `{:bytes-per-row count}`, count 1 or more",
+            "test.hk:1:24: error: `:budget` expects `{:bytes-per-row count :terms-per-cell \
+             count}`, either key or both, count 1 or more",
         ),
         (
             "(defcircuit ^{:budget 5} c [] (publish 1))",
-            "test.hk:1:23: error: `:budget` expects `{:bytes-per-row count}`, count 1 or more",
+            "test.hk:1:23: error: `:budget` expects `{:bytes-per-row count :terms-per-cell \
+             count}`, either key or both, count 1 or more",
         ),
         (
             "(defcircuit ^:budget c [] (publish 1))",
-            "test.hk:1:14: error: `:budget` expects `{:bytes-per-row count}`, count 1 or more",
+            "test.hk:1:14: error: `:budget` expects `{:bytes-per-row count :terms-per-cell \
+             count}`, either key or both, count 1 or more",
         ),
         (
             "(defn ^{:budget {:bytes-per-row 5}} f [x] x)",
@@ -1060,4 +1116,96 @@ fn budget_forms_refused_at_their_spans() {
 
         assert!(refused.starts_with(refusal), "{refused}");
     }
+}
+
+#[test]
+fn shared_products_cut() {
+    let mut session = Session::new(&[("test.hk", SHARED)]);
+
+    // s at node 14 sums four products, and three multiplies read it: its cut
+    // saves 3·4 - (4 + 1) - 3 = 4 terms, past a cell worth 1 and not past 4.
+    assert_eq!(
+        session.layout("taken", &[]),
+        "[:table user/taken 97 13 13]\n\
+         [:pass-through 12 b64 [0 gf64 :word] [1 gf64 :word] [2 gf64 :word] [3 gf64 :word] \
+         [4 gf64 :word] [5 gf64 :word] [6 gf64 :word] [7 gf64 :word] [14 gf64 :word] \
+         [15 gf64 :word] [16 gf64 :word] [17 gf64 :word]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
+    );
+    assert_eq!(
+        session.layout("kept", &[]),
+        "[:table user/kept 89 12 12]\n\
+         [:pass-through 11 b64 [0 gf64 :word] [1 gf64 :word] [2 gf64 :word] [3 gf64 :word] \
+         [4 gf64 :word] [5 gf64 :word] [6 gf64 :word] [7 gf64 :word] [15 gf64 :word] \
+         [16 gf64 :word] [17 gf64 :word]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
+    );
+}
+
+#[test]
+fn linear_shares_fold() {
+    let text = laid_out(
+        "(defcircuit ^{:budget {:terms-per-cell 1}} c\n\
+           [^:secret ^gf64 a ^:secret ^gf64 b ^:secret ^gf64 c ^:secret ^gf64 d]\n\
+           (let [s (+ (+ a b) (+ c d))]\n\
+             (publish (* s a)) (publish (* s b)) (publish (* s c)) (publish (* s d))))",
+        "c",
+    );
+
+    // Inputs 0 to 3 and the four published products 7 to 10, with
+    // the linear sum s at node 6 left folded into its four readers.
+    assert_eq!(
+        text,
+        "[:table user/c 65 9 9]\n\
+         [:pass-through 8 b64 [0 gf64 :word] [1 gf64 :word] [2 gf64 :word] [3 gf64 :word] \
+         [7 gf64 :word] [8 gf64 :word] [9 gf64 :word] [10 gf64 :word]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
+    );
+}
+
+#[test]
+fn budget_names_cuts() {
+    let mut session = Session::new(&[("test.hk", SHARED)]);
+
+    assert_eq!(
+        session.layout("wide", &[]),
+        "test.hk:10:15: error: table takes 97 bytes per row, past its `:budget` of 96, \
+         with cuts in 1 of its values, fewer under a higher `:terms-per-cell`\n"
+    );
+}
+
+#[test]
+fn chain_terms() {
+    let mut session = Session::new(&[("matrix.hk", MATRIX), ("test.hk", CHAINS)]);
+
+    // Cut, the n² entries of x·b define at n + 1 terms and 6n² roots hold one,
+    // n³ + 7n². Folded, n² transitions hold n² + 1 and 5n² roots one, n⁴ + 6n².
+    // None's 1000000 terms per cell passes every saving, 238 at n = 16.
+    for (n, taken, none) in [(4, 176, 352), (8, 960, 4_480), (16, 5_888, 67_072)] {
+        let n = n.to_string();
+
+        assert_eq!(session.terms("test.chains/taken", &[&n, "4"]), taken);
+        assert_eq!(session.terms("test.chains/none", &[&n, "4"]), none);
+    }
+}
+
+#[test]
+fn hinted_share_folds() {
+    let text = laid_out(
+        "(defcircuit ^{:budget {:terms-per-cell 1}} c\n\
+           [^:secret ^gf64 a ^:secret ^gf64 b ^:secret ^gf64 c ^:secret ^gf64 d]\n\
+           (let [s (+ (+ (* a b) (* c d)) (+ (+ (* a c) (* b d)) (* a d)))]\n\
+             (publish (* s a)) (publish (hint s))))",
+        "c",
+    );
+
+    // s at node 12 sums five products, and only the multiply copies it: one
+    // copy saves 5 - (5 + 1) - 1 < 0 terms, and counting the hint gives 2.
+    assert_eq!(
+        text,
+        "[:table user/c 49 7 7]\n\
+         [:pass-through 6 b64 [0 gf64 :word] [1 gf64 :word] [2 gf64 :word] [3 gf64 :word] \
+         [13 gf64 :word] [14 gf64 :word]]\n\
+         [:control-bits 1 [:gate [nil :every 0 0]]]\n"
+    );
 }
