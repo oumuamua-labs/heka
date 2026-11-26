@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::env;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use hkc::diag::Diagnostic;
@@ -15,6 +17,7 @@ use hkc::eval::{Interpreter, Limits};
 use hkc::fmt::format;
 use hkc::project::Project;
 use hkc::source::SourceMap;
+use hkc::test::{self, Options};
 use tempfile::NamedTempFile;
 
 #[derive(Parser)]
@@ -80,6 +83,26 @@ enum Command {
         #[arg(long, default_value = "Cargo.toml")]
         manifest_path: PathBuf,
     },
+
+    /// Runs each listed instance through the evaluator, its compiled
+    /// witness and preflight, then proves, scribbles and forges it.
+    Test {
+        /// Instance to test, every listed one when none is named.
+        #[arg(long, value_name = "NAME")]
+        instance: Vec<String>,
+
+        /// Vectors drawn per instance beside zeros, ones and its own.
+        #[arg(long, default_value_t = 4)]
+        vectors: u32,
+
+        /// Seed each instance's drawn vectors mix with its name.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+
+        /// Cargo manifest of package whose instances are tested.
+        #[arg(long, default_value = "Cargo.toml")]
+        manifest_path: PathBuf,
+    },
 }
 
 /// The compiler pass `ir` prints.
@@ -118,6 +141,19 @@ fn main() -> ExitCode {
             manifest_path,
         } => build(check, &repin, &manifest_path),
         Command::Report { manifest_path } => print(report_text(&manifest_path)),
+        Command::Test {
+            instance,
+            vectors,
+            seed,
+            manifest_path,
+        } => test(
+            &Options {
+                instances: instance,
+                vectors,
+                seed,
+            },
+            &manifest_path,
+        ),
     }
 }
 
@@ -395,6 +431,45 @@ fn build(check: bool, repin: &[String], manifest: &Path) -> ExitCode {
     match failed {
         true => ExitCode::FAILURE,
         false => ExitCode::SUCCESS,
+    }
+}
+
+fn test(options: &Options, manifest: &Path) -> ExitCode {
+    let harness = Project::discover(manifest)
+        .map_err(|diagnostic| diagnostic.display(&SourceMap::default()).to_string())
+        .and_then(|project| test::harness(&project, options));
+
+    let harness = match harness {
+        Ok(harness) => harness,
+        Err(message) => {
+            eprint!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let current = fs::read_to_string(&harness.path).is_ok_and(|text| text == harness.text);
+
+    if !current && let Err(error) = write(&harness.path, &harness.text) {
+        eprintln!("error: {}: {error}", harness.path.display());
+        return ExitCode::FAILURE;
+    }
+
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+
+    let ran = process::Command::new(cargo)
+        .arg("test")
+        .arg("--manifest-path")
+        .arg(manifest)
+        .args(["--test", "heka", "--", "--test-threads=1", "--nocapture"])
+        .status();
+
+    match ran {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("error: cannot run cargo: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 

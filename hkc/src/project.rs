@@ -450,6 +450,11 @@ pub struct Instance {
     /// Static arguments in parameter order, each Heka source.
     #[serde(default)]
     pub statics: Vec<String>,
+
+    /// Inputs `hkc test` runs beside those it draws, per vector one
+    /// Heka source per non-static parameter, in parameter order.
+    #[serde(default)]
+    pub vectors: Vec<Vec<String>>,
 }
 
 /// Package `hkc build` writes into, the directory its
@@ -460,6 +465,8 @@ pub struct Target {
     out: PathBuf,
     edition: String,
     instances: Vec<Instance>,
+    library: Option<(String, PathBuf)>,
+    dependencies: Vec<String>,
 }
 
 impl Target {
@@ -482,6 +489,22 @@ impl Target {
     /// Returns the instances in manifest order, their names distinct.
     pub fn instances(&self) -> &[Instance] {
         &self.instances
+    }
+
+    /// Returns the crate name of the package's library and the
+    /// directory of its root file, where the package has one.
+    pub fn library(&self) -> Option<(&str, &Path)> {
+        self.library
+            .as_ref()
+            .map(|(name, root)| (name.as_str(), root.as_path()))
+    }
+
+    /// Tells whether the manifest declares package `name`
+    /// as a normal or dev dependency under its own name.
+    pub fn depends_on(&self, name: &str) -> bool {
+        self.dependencies
+            .iter()
+            .any(|dependency| dependency == name)
     }
 }
 
@@ -509,6 +532,28 @@ struct Package {
     edition: String,
     manifest_path: PathBuf,
     metadata: Option<PackageMetadata>,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
+    #[serde(default)]
+    targets: Vec<BuildTarget>,
+}
+
+/// A dependency the package's manifest declares, by package name.
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    rename: Option<String>,
+}
+
+/// A target cargo builds of the package, its library among them.
+#[derive(Deserialize)]
+struct BuildTarget {
+    name: String,
+    kind: Vec<String>,
+    src_path: PathBuf,
 }
 
 /// The resolved dependency graph, and the
@@ -803,11 +848,35 @@ fn target(package: &Package) -> Result<Target, Diagnostic> {
         )));
     }
 
+    let library = package
+        .targets
+        .iter()
+        .find(|target| {
+            target
+                .kind
+                .iter()
+                .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "dylib"))
+        })
+        .and_then(|target| {
+            let root = target.src_path.parent()?;
+
+            Some((target.name.clone(), root.to_path_buf()))
+        });
+
     Ok(Target {
         dir: dir.to_path_buf(),
         out: dir.join(out),
         edition: package.edition.clone(),
         instances,
+        library,
+        dependencies: package
+            .dependencies
+            .iter()
+            .filter(|dependency| {
+                dependency.kind.as_deref() != Some("build") && dependency.rename.is_none()
+            })
+            .map(|dependency| dependency.name.clone())
+            .collect(),
     })
 }
 

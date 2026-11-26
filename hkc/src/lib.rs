@@ -10,3 +10,4 @@ pub mod project;
 pub mod rt;
 pub mod source;
 pub mod syntax;
+pub mod test;
