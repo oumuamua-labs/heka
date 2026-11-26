@@ -4,6 +4,7 @@
 
 use hekate_math::Block128;
 use hekate_program::Air;
+use hekate_program::constraint::{ConstraintExpr, ExprId};
 use hkc::eval::assembly::Assembly;
 use hkc::eval::assembly::vectors::{self, Fill};
 use hkc::eval::value::Value;
@@ -546,4 +547,42 @@ fn drawn_vectors_independent() {
     // Four drawn vectors of four 128-bit leaves,
     // distinct unless two streams overlap.
     assert_eq!(leaves.len(), 16);
+}
+
+#[test]
+fn dead_nodes_pruned() {
+    let mut session = Session::new(&[
+        ("fib.hk", FIB),
+        // 0x00bc is one FFT twiddle, and the multiply takes it as constant
+        // operand, the shape whose bit nodes no field operation reads.
+        (
+            "twiddle.hk",
+            "(ns twiddle)\n\
+             (defcircuit c [^:secret ^gf16 x] (publish (* x (as gf16 0x00bc))))",
+        ),
+    ]);
+
+    for (name, statics) in [("app.fib/fib", &["10"][..]), ("twiddle/c", &[])] {
+        let assembly = session.assemble(name, statics).unwrap();
+        let program = assembly.build::<Block128>(&session.interp).unwrap();
+        let ast = program.constraint_ast();
+
+        let mut seen = vec![false; ast.arena.len()];
+        let mut stack: Vec<ExprId> = ast.roots.clone();
+
+        while let Some(id) = stack.pop() {
+            if std::mem::replace(&mut seen[id.0 as usize], true) {
+                continue;
+            }
+
+            match ast.arena.get(id) {
+                ConstraintExpr::Add(x, y) | ConstraintExpr::Mul(x, y) => stack.extend([*x, *y]),
+                ConstraintExpr::Scale(_, x) => stack.push(*x),
+                ConstraintExpr::Sum(parts) => stack.extend(parts.iter().copied()),
+                ConstraintExpr::Cell(_) | ConstraintExpr::Const(_) => {}
+            }
+        }
+
+        assert!(seen.iter().all(|&seen| seen), "{name}");
+    }
 }
