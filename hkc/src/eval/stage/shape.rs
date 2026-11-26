@@ -115,7 +115,7 @@ impl Encoder {
         let (nonzero, nonzero_runs) = (u64::from(column.nonzero), u64::from(column.nonzero_runs));
 
         let period = column.period();
-        let cadence = period.map(|(stride, _)| {
+        let cadence = period.map(|(stride, _, _)| {
             let stride = u64::from(stride);
 
             (2 * stride, stride * width)
@@ -137,12 +137,12 @@ impl Encoder {
         .unwrap_or(dense);
 
         let shape = match period {
-            Some((stride, count)) if cadence == Some(least) => {
+            Some((stride, count, origin)) if cadence == Some(least) => {
                 let start = store.len(self.ty.pack());
 
                 let mut left = stride;
 
-                column.walk(column.first, |value| {
+                column.walk(origin, |value| {
                     store.push(self.ty.pack(), value);
                     left -= 1;
 
@@ -152,7 +152,7 @@ impl Encoder {
                 Shape::Cadence {
                     stride,
                     count,
-                    origin: column.first,
+                    origin,
                     values: (start, stride),
                 }
             }
@@ -369,10 +369,10 @@ impl<'a> Column<'a> {
         }
     }
 
-    /// Returns the least stride and count of the cadence that
+    /// Returns the least stride, count and origin of the cadence that
     /// holds the column. The stride is one period of the nonzero
     /// region, and the pattern must be zero past the region's end.
-    fn period(&self) -> Option<(u32, u32)> {
+    fn period(&self) -> Option<(u32, u32, u32)> {
         if self.nonzero == 0 {
             return None;
         }
@@ -380,7 +380,7 @@ impl<'a> Column<'a> {
         let length = (self.last - self.first + 1) as usize;
 
         if self.nonzero_runs == 1 && self.nonzero as usize == length {
-            return Some((1, length as u32));
+            return Some((1, length as u32, self.first));
         }
 
         let stride = match &self.encoder.cells {
@@ -392,7 +392,7 @@ impl<'a> Column<'a> {
             .or_else(|| self.cadence(length, length))
     }
 
-    fn cadence(&self, stride: usize, length: usize) -> Option<(u32, u32)> {
+    fn cadence(&self, stride: usize, length: usize) -> Option<(u32, u32, u32)> {
         let count = length.div_ceil(stride);
         let tail = length - stride * (count - 1);
 
@@ -408,9 +408,11 @@ impl<'a> Column<'a> {
             });
         }
 
-        let fits = self.first as usize + stride * count <= self.encoder.rows as usize;
+        let past =
+            (self.first as usize + stride * count).saturating_sub(self.encoder.rows as usize);
+        let fits = past <= (stride - tail).min(self.first as usize);
 
-        (padded && fits).then_some((stride as u32, count as u32))
+        (padded && fits).then(|| (stride as u32, count as u32, self.first - past as u32))
     }
 
     /// Returns the least period of the nonzero region of the dense column,
