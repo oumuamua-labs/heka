@@ -6,8 +6,8 @@ use std::ops::Range;
 
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
-use crate::eval::layout::{Gate, form};
-use crate::eval::prim::{self, Entry, Faces, Gating, Need, Out, Refusal, Roots, Trace};
+use crate::eval::layout::{Gate, entry_fault, form};
+use crate::eval::prim::{self, Entry, Faces, Gating, Need, Out, Roots, Trace};
 use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, TermId};
 use crate::rt::kernel::Cell;
@@ -277,16 +277,7 @@ impl<B: Trace> Writer<'_, B> {
                 need,
                 &mut self.out,
             )
-            .map_err(|refusal| {
-                let fault = match refusal {
-                    Refusal::Count { .. } | Refusal::Cells { .. } | Refusal::Pieces { .. } => {
-                        Fault::Miscount(op)
-                    }
-                    Refusal::Face { .. } | Refusal::Need => Fault::Faces(op),
-                };
-
-                Error::from(fault).at(data.span)
-            })?;
+            .map_err(|refusal| Error::from(entry_fault(op, refusal)).at(data.span))?;
 
         let end = self.backend.roots();
 

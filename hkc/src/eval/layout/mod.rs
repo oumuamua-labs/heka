@@ -9,7 +9,7 @@ mod text;
 pub use text::Text;
 
 use super::fault::{Error, Fault, Result};
-use super::prim::{Entry, Need};
+use super::prim::{Entry, Need, Refusal};
 use super::schedule::Schedule;
 use super::stage::{Rows, Staged};
 use super::term::Op;
@@ -25,6 +25,11 @@ pub(crate) const WITNESS: &str = "witness binding";
 
 /// Highest degree any root reaches, its gate counted.
 pub(super) const BUDGET: u32 = 3;
+
+/// Terms one committed cell is worth, the saving past which layout cuts
+/// a shared node where its table's `:budget` sets no `:terms-per-cell`.
+/// gf128 chains tie at 28 in both proving modes, faster at 54 and 238.
+pub(super) const TERMS_PER_CELL: u32 = 28;
 
 /// Column type of one committed column, bit columns aside, which `ControlBits` holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -230,12 +235,14 @@ pub(crate) struct Override {
     pub(crate) views: Option<(Need, Span)>,
 }
 
-/// `^{:budget {:bytes-per-row bytes}}` on the definition
-/// of `var`'s table, `key` the span of its `:budget` key.
+/// `^{:budget {:bytes-per-row bytes :terms-per-cell terms}}`,
+/// either key or both, on the definition of `var`'s table,
+/// `key` the span of its `:budget` key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Budget {
     pub(crate) var: VarId,
-    pub(crate) bytes: u32,
+    pub(crate) bytes: Option<u32>,
+    pub(crate) terms: Option<u32>,
     pub(crate) key: Span,
 }
 
@@ -385,22 +392,34 @@ pub(crate) fn layout(
     overrides: &[Override],
     budgets: &[Budget],
 ) -> Result<Layout> {
-    let demand = demand::Demand::new(&schedule, overrides)?;
+    let demand = demand::Demand::new(&schedule, overrides, budgets)?;
+
+    let cuts: Vec<u32> = schedule
+        .staged()
+        .tables()
+        .iter()
+        .map(|table| range(table.nodes).filter(|&at| demand.cuts[at]).count() as u32)
+        .collect();
+
     let layout = place::place(schedule, demand);
-
     let tables = layout.schedule.staged().tables();
-    for (table, plan) in tables.iter().zip(&layout.plans) {
-        let past = budgets
-            .iter()
-            .find(|budget| budget.var == table.var && budget.bytes < plan.bytes);
 
-        if let Some(budget) = past {
+    for ((table, plan), &cut) in tables.iter().zip(&layout.plans).zip(&cuts) {
+        let past = budgets.iter().find_map(|budget| match budget.bytes {
+            Some(bytes) if budget.var == table.var && bytes < plan.bytes => {
+                Some((bytes, budget.key))
+            }
+            _ => None,
+        });
+
+        if let Some((budget, key)) = past {
             let fault = Fault::Budget {
                 bytes: plan.bytes,
-                budget: budget.bytes,
+                budget,
+                cuts: cut,
             };
 
-            return Err(Error::from(fault).at(budget.key));
+            return Err(Error::from(fault).at(key));
         }
     }
 
@@ -413,5 +432,15 @@ pub(super) fn form(op: Op) -> &'static str {
     match op {
         Op::Prim(name) => name,
         _ => "if",
+    }
+}
+
+/// Gives the fault that entry of form `op` reports for `refusal`.
+pub(super) fn entry_fault(op: &'static str, refusal: Refusal) -> Fault {
+    match refusal {
+        Refusal::Count { .. } | Refusal::Cells { .. } | Refusal::Pieces { .. } => {
+            Fault::Miscount(op)
+        }
+        Refusal::Face { .. } | Refusal::Need => Fault::Faces(op),
     }
 }

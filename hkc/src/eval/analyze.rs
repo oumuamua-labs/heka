@@ -18,6 +18,10 @@ use super::schedule::MAX_ROWS;
 use super::value::{Function, Repr, Seq, Symbol, Value};
 use super::{Interpreter, Known, VarId};
 
+/// What `:budget` takes, as its refusals name it.
+const BUDGET_FORM: &str = "`{:bytes-per-row count :terms-per-cell count}`, \
+                           either key or both, count 1 or more";
+
 /// The next step of the analyzer.
 enum Mode {
     /// A form to analyze, in tail position or not.
@@ -2307,7 +2311,7 @@ impl<'a> Analyzer<'a> {
             table |= self.flag(form, self.known.table, ":table")?;
 
             self.protocol(form, &mut protocol)?;
-            self.budget(form, &mut budget)?;
+            self.budget(form, var, &mut budget)?;
             meta.push(data::value(self.interp, form)?);
         }
 
@@ -2318,7 +2322,7 @@ impl<'a> Analyzer<'a> {
             ));
         }
 
-        if let Some((_, key)) = budget.filter(|_| !table && !circuit) {
+        if let Some(Budget { key, .. }) = budget.filter(|_| !table && !circuit) {
             return Err(fail(
                 Fault::Form(":budget", "`defcircuit` or `^:table` on its definition"),
                 key,
@@ -2327,8 +2331,8 @@ impl<'a> Analyzer<'a> {
 
         self.interp.budgets.retain(|entry| entry.var != var);
 
-        if let Some((bytes, key)) = budget {
-            self.interp.budgets.push(Budget { var, bytes, key });
+        if let Some(budget) = budget {
+            self.interp.budgets.push(budget);
         }
 
         self.interp.defined.retain(|&(known, _)| known != var);
@@ -2524,16 +2528,13 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
-    fn budget(&self, form: Datum, seen: &mut Option<(u32, Span)>) -> Result<()> {
+    fn budget(&self, form: Datum, var: VarId, seen: &mut Option<Budget>) -> Result<()> {
         let forest = &self.interp.forest;
 
         let items = match forest.kind(form) {
             Kind::Map(items) => items,
             Kind::Keyword(sym) if forest.name(sym) == "budget" => {
-                return Err(fail(
-                    Fault::Form(":budget", "`{:bytes-per-row count}`, count 1 or more"),
-                    forest.span(form),
-                ));
+                return Err(fail(Fault::Form(":budget", BUDGET_FORM), forest.span(form)));
             }
             _ => return Ok(()),
         };
@@ -2550,49 +2551,52 @@ impl<'a> Analyzer<'a> {
                 ));
             }
 
-            *seen = Some((self.bytes_per_row(pair[1])?, forest.span(pair[0])));
+            let (bytes, terms) = self.limits(pair[1])?;
+
+            *seen = Some(Budget {
+                var,
+                bytes,
+                terms,
+                key: forest.span(pair[0]),
+            });
         }
 
         Ok(())
     }
 
-    fn bytes_per_row(&self, datum: Datum) -> Result<u32> {
+    fn limits(&self, datum: Datum) -> Result<(Option<u32>, Option<u32>)> {
         let forest = &self.interp.forest;
-        let refused = |at| {
-            fail(
-                Fault::Form(":budget", "`{:bytes-per-row count}`, count 1 or more"),
-                forest.span(at),
-            )
-        };
+
+        let refused = |at| fail(Fault::Form(":budget", BUDGET_FORM), forest.span(at));
 
         let Kind::Map(items) = forest.kind(datum) else {
             return Err(refused(datum));
         };
 
-        let mut bytes = None;
+        let (mut bytes, mut terms) = (None, None);
         for pair in forest.items(items).chunks(2) {
-            let keyed = matches!(
-                forest.kind(pair[0]),
-                Kind::Keyword(sym) if forest.name(sym) == "bytes-per-row"
-            );
-
-            if !keyed {
-                return Err(refused(pair[0]));
-            }
+            let slot = match forest.kind(pair[0]) {
+                Kind::Keyword(sym) if forest.name(sym) == "bytes-per-row" => &mut bytes,
+                Kind::Keyword(sym) if forest.name(sym) == "terms-per-cell" => &mut terms,
+                _ => return Err(refused(pair[0])),
+            };
 
             let count = match forest.kind(pair[1]) {
                 Kind::Int(int) if !int.negative() => u32::try_from(int.magnitude()).ok(),
                 _ => None,
             };
 
-            bytes = Some(
+            *slot = Some(
                 count
                     .filter(|&count| count > 0)
                     .ok_or_else(|| refused(pair[1]))?,
             );
         }
 
-        bytes.ok_or_else(|| refused(datum))
+        match (bytes, terms) {
+            (None, None) => Err(refused(datum)),
+            limits => Ok(limits),
+        }
     }
 
     fn split(&mut self, sym: Sym) -> Result<(Option<Sym>, Sym)> {

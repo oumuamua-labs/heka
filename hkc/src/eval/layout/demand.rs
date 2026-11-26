@@ -4,16 +4,20 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::slice;
+use std::{iter, slice};
 
 use crate::eval::assembly::rows::Grid;
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
-use crate::eval::layout::{BUDGET, Band, Gate, Gates, Override, Ports, Selection, Storage, form};
-use crate::eval::prim::{self, Entry, Input, Need};
+use crate::eval::layout::{
+    BUDGET, Band, Budget, Gate, Gates, Override, Ports, Selection, Storage, TERMS_PER_CELL,
+    entry_fault, form,
+};
+use crate::eval::prim::{self, Entry, Faces, Gating, Input, Need, Out, Roots, TermCount, Terms};
 use crate::eval::schedule::Schedule;
 use crate::eval::stage::{Constant, Rows, Staged, Table};
 use crate::eval::term::{Arg, DIVISIONS, Op, Phase, Scalar, SeedKind, TermId};
+use crate::rt::kernel::Cell;
 use crate::rt::shape::range;
 
 pub(super) struct Demand {
@@ -47,7 +51,17 @@ pub(super) struct Demand {
     /// Nodes read on later row than their own.
     pub(super) crosses: Vec<bool>,
 
+    /// Nodes committed for the terms the cut saves their readers.
+    pub(super) cuts: Vec<bool>,
+
     readers: Vec<u32>,
+
+    /// Reads that copy each node into a root, hints,
+    /// computed nodes and loop exits copying nothing.
+    copies: Vec<u32>,
+
+    /// Distributed form of each node's word face and of its widest bit.
+    terms: Vec<(Terms, Terms)>,
 
     /// Stream rows holding each input, counting two for every
     /// stream but one of top-level loop, which runs once.
@@ -62,7 +76,11 @@ pub(super) struct Demand {
 }
 
 impl Demand {
-    pub(super) fn new(schedule: &Schedule, overrides: &[Override]) -> Result<Self> {
+    pub(super) fn new(
+        schedule: &Schedule,
+        overrides: &[Override],
+        budgets: &[Budget],
+    ) -> Result<Self> {
         let staged = schedule.staged();
         let count = staged.nodes().len();
 
@@ -78,20 +96,29 @@ impl Demand {
             gathered: vec![false; staged.columns().len()],
             selection: Selection::default(),
             readers: vec![0; count],
+            copies: vec![0; count],
             degrees: vec![0; count],
             streams: vec![0; count],
             crosses: vec![false; count],
+            cuts: vec![false; count],
+            terms: vec![(Terms::CELL, Terms::CELL); count],
             reach: (0..count as u32).map(|at| schedule.row(at)).collect(),
             beyond: Vec::new(),
         };
 
         for (at, table) in staged.tables().iter().enumerate() {
+            let worth = budgets
+                .iter()
+                .find(|budget| budget.var == table.var)
+                .and_then(|budget| budget.terms)
+                .unwrap_or(TERMS_PER_CELL);
+
             demand.lower(staged, table)?;
             demand.count(staged, table);
             demand.read(schedule, at, table);
             demand.pin(staged, table, overrides)?;
             demand.cross(schedule, at, table)?;
-            demand.budget(staged, table)?;
+            demand.budget(staged, table, worth)?;
             demand.widen(staged, table);
             demand.view(staged, table);
             demand.select(schedule, at, table)?;
@@ -134,36 +161,38 @@ impl Demand {
     fn count(&mut self, staged: &Staged, table: &Table) {
         let args = staged.args();
 
-        let mut read = |operands: &[Arg]| {
+        let mut read = |operands: &[Arg], copied: bool| {
             for &arg in operands {
                 if let Arg::Term(term) = arg {
                     self.readers[term.index()] += 1;
+                    self.copies[term.index()] += u32::from(copied);
                 }
             }
         };
 
         for node in &staged.nodes()[range(table.nodes)] {
-            read(&args[range(node.args)]);
+            let copied = !matches!(node.op, Op::Hint | Op::Computed(_));
+            read(&args[range(node.args)], copied);
         }
 
         for looped in &staged.loops()[range(table.loops)] {
             for state in &staged.states()[range(looped.states)] {
-                read(slice::from_ref(&state.start));
+                read(slice::from_ref(&state.start), true);
             }
 
             for path in &staged.paths()[range(looped.paths)] {
-                read(&args[range(path.next)]);
+                read(&args[range(path.next)], true);
             }
 
-            read(&args[range(looped.exit)]);
+            read(&args[range(looped.exit)], false);
         }
 
         for effect in &staged.effects()[range(table.effects)] {
-            read(&args[range(effect.args)]);
+            read(&args[range(effect.args)], true);
         }
 
         for call in &staged.calls()[range(table.calls)] {
-            read(&args[range(call.args)]);
+            read(&args[range(call.args)], true);
         }
     }
 
@@ -652,10 +681,12 @@ impl Demand {
         }
     }
 
-    fn budget(&mut self, staged: &Staged, table: &Table) -> Result<()> {
+    fn budget(&mut self, staged: &Staged, table: &Table, worth: u32) -> Result<()> {
         let args = staged.args();
 
         let mut operands = Vec::new();
+        let mut scratch = Scratch::default();
+
         loop {
             let mut added = false;
             for at in range(table.nodes) {
@@ -744,6 +775,16 @@ impl Demand {
                 };
 
                 self.degrees[at] = degree;
+
+                let folded = self.folded(staged, at, &mut scratch)?;
+                self.terms[at] = (folded.word, folded.bit);
+
+                if self.saves(at, folded) > u64::from(worth) {
+                    self.commits[at] = true;
+                    self.cuts[at] = true;
+
+                    added = true;
+                }
             }
 
             for looped in &staged.loops()[range(table.loops)] {
@@ -1286,6 +1327,183 @@ impl Demand {
 
         at
     }
+
+    /// Counts the terms of each face node `at` builds while it folds,
+    /// from the counts its operands carry, each committed one a cell.
+    fn folded(&self, staged: &Staged, at: usize, scratch: &mut Scratch) -> Result<Folded> {
+        let node = &staged.nodes()[at];
+        let inputs = &staged.args()[range(node.args)];
+
+        let cell = Folded {
+            word: Terms::CELL,
+            bit: Terms::CELL,
+            bits: 0,
+            width: 0,
+        };
+
+        if self.commits[at] {
+            return Ok(cell);
+        }
+
+        match (self.entries[at], node.op) {
+            (Some(_), _) if self.asserted[at] => Ok(cell),
+            (Some(entry), _) => {
+                scratch.bits.clear();
+                scratch.operands.clear();
+                scratch.cells.clear();
+
+                for (operand, &arg) in inputs.iter().take(entry.operands()).enumerate() {
+                    let (word, bit) = self.face(arg);
+                    let width = match input(staged, arg) {
+                        Input::Term(Scalar::Word(width)) | Input::Constant(Scalar::Word(width)) => {
+                            usize::from(width)
+                        }
+                        Input::Term(Scalar::Field(tower))
+                        | Input::Constant(Scalar::Field(tower)) => tower.bits() as usize,
+                        _ => usize::from(entry.operand_width(operand)),
+                    };
+
+                    scratch.operands.push((word, scratch.bits.len(), width));
+                    scratch.bits.extend(iter::repeat_n(bit, width));
+                }
+
+                for cell in entry.kernel().cells() {
+                    let count = match cell {
+                        Cell::Bits(width) => usize::from(width),
+                        Cell::Field(_) => 1,
+                    };
+
+                    scratch.cells.extend(iter::repeat_n(Terms::CELL, count));
+                }
+
+                let faces: Vec<Faces<'_, Terms>> = scratch
+                    .operands
+                    .iter()
+                    .map(|&(word, start, width)| Faces {
+                        word: Some(word),
+                        bits: &scratch.bits[start..start + width],
+                    })
+                    .collect();
+
+                let need = Need {
+                    word: true,
+                    bits: self.needs[at].bits && entry.gives().bits,
+                };
+
+                let roots = Roots {
+                    label: form(node.op),
+                    gate: Gating::Always,
+                };
+
+                entry
+                    .constrain(
+                        &mut TermCount,
+                        roots,
+                        &faces,
+                        &scratch.cells,
+                        need,
+                        &mut scratch.out,
+                    )
+                    .map_err(|refusal| {
+                        Error::from(entry_fault(form(node.op), refusal)).at(node.span)
+                    })?;
+
+                let word = scratch.out.word.unwrap_or(Terms::CELL);
+                let bits = &scratch.out.bits;
+
+                Ok(Folded {
+                    word,
+                    bit: bits.iter().copied().reduce(Terms::max).unwrap_or(word),
+                    bits: bits
+                        .iter()
+                        .fold(0, |sum: u32, bit| sum.saturating_add(bit.count())),
+                    width: bits.len() as u32,
+                })
+            }
+            (None, Op::Gather) => {
+                let elements = inputs.get(1..).unwrap_or_default();
+
+                let Some((&first, rest)) = elements.split_first() else {
+                    return Ok(cell);
+                };
+
+                let base = self.face(first);
+                let (word, bit) = rest.iter().fold(base, |(word, bit), &arg| {
+                    let (element, element_bit) = self.face(arg);
+
+                    (
+                        word.plus(Terms::CELL.times(element.plus(base.0))),
+                        bit.plus(Terms::CELL.times(element_bit.plus(base.1))),
+                    )
+                });
+
+                let width = match (self.needs[at].bits, node.ty) {
+                    (true, Scalar::Word(width)) => u32::from(width),
+                    (true, Scalar::Field(tower)) => tower.bits(),
+                    _ => 0,
+                };
+
+                Ok(Folded {
+                    word,
+                    bit,
+                    bits: bit.count().saturating_mul(width),
+                    width,
+                })
+            }
+            _ => Ok(cell),
+        }
+    }
+
+    fn face(&self, arg: Arg) -> (Terms, Terms) {
+        match arg {
+            Arg::Const(_) => (Terms::CONSTANT, Terms::CONSTANT),
+            Arg::Term(term) if self.commits[term.index()] => (Terms::CELL, Terms::CELL),
+            Arg::Term(term) => self.terms[term.index()],
+        }
+    }
+
+    /// Counts the terms a cut of node `at` saves its readers, which
+    /// copy `folded` while it folds and read its cell once cut.
+    /// Zero where the cut saves nothing or the node is no candidate.
+    fn saves(&self, at: usize, folded: Folded) -> u64 {
+        let readers = u64::from(self.copies[at]);
+
+        if self.commits[at] || self.asserted[at] || self.degrees[at] <= 1 || readers < 2 {
+            return 0;
+        }
+
+        let word = (u64::from(folded.word.count()), 1);
+        let bits = (u64::from(folded.bits), u64::from(folded.width));
+
+        let (copied, read) = match (self.needs[at].word, self.needs[at].bits) {
+            (true, true) => word.max(bits),
+            (false, true) => bits,
+            _ => word,
+        };
+
+        let defined = u64::from(folded.word.count()) + 1;
+
+        (readers * copied).saturating_sub(defined + readers * read)
+    }
+}
+
+/// Distributed forms of the faces one node builds while it folds, its
+/// word, its widest bit, the terms of all its bits and how many it has.
+#[derive(Clone, Copy)]
+struct Folded {
+    word: Terms,
+    bit: Terms,
+    bits: u32,
+    width: u32,
+}
+
+/// Buffers `folded` reuses from node to node.
+#[derive(Default)]
+struct Scratch {
+    bits: Vec<Terms>,
+    operands: Vec<(Terms, usize, usize)>,
+    cells: Vec<Terms>,
+    out: Out<Terms>,
 }
 
 struct Cover<'a> {

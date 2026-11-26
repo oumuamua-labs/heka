@@ -311,8 +311,9 @@ pub(crate) enum Fault {
     /// Constraint whose degree passes the budget layout plans.
     Degree(u32),
 
-    /// Table whose bytes per row pass the `:budget` of its definition.
-    Budget { bytes: u32, budget: u32 },
+    /// Table whose bytes per row pass the `:budget` of its
+    /// definition, `cuts` of its values cut for the terms they save.
+    Budget { bytes: u32, budget: u32, cuts: u32 },
 
     /// Name or type of the circuit with no Rust form `hkc build` prints.
     Rust(&'static str),
@@ -681,9 +682,19 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::Degree(degree) => format!(
             "internal: constraint of degree {degree} passes the budget of {BUDGET} layout plans for"
         ),
-        Fault::Budget { bytes, budget } => {
-            format!("table takes {bytes} bytes per row, past its `:budget` of {budget}")
-        }
+        Fault::Budget {
+            bytes,
+            budget,
+            cuts: 0,
+        } => format!("table takes {bytes} bytes per row, past its `:budget` of {budget}"),
+        Fault::Budget {
+            bytes,
+            budget,
+            cuts,
+        } => format!(
+            "table takes {bytes} bytes per row, past its `:budget` of {budget}, with cuts in \
+             {cuts} of its values, fewer under a higher `:terms-per-cell`"
+        ),
         Fault::Rust(what) => format!("{what} has no Rust form for `hkc build` to print"),
         Fault::RustName(sym) => format!(
             "`{}` has no Rust name: `hkc build` takes letters, digits, `-` and `_` \
