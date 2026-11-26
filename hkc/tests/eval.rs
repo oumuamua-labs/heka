@@ -11,8 +11,8 @@ use hkc::source::SourceMap;
 use hkc::syntax::forest::MAX_DEPTH;
 use proptest::prelude::*;
 
-const FIB: &str = include_str!("programs/examples/fib.hk");
-const ITYPE: &str = include_str!("programs/examples/itype.hk");
+const FIB: &str = include_str!("programs/app/fib.hk");
+const ITYPE: &str = include_str!("programs/lib/itype.hk");
 
 const TOWERS: [(&str, u32); 5] = [
     ("gf8", 8),
@@ -683,7 +683,7 @@ fn circuit_run_returns_and_publishes_fib() {
     session.load(FIB).unwrap();
 
     let n = session.load("1000").unwrap();
-    let run = session.interp.run("examples.fib/fib", &[n]).unwrap();
+    let run = session.interp.run("app.fib/fib", &[n], &[]).unwrap();
     let expected = Some((32, u64::from(wrapping_fib(1000))));
 
     assert_eq!(run.value.word(), expected);
@@ -702,15 +702,15 @@ fn failed_assertion_ends_run_as_false_statement() {
     let four = session.load("4").unwrap();
     let text = session.load("\"three\"").unwrap();
 
-    let run = session.interp.run("check", &[three]).unwrap();
+    let run = session.interp.run("check", &[], &[three]).unwrap();
 
     assert_eq!(run.published.len(), 1);
     assert!(matches!(
-        session.interp.run("check", &[four]),
+        session.interp.run("check", &[], &[four]),
         Err(RunError::Assertion(_))
     ));
     assert!(matches!(
-        session.interp.run("check", &[text]),
+        session.interp.run("check", &[], &[text]),
         Err(RunError::Error(_))
     ));
 }
@@ -747,7 +747,7 @@ fn fresh_interpreters_agree() {
 
             session
                 .interp
-                .run("examples.fib/fib", &[n])
+                .run("app.fib/fib", &[n], &[])
                 .unwrap()
                 .value
                 .word()
@@ -1110,7 +1110,7 @@ fn run_resolves_in_circuit_namespace() {
         .load("(ns geo)\n(defmacro one [] 1)\n(defcircuit c [] (macroexpand '(one)))")
         .unwrap();
 
-    let run = session.interp.run("geo/c", &[]).unwrap();
+    let run = session.interp.run("geo/c", &[], &[]).unwrap();
 
     assert_eq!(session.interp.print(&run.value).unwrap(), "1");
 }
@@ -1245,7 +1245,7 @@ fn run_skips_namespace_whose_load_failed() {
         .unwrap_err();
 
     assert!(matches!(
-        session.interp.run("geo/c", &[]),
+        session.interp.run("geo/c", &[], &[]),
         Err(RunError::Error(_))
     ));
 }
@@ -1320,7 +1320,7 @@ fn checked_word_arithmetic_rejects_overflow() {
     let top = session.load("(as u8 255)").unwrap();
 
     assert!(matches!(
-        session.interp.run("bump", &[top]),
+        session.interp.run("bump", &[], &[top]),
         Err(RunError::Assertion(_))
     ));
 }
@@ -1467,7 +1467,7 @@ fn secret_misfit_withheld() {
     let mut refused = |inputs: [&str; 3]| {
         let inputs = inputs.map(|text| session.load(text).unwrap());
 
-        let Err(RunError::Error(diagnostic)) = session.interp.run("c", &inputs) else {
+        let Err(RunError::Error(diagnostic)) = session.interp.run("c", &[], &inputs) else {
             panic!();
         };
 
@@ -1486,4 +1486,34 @@ fn secret_misfit_withheld() {
         refused(["3", "[3 3]", "300"]),
         "test.hk:1:63: error: 300 does not fit u8\n"
     );
+}
+
+#[test]
+fn run_binds_statics_in_declaration_order() {
+    let mut session = Session::new(Limits::default());
+    session
+        .load("(defcircuit c [^:secret ^u32 x ^:static k] (publish (-% x k)))")
+        .unwrap();
+
+    let k = session.load("3").unwrap();
+    let x = session.load("(as u32 5)").unwrap();
+
+    let run = session.interp.run("c", &[k], &[x]).unwrap();
+
+    assert_eq!(run.published[0].word(), Some((32, 2)));
+}
+
+#[test]
+fn zero_divisor_ends_run_as_false_statement() {
+    let mut session = Session::new(Limits::default());
+    session
+        .load("(defcircuit c [^:secret ^gf8 x] (publish (inv x)))")
+        .unwrap();
+
+    let zero = session.load("(as gf8 0)").unwrap();
+
+    assert!(matches!(
+        session.interp.run("c", &[], &[zero]),
+        Err(RunError::Assertion(_))
+    ));
 }
