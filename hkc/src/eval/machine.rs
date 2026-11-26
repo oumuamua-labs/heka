@@ -304,11 +304,18 @@ pub(crate) fn top(interp: &mut Interpreter, datum: Datum) -> Result<Value> {
     Ok(last)
 }
 
-/// Runs the circuit `name` on `inputs`, bound to its parameters.
-pub(crate) fn run(interp: &mut Interpreter, name: &str, inputs: &[Value]) -> Result<Value> {
+/// Runs the circuit `name` with its static parameters bound to
+/// `statics` and the others to `inputs`, each in declaration order.
+pub(crate) fn run(
+    interp: &mut Interpreter,
+    name: &str,
+    statics: &[Value],
+    inputs: &[Value],
+) -> Result<Value> {
     let (_, function, lambda) = circuit_named(interp, name)?;
+    let arguments = circuit_arguments(interp, lambda, statics, inputs)?;
 
-    launch(interp, function, inputs, lambda.span)
+    launch(interp, function, &arguments, lambda.span)
 }
 
 /// Checks the circuit `name` with its static parameters bound
@@ -470,13 +477,11 @@ fn circuit_named(interp: &mut Interpreter, name: &str) -> Result<(VarId, Rc<Func
 fn parameters(interp: &mut Interpreter, lambda: Lambda, statics: &[Value]) -> Result<Vec<Value>> {
     let count = lambda.params.len();
 
-    let mut expected = 0;
     for at in 0..count {
         let binding = interp.code.bindings(lambda.params)[at];
 
         match (binding.marks, binding.ty) {
-            (Marks::STATIC, _) => expected += 1,
-            (Marks::SECRET | Marks::PUBLIC, Some(_)) => {}
+            (Marks::STATIC, _) | (Marks::SECRET | Marks::PUBLIC, Some(_)) => {}
             (Marks::SECRET | Marks::PUBLIC, None) => {
                 let name = parameter(interp, binding)?;
                 return Err(Error::from(Fault::Untyped(name)).at(binding.span));
@@ -488,36 +493,67 @@ fn parameters(interp: &mut Interpreter, lambda: Lambda, statics: &[Value]) -> Re
         }
     }
 
-    let statics_error = Fault::Statics {
-        expected: expected as u64,
-        got: statics.len() as u64,
-    };
-
-    if expected != statics.len() {
-        return Err(Error::from(statics_error).at(lambda.span));
-    }
-
-    let mut given = statics.iter();
-    let mut inputs = Vec::with_capacity(count);
-
+    let mut placeholders = Vec::with_capacity(count);
     for at in 0..count {
         let binding = interp.code.bindings(lambda.params)[at];
 
         let kind = match binding.marks {
             Marks::SECRET => SeedKind::Secret,
             Marks::PUBLIC => SeedKind::Public,
-            _ => {
-                inputs.push(given.next().cloned().ok_or(statics_error)?);
-                continue;
-            }
+            _ => continue,
         };
 
         let name = parameter(interp, binding)?;
 
-        inputs.push(check::placeholder(interp, kind, name, binding.span)?);
+        placeholders.push(check::placeholder(interp, kind, name, binding.span)?);
     }
 
-    Ok(inputs)
+    circuit_arguments(interp, lambda, statics, &placeholders)
+}
+
+fn circuit_arguments(
+    interp: &Interpreter,
+    lambda: Lambda,
+    statics: &[Value],
+    inputs: &[Value],
+) -> Result<Vec<Value>> {
+    let bindings = interp.code.bindings(lambda.params);
+    let wanted = bindings
+        .iter()
+        .filter(|binding| binding.marks == Marks::STATIC)
+        .count();
+
+    if wanted != statics.len() {
+        let fault = Fault::Statics {
+            expected: wanted as u64,
+            got: statics.len() as u64,
+        };
+
+        return Err(Error::from(fault).at(lambda.span));
+    }
+
+    let others = (bindings.len() - wanted) as u32;
+
+    if others as usize != inputs.len() {
+        let fault = Fault::Arity {
+            min: others,
+            max: Some(others),
+            got: inputs.len() as u32,
+        };
+
+        return Err(Error::from(fault).at(lambda.span));
+    }
+
+    let (mut statics, mut inputs) = (statics.iter(), inputs.iter());
+
+    Ok(bindings
+        .iter()
+        .filter_map(|binding| match binding.marks {
+            Marks::STATIC => statics.next(),
+            _ => inputs.next(),
+        })
+        .cloned()
+        .collect())
 }
 
 fn parameter(interp: &mut Interpreter, binding: Binding) -> Result<Sym> {

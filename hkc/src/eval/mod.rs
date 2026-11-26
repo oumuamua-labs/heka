@@ -74,8 +74,8 @@ pub struct Run {
 /// Why a circuit run stopped short.
 #[derive(Debug)]
 pub enum RunError {
-    /// An `assert` or `assert=` failed, or checked word arithmetic
-    /// overflowed: the statement is false on these inputs.
+    /// An `assert` or `assert=` failed, checked word arithmetic overflowed
+    /// or a divisor was zero: the statement is false on these inputs.
     Assertion(Diagnostic),
 
     /// The program could not run: a type error, a bound or a limit.
@@ -396,10 +396,15 @@ impl Interpreter {
             .any(|namespace| namespace.loaded && self.forest.name(namespace.name) == name)
     }
 
-    /// Runs the circuit `name` on `inputs`, bound as a call binds them. A
-    /// plain name resolves in `user`, then the prelude, a qualified one in
-    /// any loaded namespace. Every input must come from this interpreter.
-    pub fn run(&mut self, name: &str, inputs: &[Value]) -> core::result::Result<Run, RunError> {
+    /// Runs circuit `name` on values of this interpreter, binding `statics` to
+    /// static parameters and `inputs` to the others, in order. A plain name
+    /// resolves in `user`, then the prelude, a qualified one in any namespace.
+    pub fn run(
+        &mut self,
+        name: &str,
+        statics: &[Value],
+        inputs: &[Value],
+    ) -> core::result::Result<Run, RunError> {
         self.meter.restart();
 
         self.published = Some(Vec::new());
@@ -408,7 +413,7 @@ impl Interpreter {
         self.detail.clear();
         self.notes.clear();
 
-        let result = machine::run(self, name, inputs);
+        let result = machine::run(self, name, statics, inputs);
         let published = self.published.take().unwrap_or_default();
 
         self.current = self.user;
@@ -418,7 +423,10 @@ impl Interpreter {
             Err(error)
                 if matches!(
                     error.fault,
-                    Fault::Assertion | Fault::NotEqual | Fault::WordRange { .. }
+                    Fault::Assertion
+                        | Fault::NotEqual
+                        | Fault::WordRange { .. }
+                        | Fault::DivideByZero
                 ) =>
             {
                 Err(RunError::Assertion(fault::diagnostic(self, error)))
