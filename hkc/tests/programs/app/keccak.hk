@@ -2,10 +2,8 @@
 ;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 ;; SPDX-License-Identifier: MIT OR Apache-2.0
 
-(ns examples.fib)
+(ns app.keccak
+  (:require [lib.keccak :as k]))
 
-(defcircuit fib [^:static n]
-  (loop [i 0, ^u32 a 0, ^u32 b 1]
-    (if (< i n)
-      (recur (inc i) b (+% a b))
-      (publish b))))
+(defcircuit f [^:secret ^[u64 25] A]
+  (publish (k/keccak-f A)))

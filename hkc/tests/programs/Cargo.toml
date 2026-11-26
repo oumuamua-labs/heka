@@ -1,0 +1,66 @@
+[package]
+name = "heka-suite"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+hekate-core = { version = "=0.39.0", default-features = false, features = ["std", "blake3"] }
+hekate-math = { version = "=0.13.0", default-features = false }
+hekate-program = { version = "=0.39.0", default-features = false, features = ["blake3"] }
+subtle = { version = "2.6.1", default-features = false, features = ["i128"] }
+zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
+
+[dev-dependencies]
+hekate-crypto = { version = "=0.39.0", default-features = false, features = ["blake3"] }
+hekate-prover-sys = { version = "=0.39.0", default-features = false, features = ["blake3", "public"] }
+hekate-scribble = { version = "=0.39.0", default-features = false }
+hekate-sdk = { version = "=0.39.0", default-features = false, features = ["std", "blake3"] }
+hekate-testkit = { version = "=0.39.0", default-features = false, features = ["blake3", "public"] }
+hekate-verifier = { version = "=0.39.0", default-features = false, features = ["std"] }
+
+[package.metadata.heka]
+root = "."
+
+[[package.metadata.heka.instance]]
+name = "fib"
+circuit = "app.fib/fib"
+statics = ["10"]
+
+[[package.metadata.heka.instance]]
+name = "compress"
+circuit = "app.b3/compress"
+
+[[package.metadata.heka.instance]]
+name = "root"
+circuit = "app.root/root"
+statics = ["2"]
+
+[[package.metadata.heka.instance]]
+name = "permute"
+circuit = "app.keccak/f"
+
+[[package.metadata.heka.instance]]
+name = "hash"
+circuit = "app.sponge/hash"
+
+[[package.metadata.heka.instance]]
+name = "round_trip"
+circuit = "app.itype/c"
+
+[[package.metadata.heka.instance]]
+name = "squares"
+circuit = "app.field/squares"
+
+[[package.metadata.heka.instance]]
+name = "encoded"
+circuit = "app.itype/encoded"
+vectors = [["{:op 19 :rd 1 :funct3 0 :rs1 2 :imm 5}", "5308563"]]
+
+[[package.metadata.heka.instance]]
+name = "checked"
+circuit = "app.itype/checked"
+vectors = [["5308563", "{:op 19 :rd 1 :funct3 0 :rs1 2 :imm 5}"]]
+
+[workspace]

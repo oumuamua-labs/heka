@@ -2,7 +2,7 @@
 ;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 ;; SPDX-License-Identifier: MIT OR Apache-2.0
 
-(ns bench.keccak)
+(ns lib.keccak)
 
 (def RC [0x0000000000000001 0x0000000000008082 0x800000000000808a 0x8000000080008000
          0x000000000000808b 0x0000000080000001 0x8000000080008081 0x8000000000008009

@@ -2,7 +2,7 @@
 ;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 ;; SPDX-License-Identifier: MIT OR Apache-2.0
 
-(ns examples.itype)
+(ns lib.itype)
 
 (defstruct IType {:op (u 7), :rd (u 5), :funct3 (u 3), :rs1 (u 5), :imm (u 12)})
 

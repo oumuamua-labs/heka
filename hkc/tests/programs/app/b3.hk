@@ -1,0 +1,10 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.b3
+  (:require [lib.blake3 :as b3]))
+
+(defcircuit compress
+  [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t ^:secret ^u32 len ^:secret ^u32 flags]
+  (publish (b3/compress h m t len flags)))

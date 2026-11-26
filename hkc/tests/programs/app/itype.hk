@@ -1,0 +1,16 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.itype
+  (:require [lib.itype :as it]))
+
+(defcircuit c [^:secret ^u32 w]
+  (publish (it/decode w))
+  (assert= (it/encode (it/decode w)) w))
+
+(defcircuit encoded [^:secret ^it/IType i ^:secret ^u32 w]
+  (assert= (it/encode i) w))
+
+(defcircuit checked [^:public ^u32 w ^:secret ^it/IType i]
+  (assert= (it/encode i) w))

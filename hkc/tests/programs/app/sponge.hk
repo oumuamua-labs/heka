@@ -1,0 +1,10 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.sponge
+  (:require [hekate.sponge :as sponge]
+            [lib.keccak :as k]))
+
+(defcircuit hash [^:secret ^[[u64 17] 2] blocks]
+  (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))

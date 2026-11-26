@@ -1,0 +1,11 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.fib)
+
+(defcircuit fib [^:static n]
+  (loop [i 0, ^u32 a 0, ^u32 b 1]
+    (if (< i n)
+      (recur (inc i) b (+% a b))
+      (publish b))))
