@@ -9,10 +9,12 @@ mod roots;
 mod rust;
 mod text;
 
+pub mod vectors;
+
 pub(super) mod rows;
 
 pub use report::Report;
-pub use rust::Rust;
+pub use rust::{Misfit, Rust};
 pub use text::Text;
 
 use std::collections::{HashMap, HashSet};
@@ -138,6 +140,19 @@ impl Assembly {
         inputs: &[Value],
     ) -> core::result::Result<(ProgramInstance<F>, ProgramWitness<F>), Diagnostic> {
         plan::witness(self, interp, inputs).map_err(|error| fault::diagnostic(interp, error))
+    }
+
+    /// Gives the circuit's non-static `inputs` as the types
+    /// of their parameters, coerced as `witness` coerces them.
+    ///
+    /// # Errors
+    /// Inputs other than the circuit's in count, or one its type refuses.
+    pub fn coerce(
+        &self,
+        interp: &mut Interpreter,
+        inputs: &[Value],
+    ) -> core::result::Result<Vec<Value>, Diagnostic> {
+        plan::coerced(self, interp, inputs).map_err(|error| fault::diagnostic(interp, error))
     }
 
     pub(super) fn params(&self) -> &[(Value, Seed)] {

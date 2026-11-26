@@ -470,7 +470,11 @@ pub(super) fn constraints(assembly: &Assembly, table: usize) -> Result<ast::Cons
     })
 }
 
-fn coerced(assembly: &Assembly, interp: &mut Interpreter, inputs: &[Value]) -> Result<Vec<Value>> {
+pub(super) fn coerced(
+    assembly: &Assembly,
+    interp: &mut Interpreter,
+    inputs: &[Value],
+) -> Result<Vec<Value>> {
     let params = assembly.params();
 
     if inputs.len() != params.len() {

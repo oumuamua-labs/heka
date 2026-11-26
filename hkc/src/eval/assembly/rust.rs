@@ -4,6 +4,7 @@
 
 use std::fmt::{self, Write as _};
 use std::ptr;
+use std::rc::Rc;
 
 use hekate_core::trace::ColumnType;
 use hekate_program::permutation::Side;
@@ -40,7 +41,7 @@ pub struct Rust<'a> {
     plan: Plan<'a>,
     params: Vec<Param<'a>>,
     structs: Vec<Struct<'a>>,
-    published: Vec<Value>,
+    published: Vec<(Value, u32)>,
 }
 
 impl<'a> Rust<'a> {
@@ -91,6 +92,103 @@ impl<'a> Rust<'a> {
             structs,
             published,
         })
+    }
+
+    /// Prints `witness()` of module `module` called on `inputs` and,
+    /// where `published` holds the values `run` recorded, `instance()`
+    /// called on the public inputs and those values. Adds to `blocks`
+    /// every tower field the literals name.
+    ///
+    /// # Errors
+    /// Input or published value its slot's type does not take, or
+    /// published values other in count than the slots of `instance()`.
+    pub fn calls(
+        &self,
+        module: &str,
+        inputs: &[Value],
+        published: Option<&[Value]>,
+        blocks: &mut Vec<Tower>,
+    ) -> core::result::Result<(String, Option<String>), Misfit> {
+        if inputs.len() != self.params.len() {
+            return Err(Misfit::Input(inputs.len().min(self.params.len())));
+        }
+
+        let mut witness = format!("{module}::witness::<F>(");
+        for (at, (param, value)) in self.params.iter().zip(inputs).enumerate() {
+            self.literal(&mut witness, module, param.ty, value, blocks)
+                .ok_or(Misfit::Input(at))?;
+            witness.push_str(", ");
+        }
+
+        witness.push(')');
+
+        let Some(published) = published else {
+            return Ok((witness, None));
+        };
+
+        let mut instance = format!("{module}::instance::<F>(");
+
+        let publics = self.params.iter().zip(inputs).enumerate();
+        for (at, (param, value)) in publics.filter(|(_, (param, _))| param.public) {
+            self.literal(&mut instance, module, param.ty, value, blocks)
+                .ok_or(Misfit::Input(at))?;
+            instance.push_str(", ");
+        }
+
+        let mut kept = Vec::with_capacity(published.len());
+        for (at, value) in published.iter().enumerate() {
+            match leafless(value) {
+                Some(true) => {}
+                Some(false) => kept.push((at, value)),
+                None => return Err(Misfit::Published(at)),
+            }
+        }
+
+        let slots = self
+            .published
+            .iter()
+            .map(|&(_, count)| count as usize)
+            .sum();
+
+        let short = Misfit::Count {
+            published: kept.len(),
+            slots,
+        };
+
+        if kept.len() != slots {
+            return Err(short);
+        }
+
+        let mut values = kept.into_iter();
+        for (ty, count) in &self.published {
+            match count {
+                1 => {
+                    let (at, value) = values.next().ok_or(short)?;
+                    self.literal(&mut instance, module, ty, value, blocks)
+                        .ok_or(Misfit::Published(at))?;
+                }
+                _ => {
+                    let (element, _) = types::array(ty).ok_or(short)?;
+
+                    instance.push('[');
+
+                    for _ in 0..*count {
+                        let (at, value) = values.next().ok_or(short)?;
+                        self.literal(&mut instance, module, element, value, blocks)
+                            .ok_or(Misfit::Published(at))?;
+                        instance.push_str(", ");
+                    }
+
+                    instance.push(']');
+                }
+            }
+
+            instance.push_str(", ");
+        }
+
+        instance.push(')');
+
+        Ok((witness, Some(instance)))
     }
 
     fn body(&self, w: &mut String, uses: &mut Uses) -> fmt::Result {
@@ -298,7 +396,7 @@ impl<'a> Rust<'a> {
             w.write_str(", ")?;
         }
 
-        for (at, ty) in self.published.iter().enumerate() {
+        for (at, (ty, _)) in self.published.iter().enumerate() {
             write!(w, "published_{at}: ")?;
             self.ty(w, uses, ty, Scope::File)?;
             w.write_str(", ")?;
@@ -310,8 +408,8 @@ impl<'a> Rust<'a> {
             return writeln!(w, "Ok(ProgramInstance::new({rows}, Vec::new()))\n}}\n");
         }
 
-        let flat =
-            !publics.clone().any(|param| looped(param.ty)) && !self.published.iter().any(looped);
+        let flat = !publics.clone().any(|param| looped(param.ty))
+            && !self.published.iter().any(|(ty, _)| looped(ty));
 
         if flat {
             write!(w, "Ok(ProgramInstance::new({rows}, vec![")?;
@@ -320,7 +418,7 @@ impl<'a> Rust<'a> {
                 self.flatten(w, param.ty, &param.name, false, 0, Sink::Listed)?;
             }
 
-            for (at, ty) in self.published.iter().enumerate() {
+            for (at, (ty, _)) in self.published.iter().enumerate() {
                 self.flatten(w, ty, &format!("published_{at}"), false, 0, Sink::Listed)?;
             }
 
@@ -337,7 +435,7 @@ impl<'a> Rust<'a> {
             self.flatten(w, param.ty, &param.name, false, 0, Sink::Pushed)?;
         }
 
-        for (at, ty) in self.published.iter().enumerate() {
+        for (at, (ty, _)) in self.published.iter().enumerate() {
             self.flatten(w, ty, &format!("published_{at}"), false, 0, Sink::Pushed)?;
         }
 
@@ -588,6 +686,68 @@ impl<'a> Rust<'a> {
         }
     }
 
+    fn literal(
+        &self,
+        w: &mut String,
+        module: &str,
+        ty: &Value,
+        value: &Value,
+        blocks: &mut Vec<Tower>,
+    ) -> Option<()> {
+        match (&ty.0, &value.0) {
+            (Repr::Type(Type::Uint(width)), Repr::Word(word)) if word.width() == *width => {
+                match width {
+                    1 => write!(w, "{}", word.bits() == 1).ok(),
+                    _ => write!(w, "{}", word.bits()).ok(),
+                }
+            }
+            (Repr::Type(Type::Field(tower)), Repr::Field(field)) if field.tower() == *tower => {
+                if !blocks.contains(tower) {
+                    blocks.push(*tower);
+                }
+
+                write!(w, "{}({})", block(*tower), field.coordinates()).ok()
+            }
+            (Repr::Type(Type::Struct(data)), Repr::Record(record))
+                if Rc::ptr_eq(record.ty(), data) =>
+            {
+                let rust = self.lookup(data).ok()?;
+
+                write!(w, "{module}::types::{} {{ ", rust.name).ok()?;
+
+                let fields = rust.fields.iter().zip(&data.fields).zip(record.fields());
+                for ((name, (_, ty)), field) in fields {
+                    write!(w, "{name}: ").ok()?;
+                    self.literal(w, module, ty, field, blocks)?;
+                    w.push_str(", ");
+                }
+
+                w.push('}');
+
+                Some(())
+            }
+            (_, Repr::Vector(seq) | Repr::List(seq)) => {
+                let (element, count) = types::array(ty)?;
+
+                if seq.items().len() != count {
+                    return None;
+                }
+
+                w.push('[');
+
+                for item in seq.items() {
+                    self.literal(w, module, element, item, blocks)?;
+                    w.push_str(", ");
+                }
+
+                w.push(']');
+
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
     fn flatten(
         &self,
         w: &mut String,
@@ -819,6 +979,20 @@ enum Scope {
     Types,
 }
 
+/// Part of one vector `Rust::calls` cannot print into the call taking it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Misfit {
+    /// Input at this position, its parameter's type at odds with it.
+    Input(usize),
+
+    /// Value the evaluator published at this position,
+    /// at odds with the type of its slot in `instance()`.
+    Published(usize),
+
+    /// Count of values the evaluator published against the slots `instance()` takes.
+    Count { published: usize, slots: usize },
+}
+
 fn table_of(assembly: &Assembly, table: usize) -> Result<Table> {
     let mut cols = Vec::new();
     let mut reuses = Vec::new();
@@ -970,7 +1144,7 @@ fn published<'a>(
     assembly: &'a Assembly,
     interp: &Interpreter,
     structs: &mut Vec<Struct<'a>>,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<(Value, u32)>> {
     let effects = assembly.layout.schedule().staged().effects();
     let runs = &assembly.pins.publishes;
 
@@ -990,11 +1164,13 @@ fn published<'a>(
 
         collect(interp, ty, structs).map_err(refused)?;
 
-        published.push(match count {
+        let grouped = match count {
             1 => ty.clone(),
             _ => Value::vector(vec![ty.clone(), Value::count(count)])
                 .map_err(|_| refused(Fault::Rust("published value")))?,
-        });
+        };
+
+        published.push((grouped, count as u32));
 
         at += count;
     }
@@ -1041,10 +1217,7 @@ fn leaf_value(w: &mut String, leaf: Leaf, place: &str, sink: Sink) -> fmt::Resul
         Leaf::Bit | Leaf::Word(8 | 16 | 32 | 64) => format!("u128::from({place})"),
         Leaf::Word(width) => format!("fill::word(u128::from({place}), {width})?"),
         Leaf::Field(tower) => {
-            let receiver = match place.starts_with('*') {
-                true => format!("({place})"),
-                false => place.to_owned(),
-            };
+            let receiver = place.strip_prefix('*').unwrap_or(place);
 
             let coordinates = match sink {
                 Sink::Tape => format!("{receiver}.to_hardware().into_raw().0"),
@@ -1429,5 +1602,22 @@ fn suffix(arg: &Value) -> String {
         Repr::Type(Type::Uint(width)) => format!("U{width}"),
         Repr::Type(Type::Field(tower)) => format!("Gf{}", tower.bits()),
         _ => String::new(),
+    }
+}
+
+fn leafless(value: &Value) -> Option<bool> {
+    let all = |values: &[Value]| {
+        values.iter().try_fold(true, |all, value| {
+            let leafless = leafless(value)?;
+
+            Some(all && leafless)
+        })
+    };
+
+    match &value.0 {
+        Repr::Word(_) | Repr::Field(_) => Some(false),
+        Repr::Vector(seq) | Repr::List(seq) => all(seq.items()),
+        Repr::Record(record) => all(record.fields()),
+        _ => None,
     }
 }
