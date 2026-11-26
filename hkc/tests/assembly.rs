@@ -5,14 +5,15 @@
 use hekate_math::Block128;
 use hekate_program::Air;
 use hkc::eval::assembly::Assembly;
+use hkc::eval::assembly::vectors::{self, Fill};
 use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
 
-const FIB: &str = include_str!("programs/examples/fib.hk");
-const KECCAK: &str = include_str!("programs/bench/keccak.hk");
+const FIB: &str = include_str!("programs/app/fib.hk");
+const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 
-const PERMUTE: &str = "(ns app.keccak (:require [bench.keccak :as k]))\n\
+const PERMUTE: &str = "(ns app.keccak (:require [lib.keccak :as k]))\n\
                        (defcircuit f [^:secret ^[u64 25] A] (publish (k/keccak-f A)))";
 
 struct Session {
@@ -76,11 +77,11 @@ fn fib_report() {
     // Columns 0 to 63 hold the states' bits, 64 to 95 the carry arena,
     // 96 and 97 the states' words and 98 the gate of rows 0 to 14.
     assert_eq!(
-        session.assembled("examples.fib/fib", &["10"]),
+        session.assembled("app.fib/fib", &["10"]),
         format!(
-            "[:table examples.fib/fib 11 1 16]\n\
+            "[:table app.fib/fib 11 1 16]\n\
              {carries}\
-             [:root \"tail examples.fib/fib\" :tail :always 1]\n\
+             [:root \"tail app.fib/fib\" :tail :always 1]\n\
              [:root \"transition fib.hk:8:3\" :transition (bit 98) 2]\n\
              [:root \"transition fib.hk:8:3\" :transition (bit 98) 2]\n\
              [:fix 98 (cadence 1 15 0 [1])]\n\
@@ -95,7 +96,7 @@ fn fib_report() {
 fn fib_builds() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
-    let assembly = session.assemble("examples.fib/fib", &["10"]).unwrap();
+    let assembly = session.assemble("app.fib/fib", &["10"]).unwrap();
     let program = assembly.build::<Block128>(&session.interp).unwrap();
 
     assert_eq!(program.num_columns(), 99);
@@ -108,7 +109,7 @@ fn keccak_twin_round() {
 
     let report = session.assembled("app.keccak/f", &[]);
     let table = report
-        .split("[:table bench.keccak/keccak-f")
+        .split("[:table lib.keccak/keccak-f")
         .nth(1)
         .unwrap_or_else(|| panic!("{report}"));
 
@@ -148,7 +149,10 @@ fn published_slots() {
 
     assert_eq!(
         session.assembled("view/c", &[]),
-        "[:table view/c 1 1 1]\n[:slot 0 100 0]\n"
+        "[:table view/c 1 1 16]\n\
+         [:root \"pin view.hk:1:42\" :pin :always 2]\n\
+         [:fix 128 (sparse [0] [1])]\n\
+         [:slot 0 100 0]\n"
     );
 
     let mut session = Session::new(&[(
@@ -158,7 +162,12 @@ fn published_slots() {
 
     assert_eq!(
         session.assembled("leaf/c", &[]),
-        "[:table leaf/c 1 1 1]\n[:slot 0 0 0]\n[:slot 1 1 0]\n"
+        "[:table leaf/c 1 1 16]\n\
+         [:root \"pin leaf.hk:1:40\" :pin :always 2]\n\
+         [:root \"pin leaf.hk:1:56\" :pin :always 2]\n\
+         [:fix 2 (sparse [0] [1])]\n\
+         [:slot 0 0 0]\n\
+         [:slot 1 1 0]\n"
     );
 }
 
@@ -237,6 +246,23 @@ fn published_leaves_print() {
          F::from(u128::from(published_2.0)), ]",
         "leaves.push(x.to_hardware().into_raw().0);",
         "leaves.push(u128::from(y.to_hardware().into_raw().0));",
+    ];
+
+    for line in printed {
+        assert!(rust.contains(line), "{line}\n{rust}");
+    }
+
+    let mut session = Session::new(&[(
+        "arrays.hk",
+        "(ns arrays) (defcircuit c [^:secret ^[gf64 2] ys] (publish ys))",
+    )]);
+
+    let assembly = session.assemble("arrays/c", &[]).unwrap();
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+
+    let printed = [
+        "for x0 in &published_0 {\npublics.push(F::from(u128::from(x0.0)));\n}\n",
+        "for x0 in &ys {\nleaves.push(u128::from(x0.to_hardware().into_raw().0));\n}\n",
     ];
 
     for line in printed {
@@ -423,4 +449,101 @@ fn many_arguments_allowed() {
         !rust.contains("#[allow(clippy::too_many_arguments)]\npub fn instance"),
         "{rust}"
     );
+}
+
+#[test]
+fn full_table_keeps_cadence() {
+    let mut session = Session::new(&[(
+        "full.hk",
+        "(ns full)\n\
+         (defn ^:table ^{:protocol :pair} g [^u32 v]\n\
+           (loop [r 0, v v] (if (< r 3) (recur (inc r) (bit-xor v (nth [0 5 0] r))) v)))\n\
+         (defcircuit c [^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 a x] (if (< i 16) (recur (inc i) (g a)) (publish a))))",
+    )]);
+
+    let report = session.assembled("full/c", &[]);
+
+    // 16 calls of 4 rows fill all 64 rows of `g`. The constant 5 sits on
+    // row 1 of each call, where a cadence would end one row past the table.
+    assert!(report.contains("[:table full/g 4 16 64]"), "{report}");
+    assert!(
+        report.contains("[:fix 2 (cadence 4 16 0 [0 5 0 0])]"),
+        "{report}"
+    );
+}
+
+#[test]
+fn vectors_read_back() {
+    let mut session = Session::new(&[(
+        "vectors.hk",
+        "(ns vectors)\n\
+         (defstruct Pair {:lo (u 3) :hi gf8})\n\
+         (defcircuit c [^:static n ^:secret ^bit b ^:secret ^[u16 2] xs ^:secret ^Pair p\n\
+                        ^:secret ^gf128 g]\n\
+           (publish xs))",
+    )]);
+
+    let assembly = session.assemble("vectors/c", &["2"]).unwrap();
+    let vector = |fill| vectors::vector(&assembly, &session.interp, fill).unwrap();
+
+    assert_eq!(vector(Fill::Zeros), ["0", "[0 0]", "{:lo 0 :hi 0}", "0"]);
+
+    // Every leaf at its width's maximum: 1, 16, 3, 8 and 128 bits
+    assert_eq!(
+        vector(Fill::Ones),
+        [
+            "1",
+            "[65535 65535]",
+            "{:lo 7 :hi 255}",
+            "340282366920938463463374607431768211455",
+        ]
+    );
+
+    let seed = vectors::seed(0, "c", 0);
+    let drawn = vector(Fill::Drawn(seed));
+
+    assert_eq!(drawn, vector(Fill::Drawn(seed)));
+    assert_ne!(drawn, vector(Fill::Drawn(vectors::seed(0, "c", 1))));
+    assert_ne!(seed, vectors::seed(0, "d", 0));
+    assert_ne!(seed, vectors::seed(1, "c", 0));
+
+    let inputs: Vec<Value> = drawn
+        .iter()
+        .map(|text| session.loaded("vector.hk", text).unwrap())
+        .collect();
+
+    assembly
+        .coerce(&mut session.interp, &inputs)
+        .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&session.sources)));
+}
+
+#[test]
+fn drawn_vectors_independent() {
+    let mut session = Session::new(&[(
+        "drawn.hk",
+        "(ns drawn) (defcircuit c [^:secret ^[gf128 4] xs] (publish xs))",
+    )]);
+
+    let assembly = session.assemble("drawn/c", &[]).unwrap();
+
+    let mut leaves = Vec::new();
+    for at in 0..4 {
+        let fill = Fill::Drawn(vectors::seed(0, "c", at));
+        let vector = vectors::vector(&assembly, &session.interp, fill).unwrap();
+
+        leaves.extend(
+            vector[0]
+                .trim_matches(['[', ']'])
+                .split(' ')
+                .map(str::to_owned),
+        );
+    }
+
+    leaves.sort_unstable();
+    leaves.dedup();
+
+    // Four drawn vectors of four 128-bit leaves,
+    // distinct unless two streams overlap.
+    assert_eq!(leaves.len(), 16);
 }
