@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use hekate_core::config::MAX_FOLD_ARITY_LOG;
+
 use crate::rt::shape::range;
 use crate::source::Span;
 
@@ -15,6 +17,10 @@ use super::{Interpreter, VarId};
 
 /// The most rows heka gives any table, the largest power of two in `u32`.
 pub(super) const MAX_ROWS: u32 = 1 << 31;
+
+/// Fewest rows heka gives the main table, one fold round at hekate's
+/// largest arity, which the fold requires of the largest polynomial.
+const MAIN_ROWS: u32 = 1 << MAX_FOLD_ARITY_LOG;
 
 /// The scope of table top, outside every loop.
 const TOP: u32 = u32::MAX;
@@ -326,9 +332,14 @@ impl Timeline {
             let height = &mut self.tables[at as usize];
             let blocks = height.blocks;
 
+            let floor = match at {
+                0 => MAIN_ROWS,
+                _ => 1,
+            };
+
             height.height = match blocks {
                 0 => 0,
-                _ => (blocks * height.block).next_power_of_two(),
+                _ => (blocks * height.block).next_power_of_two().max(floor),
             };
 
             for index in range(tables[at as usize].calls) {
