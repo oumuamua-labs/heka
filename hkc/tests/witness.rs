@@ -51,7 +51,7 @@ const ROUND_TRIP: &str = "(ns app.itype (:require [lib.itype :as it]))\n\
                           (defcircuit c [^:secret ^u32 w] (assert= (it/encode (it/decode w)) w))";
 
 /// Each reader against the place of the value it reads.
-const READERS: [(&str, &[&str]); 37] = [
+const READERS: [(&str, &[&str]); 52] = [
     (
         "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y] (publish x) (publish y) (publish (+% x y)))",
         &["(as u32 5)", "(as u32 7)"],
@@ -308,6 +308,97 @@ const READERS: [(&str, &[&str]); 37] = [
            (publish x)\n\
            (loop ^{:unroll 2} [i 0, ^u32 a x] (if (< i 4) (recur (inc i) (+% a (f a))) (publish a))))",
         &["(as u32 9)"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 4) (recur (inc i) (+% (+% a a) (nth xs i))) (publish a))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (let [x (nth xs i)] (if (< i 2) (recur (inc i) (+% (+% a a) x)) (publish (+% a x))))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 2) (recur (inc i) (+% (+% a a) (nth xs i))) (publish a))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 6] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 2) (recur (inc i) (+% (+% a a) (nth xs (+ (* 3 i) 1)))) (publish a))))",
+        &["[1 2 3 4 5 6]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[[u32 3] 2] bs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 2)\n\
+               (let [b (nth bs i)] (recur (inc i) (+% (+% a a) (bit-xor (nth b 0) (+% (nth b 1) (nth b 2))))))\n\
+               (publish a))))",
+        &["[[1 2 3] [4 5 6]]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 6] xs]\n\
+           (publish xs)\n\
+           (loop [i 0, ^u32 a 0] (if (< i 3) (recur (inc i) (+% (+% a a) (nth xs (* 2 i)))) (publish a))))",
+        &["[1 2 3 4 5 6]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 6] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 3) (recur (inc i) (+% (+% a a) (nth (mapv (fn [x] (+% x 1)) xs) (* 2 i)))) (publish a))))",
+        &["[1 2 3 4 5 6]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 2)\n\
+               (recur (inc i) (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) (+% (+% b b) (nth xs (+ (* 2 j) 1)))) b)))\n\
+               (publish a))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 4) (recur (inc i) (+% (+% a a) (nth xs (- 3 i)))) (publish a))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 4) (recur (inc i) (+% (+% a a) (if (> i 0) (nth xs (- i 1)) 0))) (publish a))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 9] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 3) (recur (inc i) (+% (+% a a) (nth xs (* i i)))) (publish a))))",
+        &["[1 2 3 4 5 6 7 8 9]"],
+    ),
+    (
+        "(def PERM [2 0 3 1])\n\
+         (defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 4) (recur (inc i) (+% (+% a a) (nth xs (nth PERM i)))) (publish a))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 3] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 6) (recur (inc i) (+% (+% a a) (nth xs (mod i 3)))) (publish a))))",
+        &["[1 2 3]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 3) (recur (inc i) (+% (+% a a) (if (= (mod i 2) 0) (nth xs (+ i 0)) 0))) (publish a))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 2)\n\
+               (recur (inc i) (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) (+% (+% b b) (nth xs (as u8 (+ i j))))) b)))\n\
+               (publish a))))",
+        &["[1 2 3 4]"],
     ),
 ];
 
@@ -1615,4 +1706,95 @@ fn cut_corpus() {
     let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
 
     corpus(source, &inputs);
+}
+
+#[test]
+fn tape_forgery() {
+    let source = "(defcircuit c [^:secret ^[u32 4] xs]\n\
+                    (loop [i 0, ^u32 a 0]\n\
+                      (if (< i 2) (recur (inc i) (bit-xor a (nth xs (+ (* 2 i) 1)))) (publish a))))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let inputs = ["[286331153 572662306 858993459 1145324612]"];
+    assert_eq!(session.forged("c", &inputs, |_| {}), []);
+
+    let failed = session.forged("c", &inputs, |witness| {
+        let trace = &witness.trace;
+        let column = words(trace)
+            .find(|&column| {
+                cell::b32_at(trace, column, 0) == 572_662_306
+                    && cell::b32_at(trace, column, 1) == 1_145_324_612
+            })
+            .unwrap();
+
+        cell::xor_b32(&mut witness.trace, column, 2, 1);
+    });
+
+    assert_eq!(failed, [(2, "pin test.hk:3:39")]);
+}
+
+#[test]
+fn skipped_public_leaf_witness() {
+    let source = "(defcircuit c [^:public ^[u32 4] p ^:secret ^u32 x]\n\
+                    (loop [i 0, ^u32 a x] (if (< i 2) (recur (inc i) (+% a (nth p i))) (publish a))))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let inputs = ["[1 2 3 4]", "(as u32 5)"];
+
+    // The four leaves of p, then a = 5 + 1 + 2 from the two iterations the arm runs
+    assert_eq!(
+        session.witnessed("c", &[], &inputs),
+        [1u128, 2, 3, 4, 8].map(Block128::from)
+    );
+    assert_eq!(session.swept("c", &inputs), []);
+}
+
+#[test]
+fn affine_public_read_witness() {
+    let source = "(defcircuit c [^:public ^[u32 6] p ^:secret ^u32 x]\n\
+                    (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) (+% a (nth p (+ (* 2 i) 1)))) (publish a))))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let inputs = ["[1 2 3 4 5 6]", "(as u32 7)"];
+
+    // The six leaves of p, then a = 7 + 2 + 4 + 6 from the odd items
+    assert_eq!(
+        session.witnessed("c", &[], &inputs),
+        [1u128, 2, 3, 4, 5, 6, 19].map(Block128::from)
+    );
+    assert_eq!(session.swept("c", &inputs), []);
+}
+
+#[test]
+fn picked_tie_forgery() {
+    let source = "(defcircuit c [^:secret ^[u32 6] xs]\n\
+                    (publish xs)\n\
+                    (loop [i 0, ^u32 a 0] (if (< i 3) (recur (inc i) (bit-xor a (nth xs (* 2 i)))) (publish a))))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let inputs = ["[286331153 572662306 858993459 1145324612 1431655765 1717986918]"];
+    assert_eq!(session.forged("c", &inputs, |_| {}), []);
+
+    let failed = session.forged("c", &inputs, |witness| {
+        let trace = &witness.trace;
+        let column = words(trace)
+            .find(|&column| {
+                cell::b32_at(trace, column, 0) == 286_331_153
+                    && cell::b32_at(trace, column, 1) == 858_993_459
+            })
+            .unwrap();
+
+        cell::xor_b32(&mut witness.trace, column, 1, 1);
+    });
+
+    assert!(
+        failed
+            .iter()
+            .any(|&(row, label)| row == 1 && label.starts_with("tie ")),
+        "{failed:?}"
+    );
 }
