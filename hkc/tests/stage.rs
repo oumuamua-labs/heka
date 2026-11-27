@@ -161,7 +161,8 @@ fn secret_array_read_at_counter_streams_one_element_per_row() {
                (publish acc))))",
     );
 
-    assert!(text.contains(" stream u32 :witness [0 1 2 3] "), "{text}");
+    assert!(text.contains(" stream u32 :witness [] "), "{text}");
+    assert!(text.contains("[:tape 1 0 0 1 4]"), "{text}");
     assert!(!text.contains(" gather "), "{text}");
 }
 
@@ -456,7 +457,18 @@ fn unread_table_parameter_keeps_its_input() {
          (defcircuit c [^:secret ^u32 x] (publish (f x x)))",
     );
 
-    assert_eq!(text.matches(" input u32 :witness ").count(), 3, "{text}");
+    // The circuit's x takes slot 0 of its tape, and
+    // the table's x and y slots 0 and 1 of its own.
+    assert_eq!(
+        text.matches(" (input 0) u32 :witness ").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches(" (input 1) u32 :witness ").count(),
+        1,
+        "{text}"
+    );
 }
 
 #[test]
@@ -681,4 +693,194 @@ fn unroll_off_trip_refused() {
         ),
         "test.hk:2:1: error: loop unrolled by 3 runs a trip count that is no multiple of 3\n"
     );
+}
+
+#[test]
+fn strided_read_takes_tape() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 6] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 2) (recur (inc i) (+% a (nth xs (+ (* 3 i) 1)))) (publish a))))",
+    );
+
+    // Node 5 follows four unread inputs and the state, and reads slots 1 and 4
+    assert!(text.contains("[:tape 5 0 1 3 2]\n"), "{text}");
+    assert!(!text.contains(" gather "), "{text}");
+}
+
+#[test]
+fn offset_read_takes_tape() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 3) (recur (inc i) (+% a (nth xs (+ i 1)))) (publish a))))",
+    );
+
+    // Node 2 follows one unread input and the state, and reads slots 1 to 3
+    assert!(text.contains("[:tape 2 0 1 1 3]\n"), "{text}");
+}
+
+#[test]
+fn published_input_keeps_elements() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (publish xs)\n\
+           (loop [i 0, ^u32 a 0] (if (< i 4) (recur (inc i) (+% a (nth xs i))) (publish a))))",
+    );
+
+    assert!(text.contains(" stream u32 :witness [0 1 2 3] "), "{text}");
+    assert!(!text.contains("[:tape "), "{text}");
+}
+
+#[test]
+fn inner_stream_keeps_elements() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 2] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 2)\n\
+               (recur (inc i) (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) (+% b (nth xs j))) b)))\n\
+               (publish a))))",
+    );
+
+    assert!(text.contains(" stream u32 :witness [0 1] "), "{text}");
+    assert!(!text.contains("[:tape "), "{text}");
+}
+
+#[test]
+fn square_index_streams() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 9] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 3) (recur (inc i) (+% a (nth xs (* i i)))) (publish a))))",
+    );
+
+    assert!(text.contains(" stream u32 :witness [0 1 4] "), "{text}");
+    assert!(!text.contains("[:tape "), "{text}");
+}
+
+#[test]
+fn backward_read_takes_tape() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 4) (recur (inc i) (+% a (nth xs (- 3 i)))) (publish a))))",
+    );
+
+    // Node 1 follows the state and reads slots 3, 2, 1 and 0
+    assert!(text.contains("[:tape 1 0 3 -1 4]\n"), "{text}");
+}
+
+#[test]
+fn lagging_read_takes_tape() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 4) (recur (inc i) (+% a (if (> i 0) (nth xs (- i 1)) 0))) (publish a))))",
+    );
+
+    // Node 3 reads slots 0 to 2 from iteration 1 on
+    assert!(text.contains("[:tape 3 1 0 1 3]\n"), "{text}");
+}
+
+#[test]
+fn table_read_streams() {
+    let text = staged_text(
+        "(def PERM [2 0 3 1])\n\
+         (defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 4) (recur (inc i) (+% (+% a a) (nth xs (nth PERM i)))) (publish a))))",
+    );
+
+    assert!(text.contains(" stream u32 :witness [2 0 3 1] "), "{text}");
+}
+
+#[test]
+fn wrapped_read_streams() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 3] xs]\n\
+           (loop [i 0, ^u32 a 0] (if (< i 6) (recur (inc i) (+% (+% a a) (nth xs (mod i 3)))) (publish a))))",
+    );
+
+    assert!(
+        text.contains(" stream u32 :witness [0 1 2 0 1 2] "),
+        "{text}"
+    );
+}
+
+#[test]
+fn holed_read_streams() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 3) (recur (inc i) (+% a (if (= (mod i 2) 0) (nth xs (+ i 0)) 0))) (publish a))))",
+    );
+
+    // Iteration 1 reads no item, and its place holds constant 0, a zero of u32
+    assert!(text.contains(" stream u32 :witness [0 (c 0) 2] "), "{text}");
+}
+
+#[test]
+fn run_dependent_index_gathers() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 2)\n\
+               (recur (inc i) (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) (+% b (nth xs (as u8 (+ i j))))) b)))\n\
+               (publish a))))",
+    );
+
+    assert!(text.contains(" gather u32 "), "{text}");
+}
+
+#[test]
+fn index_past_items_reads_none() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 3) (let [k (* i 10)] (recur (inc i) (+% a (if (= i 0) (nth xs k) 0)))) (publish a))))",
+    );
+
+    // k runs 0, 10, 20, and only iteration 0 names one of the four items
+    assert!(text.contains("[:tape 5 0 0 1 1]\n"), "{text}");
+}
+
+#[test]
+fn malformed_tape_is_refused() {
+    let source = "(defcircuit c [^:secret ^[u32 6] xs]\n\
+                    (loop [i 0, ^u32 a 0]\n\
+                      (if (< i 2)\n\
+                        (recur (inc i) (+% a (+% (nth xs (* 3 i)) (+% (nth xs (+ (* 3 i) 1)) (nth xs (+ (* 3 i) 2))))))\n\
+                        (publish a))))";
+
+    let cases = [
+        (
+            "[:tape 1 0 0 3 2]",
+            "[:tape 0 0 0 3 2]",
+            "18:8: error: expected stream of no element nodes",
+        ),
+        (
+            "[:tape 2 0 1 3 2]\n[:tape 3 0 2 3 2]",
+            "[:tape 3 0 2 3 2]\n[:tape 2 0 1 3 2]",
+            "20:8: error: expected node past the last strided one",
+        ),
+        (
+            "[:tape 1 0 0 3 2]",
+            "[:tape 1 0 0 0 2]",
+            "18:1: error: expected tape of one slot or more, one apart or more",
+        ),
+        (
+            "[:tape 1 0 0 3 2]",
+            "[:tape 1 0 0 3 0]",
+            "18:1: error: expected tape of one slot or more, one apart or more",
+        ),
+    ];
+
+    for (from, to, expected) in cases {
+        let mut session = Session::new(&[]);
+        session.load("test.hk", source);
+
+        let text = session.stage("c", &[]).replacen(from, to, 1);
+        let error = Staged::read(&mut session.interp, &mut session.sources, &text).unwrap_err();
+
+        assert_eq!(
+            error.display(&session.sources).to_string(),
+            format!("staged:{expected}\n"),
+            "{to}"
+        );
+    }
 }
