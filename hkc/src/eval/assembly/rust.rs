@@ -115,6 +115,7 @@ impl<'a> Rust<'a> {
 
         let mut witness = format!("{module}::witness::<F>(");
         for (at, (param, value)) in self.params.iter().zip(inputs).enumerate() {
+            witness.push_str(sigil(param.ty));
             self.literal(&mut witness, module, param.ty, value, blocks)
                 .ok_or(Misfit::Input(at))?;
             witness.push_str(", ");
@@ -130,6 +131,7 @@ impl<'a> Rust<'a> {
 
         let publics = self.params.iter().zip(inputs).enumerate();
         for (at, (param, value)) in publics.filter(|(_, (param, _))| param.public) {
+            instance.push_str(sigil(param.ty));
             self.literal(&mut instance, module, param.ty, value, blocks)
                 .ok_or(Misfit::Input(at))?;
             instance.push_str(", ");
@@ -161,6 +163,8 @@ impl<'a> Rust<'a> {
 
         let mut values = kept.into_iter();
         for (ty, count) in &self.published {
+            instance.push_str(sigil(ty));
+
             match count {
                 1 => {
                     let (at, value) = values.next().ok_or(short)?;
@@ -311,6 +315,14 @@ impl<'a> Rust<'a> {
             w.write_str(" }")
         })?;
 
+        list(w, "strided", &plan.strided, |w, strided| {
+            write!(
+                w,
+                "plan::Strided {{ first: {}, base: {}, stride: {}, count: {} }}",
+                strided.first, strided.base, strided.stride, strided.count
+            )
+        })?;
+
         values_literal(w, "staged", &plan.staged)?;
         list(w, "slots", &plan.slots, |w, slot| write!(w, "{slot:?}"))?;
 
@@ -391,13 +403,13 @@ impl<'a> Rust<'a> {
         w.write_str("pub fn instance<F: TowerField>(")?;
 
         for param in publics.clone() {
-            write!(w, "{}: ", param.name)?;
+            write!(w, "{}: {}", param.name, sigil(param.ty))?;
             self.ty(w, uses, param.ty, Scope::File)?;
             w.write_str(", ")?;
         }
 
         for (at, (ty, _)) in self.published.iter().enumerate() {
-            write!(w, "published_{at}: ")?;
+            write!(w, "published_{at}: {}", sigil(ty))?;
             self.ty(w, uses, ty, Scope::File)?;
             w.write_str(", ")?;
         }
@@ -415,11 +427,13 @@ impl<'a> Rust<'a> {
             write!(w, "Ok(ProgramInstance::new({rows}, vec![")?;
 
             for param in publics {
-                self.flatten(w, param.ty, &param.name, false, 0, Sink::Listed)?;
+                let borrowed = borrowed(param.ty);
+                self.flatten(w, param.ty, &param.name, borrowed, 0, Sink::Listed)?;
             }
 
             for (at, (ty, _)) in self.published.iter().enumerate() {
-                self.flatten(w, ty, &format!("published_{at}"), false, 0, Sink::Listed)?;
+                let place = format!("published_{at}");
+                self.flatten(w, ty, &place, borrowed(ty), 0, Sink::Listed)?;
             }
 
             return w.write_str("]))\n}\n\n");
@@ -432,11 +446,13 @@ impl<'a> Rust<'a> {
         )?;
 
         for param in publics {
-            self.flatten(w, param.ty, &param.name, false, 0, Sink::Pushed)?;
+            let borrowed = borrowed(param.ty);
+            self.flatten(w, param.ty, &param.name, borrowed, 0, Sink::Pushed)?;
         }
 
         for (at, (ty, _)) in self.published.iter().enumerate() {
-            self.flatten(w, ty, &format!("published_{at}"), false, 0, Sink::Pushed)?;
+            let place = format!("published_{at}");
+            self.flatten(w, ty, &place, borrowed(ty), 0, Sink::Pushed)?;
         }
 
         writeln!(w, "Ok(ProgramInstance::new({rows}, publics))\n}}\n")
@@ -455,7 +471,7 @@ impl<'a> Rust<'a> {
         w.write_str("pub fn witness<F: TowerField>(")?;
 
         for param in &self.params {
-            write!(w, "{}: ", param.name)?;
+            write!(w, "{}: {}", param.name, sigil(param.ty))?;
             self.ty(w, uses, param.ty, Scope::File)?;
             w.write_str(", ")?;
         }
@@ -466,11 +482,7 @@ impl<'a> Rust<'a> {
             return w.write_str("fill::fill(&PLAN, Zeroizing::new(Vec::new()))\n}\n\n");
         }
 
-        let main = &self.plan.tables[0];
-        let leaves = self.plan.nodes[range(main.nodes)]
-            .iter()
-            .filter(|node| matches!(node.op, plan::Op::Input))
-            .count();
+        let leaves = self.plan.inputs(0);
 
         writeln!(
             w,
@@ -478,7 +490,7 @@ impl<'a> Rust<'a> {
         )?;
 
         for param in &self.params {
-            self.flatten(w, param.ty, &param.name, false, 0, Sink::Tape)?;
+            self.flatten(w, param.ty, &param.name, borrowed(param.ty), 0, Sink::Tape)?;
         }
 
         w.write_str("fill::fill(&PLAN, leaves)\n}\n\n")
@@ -1246,6 +1258,17 @@ fn looped(ty: &Value) -> bool {
     }
 }
 
+fn borrowed(ty: &Value) -> bool {
+    !matches!(&ty.0, Repr::Type(Type::Uint(_) | Type::Field(_)))
+}
+
+fn sigil(ty: &Value) -> &'static str {
+    match borrowed(ty) {
+        true => "&",
+        false => "",
+    }
+}
+
 fn list<T>(
     w: &mut String,
     name: &str,
@@ -1332,11 +1355,12 @@ fn node_literal(w: &mut String, uses: &mut Uses, node: &plan::Node) -> fmt::Resu
 
 fn op_literal(w: &mut String, uses: &mut Uses, op: plan::Op) -> fmt::Result {
     match op {
-        plan::Op::Input => w.write_str("plan::Op::Input"),
+        plan::Op::Input(slot) => write!(w, "plan::Op::Input({slot})"),
         plan::Op::Fixed(series) => write!(w, "plan::Op::Fixed({series})"),
         plan::Op::State(at) => write!(w, "plan::Op::State({at})"),
         plan::Op::Hint => w.write_str("plan::Op::Hint"),
         plan::Op::Stream => w.write_str("plan::Op::Stream"),
+        plan::Op::Tape(at) => write!(w, "plan::Op::Tape({at})"),
         plan::Op::Returned(call) => write!(w, "plan::Op::Returned({call})"),
         plan::Op::Entry(kernel) => {
             w.write_str("plan::Op::Entry(")?;

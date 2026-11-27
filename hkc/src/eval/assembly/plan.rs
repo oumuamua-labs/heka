@@ -34,6 +34,7 @@ struct Lowering<'a> {
     assembly: &'a Assembly,
     args: Vec<plan::Arg>,
     consts: Vec<plan::Const>,
+    strided: Vec<plan::Strided>,
     known: HashMap<(u128, u8, Option<Tower>), u32>,
 }
 
@@ -48,11 +49,23 @@ impl Lowering<'_> {
         let field = field_of(data.ty);
 
         let (op, args) = match data.op {
-            Op::Input => (plan::Op::Input, (0, 0)),
+            Op::Input(slot) => (plan::Op::Input(slot), (0, 0)),
             Op::Column(column) => (plan::Op::Fixed(column), (0, 0)),
             Op::State => (self.state(node), (0, 0)),
             Op::Hint => (plan::Op::Hint, self.args(args, |_| field, None)?),
-            Op::Stream => (plan::Op::Stream, self.args(args, |_| field, None)?),
+            Op::Stream => match staged.strided(node) {
+                Some(tape) => {
+                    self.strided.push(plan::Strided {
+                        first: tape.first,
+                        base: tape.base,
+                        stride: tape.stride,
+                        count: tape.count,
+                    });
+
+                    (plan::Op::Tape(self.strided.len() as u32 - 1), (0, 0))
+                }
+                None => (plan::Op::Stream, self.args(args, |_| field, None)?),
+            },
             Op::Returned(call) => (plan::Op::Returned(call), (0, 0)),
             Op::Computed(name) => match layout.computed(node) {
                 Some(entry) => (
@@ -230,6 +243,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
         assembly,
         args: Vec::new(),
         consts: Vec::new(),
+        strided: Vec::new(),
         known: HashMap::new(),
     };
 
@@ -332,7 +346,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
         .map(|table| {
             staged.nodes()[range(table.nodes)]
                 .iter()
-                .filter(|node| node.op == Op::Input)
+                .filter(|node| matches!(node.op, Op::Input(_)))
                 .map(|node| field_of(node.ty))
                 .collect()
         })
@@ -404,6 +418,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
             rows: Cow::Borrowed(&pinned.rows),
         },
         series: Cow::Owned(series),
+        strided: Cow::Owned(lowering.strided),
         staged: Values {
             store: store.view(),
             runs: Cow::Borrowed(runs),
@@ -533,26 +548,41 @@ pub(super) fn coerced(
 fn leaves(staged: &Staged, inputs: &[Value]) -> Result<Zeroizing<Vec<u128>>> {
     let table = staged.tables()[0];
 
-    let nodes: Vec<_> = staged.nodes()[range(table.nodes)]
-        .iter()
-        .filter(|node| node.op == Op::Input)
-        .collect();
+    let mut slots = Vec::new();
+    for at in range(table.nodes) {
+        let node = &staged.nodes()[at];
+        match (node.op, staged.strided(at as u32)) {
+            (Op::Input(slot), _) => slots.push((i64::from(slot), node)),
+            (Op::Stream, Some(tape)) => slots.extend((0..tape.count).map(|step| {
+                let slot = i64::from(tape.base) + i64::from(tape.stride) * i64::from(step);
+
+                (slot, node)
+            })),
+            _ => {}
+        }
+    }
+
+    slots.sort_unstable_by_key(|&(slot, _)| slot);
 
     let mut flat = Vec::new();
     for input in inputs {
         flatten(input, &mut flat);
     }
 
-    if flat.len() != nodes.len() {
+    if flat.len() != slots.len() {
         return Err(Fault::Length {
-            expected: nodes.len() as u64,
+            expected: slots.len() as u64,
             got: flat.len() as u64,
         }
         .into());
     }
 
     let mut values = Zeroizing::new(Vec::with_capacity(flat.len()));
-    for (leaf, node) in flat.iter().zip(&nodes) {
+    for (at, (leaf, &(slot, node))) in flat.iter().zip(&slots).enumerate() {
+        if slot != at as i64 {
+            return Err(Fault::Form("stage", "one input or tape slot per leaf").into());
+        }
+
         let secret = node.seed.kind == SeedKind::Secret;
         let value =
             scalar(leaf, node.ty).map_err(|error| error.withheld(secret).at(node.seed.span))?;
