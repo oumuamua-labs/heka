@@ -260,7 +260,8 @@ impl Demand {
             let node = &staged.nodes()[at];
             let op = node.op;
 
-            if op == Op::Input && self.streams[at] > 0 && !self.streamed_only(staged, at) {
+            if matches!(op, Op::Input(_)) && self.streams[at] > 0 && !self.streamed_only(staged, at)
+            {
                 self.needs[at].word = true;
             }
 
@@ -276,7 +277,7 @@ impl Demand {
 
             let public = public_leaf(staged, at) && !self.streamed_only(staged, at);
 
-            if (table_at > 0 && op == Op::Input) || public || carries {
+            if (table_at > 0 && matches!(op, Op::Input(_))) || public || carries {
                 self.needs[at].word = true;
                 self.whole[at] = true;
             }
@@ -286,7 +287,7 @@ impl Demand {
 
             self.commits[at] |= match op {
                 Op::State | Op::Returned(_) | Op::Commit => true,
-                Op::Input | Op::Stream | Op::Hint => read,
+                Op::Input(_) | Op::Stream | Op::Hint => read,
                 Op::Prim(_) | Op::Select => self.whole[at] || bits,
                 Op::Gather => self.whole[at],
                 _ => false,
@@ -322,11 +323,18 @@ impl Demand {
                 None => (2, usize::MAX),
             };
 
-            for &arg in staged.args()[range(node.args)].iter().take(reach) {
+            let guard = staged.guard(at as u32);
+            let elements = staged.args()[range(node.args)].iter().enumerate();
+
+            for (k, &arg) in elements.take(reach) {
+                if !staged.marks(guard, k as u32) {
+                    continue;
+                }
+
                 if let Arg::Term(term) = arg {
                     let element = term.index();
                     match staged.nodes()[element].op {
-                        Op::Input => self.streams[element] += rows,
+                        Op::Input(_) => self.streams[element] += rows,
                         _ => self.needs[element].word = true,
                     }
                 }
@@ -434,7 +442,7 @@ impl Demand {
             let node = &staged.nodes()[at];
 
             let pin = match node.op {
-                Op::Input | Op::State if !self.streamed_only(staged, at) => {
+                Op::Input(_) | Op::State if !self.streamed_only(staged, at) => {
                     overrides.iter().find(|pin| pin.binding == node.span)
                 }
                 Op::Stream => self.stream_pin(staged, at, overrides)?,
@@ -516,9 +524,14 @@ impl Demand {
 
             let looped = &staged.loops()[stream as usize];
             let (start, block) = (schedule.start(stream), schedule.block(stream));
+            let guard = staged.guard(at as u32);
 
             // Staging aligns stream: iteration k of its loop reads element k
             for (iteration, &arg) in (0..=looped.trip).zip(operands) {
+                if !staged.marks(guard, iteration) {
+                    continue;
+                }
+
                 let inside = match arg {
                     Arg::Term(term) => schedule.ready_in(term.index() as u32, scope).is_some(),
                     Arg::Const(_) => false,
@@ -563,7 +576,7 @@ impl Demand {
 
             if let Some(row) = inputs {
                 for at in range(table.nodes) {
-                    if staged.nodes()[at].op == Op::Input {
+                    if matches!(staged.nodes()[at].op, Op::Input(_)) {
                         readers.push(((None, row), Arg::Term(TermId::new(at as u32))));
                     }
                 }
@@ -1008,7 +1021,7 @@ impl Demand {
 
             let free = matches!(
                 node.op,
-                Op::Input | Op::State | Op::Stream | Op::Hint | Op::Returned(_)
+                Op::Input(_) | Op::State | Op::Stream | Op::Hint | Op::Returned(_)
             );
 
             let pinned = self.commits[at]
@@ -1068,7 +1081,7 @@ impl Demand {
             {
                 let run = &staged.loops()[looped as usize];
                 let (start, block) = (schedule.start(looped), schedule.block(looped));
-                let elements = &args[range(node.args)];
+                let (elements, guard) = (&args[range(node.args)], staged.guard(index));
 
                 for (k, &arg) in elements.iter().enumerate().take(run.trip as usize + 1) {
                     let tied = match arg {
@@ -1076,7 +1089,7 @@ impl Demand {
                         Arg::Const(_) => true,
                     };
 
-                    if !tied {
+                    if !tied || !staged.marks(guard, k as u32) {
                         continue;
                     }
 
@@ -1199,7 +1212,7 @@ impl Demand {
     /// Whether input `at` is read through one stream row alone,
     /// that row then holding it with no column of its own.
     fn streamed_only(&self, staged: &Staged, at: usize) -> bool {
-        let input = staged.nodes()[at].op == Op::Input;
+        let input = matches!(staged.nodes()[at].op, Op::Input(_));
 
         input && self.streams[at] == 1 && self.needs[at] == Need::default()
     }
@@ -1213,7 +1226,13 @@ impl Demand {
         at: usize,
         overrides: &'a [Override],
     ) -> Result<Option<&'a Override>> {
-        let elements = &staged.args()[range(staged.nodes()[at].args)];
+        let node = &staged.nodes()[at];
+
+        if staged.strided(at as u32).is_some() {
+            return Ok(overrides.iter().find(|pin| pin.binding == node.seed.span));
+        }
+
+        let elements = &staged.args()[range(node.args)];
 
         let pinned = |arg: Arg| leaf_pin(staged, arg, overrides);
 
@@ -1673,7 +1692,7 @@ fn leaf_pin<'a>(staged: &Staged, arg: Arg, overrides: &'a [Override]) -> Option<
     let leaf = &staged.nodes()[term.index()];
 
     match leaf.op {
-        Op::Input => overrides.iter().find(|pin| pin.binding == leaf.span),
+        Op::Input(_) => overrides.iter().find(|pin| pin.binding == leaf.span),
         _ => None,
     }
 }
@@ -1681,7 +1700,7 @@ fn leaf_pin<'a>(staged: &Staged, arg: Arg, overrides: &'a [Override]) -> Option<
 fn public_leaf(staged: &Staged, at: usize) -> bool {
     let node = &staged.nodes()[at];
 
-    node.op == Op::Input && node.seed.kind == SeedKind::Public
+    matches!(node.op, Op::Input(_)) && node.seed.kind == SeedKind::Public
 }
 
 fn join(need: &mut Need, other: Need) {
@@ -1732,7 +1751,7 @@ fn answers(schedule: &Schedule, table: &Table) -> (Option<u32>, Option<u32>) {
     let staged = schedule.staged();
 
     let inputs = range(table.nodes)
-        .filter(|&at| staged.nodes()[at].op == Op::Input)
+        .filter(|&at| matches!(staged.nodes()[at].op, Op::Input(_)))
         .map(|at| schedule.row(at as u32))
         .max();
 
