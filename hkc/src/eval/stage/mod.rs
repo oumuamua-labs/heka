@@ -45,6 +45,7 @@ pub struct Staged {
     calls: Vec<Call>,
     effects: Vec<Effect>,
     guards: Vec<(u32, Rows)>,
+    strided: Vec<(u32, Strided)>,
 }
 
 impl Staged {
@@ -121,6 +122,27 @@ impl Staged {
         }
     }
 
+    /// Tells whether `rows` marks `iteration` of
+    /// its loop, counted from the loop's first row.
+    pub(super) fn marks(&self, rows: Rows, iteration: u32) -> bool {
+        match rows {
+            Rows::Every => true,
+            Rows::Marked(column) => self.value(column, iteration) != 0,
+            Rows::Never => false,
+        }
+    }
+
+    /// Gives the slots stream `node` reads off its table's
+    /// tape, none for stream whose elements are nodes.
+    pub(super) fn strided(&self, node: u32) -> Option<Strided> {
+        let at = self
+            .strided
+            .binary_search_by_key(&node, |&(at, _)| at)
+            .ok()?;
+
+        Some(self.strided[at].1)
+    }
+
     /// Values fixed column `column` stores for the rows its shape
     /// names, which every other row of its loop holds at zero.
     pub(super) fn values(&self, column: u32) -> impl Iterator<Item = u128> + '_ {
@@ -173,6 +195,17 @@ pub(super) struct Node {
     pub(super) span: Span,
     pub(super) seed: Seed,
     pub(super) args: (u32, u32),
+}
+
+/// Slots of its table's tape one stream reads in place of
+/// element nodes, `base + stride · (k − first)` on each of
+/// its `count` iterations from `first`, the `k`-th of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Strided {
+    pub(super) first: u32,
+    pub(super) base: u32,
+    pub(super) stride: i32,
+    pub(super) count: u32,
 }
 
 /// Static operand of node.
@@ -451,5 +484,7 @@ pub(crate) fn stage(interp: &mut Interpreter, checked: &Checked) -> Result<Stage
 
     slice.run(interp)?;
 
-    build::build(checked, &plan, &kept, &wants, slice)
+    let (kept, strided) = slice::tapes(checked, &plan, kept, &wants, &slice.requests);
+
+    build::build(checked, &plan, &kept, &strided, &wants, slice)
 }

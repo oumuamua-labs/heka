@@ -21,11 +21,12 @@ use crate::eval::types::uint_name;
 use crate::eval::value::{Field, Repr, Static, Value, Word};
 use crate::eval::{Interpreter, VarId};
 
-use super::{Call, Column, Constant, Effect, Loop, Node, Path, Rows, Staged, State, Table};
+use super::{
+    Call, Column, Constant, Effect, Loop, Node, Path, Rows, Staged, State, Strided, Table,
+};
 
-const OPS: [Op; 9] = [
+const OPS: [Op; 8] = [
     Op::Placeholder,
-    Op::Input,
     Op::State,
     Op::Hint,
     Op::Select,
@@ -130,6 +131,17 @@ impl Text<'_> {
             f.write_str("]\n")?;
         }
 
+        let from = staged.strided.partition_point(|&(node, _)| node < first);
+        let to = staged.strided.partition_point(|&(node, _)| node < end);
+
+        for &(node, tape) in &staged.strided[from..to] {
+            writeln!(
+                f,
+                "[:tape {node} {} {} {} {}]",
+                tape.first, tape.base, tape.stride, tape.count
+            )?;
+        }
+
         if table.results.1 > 0 {
             f.write_str("[:results ")?;
             self.operands(f, table.results)?;
@@ -144,7 +156,7 @@ impl Text<'_> {
 
         match node.op {
             Op::Prim(name) | Op::Computed(name) => write!(f, "({} {name})", op_word(node.op))?,
-            Op::Returned(index) | Op::Column(index) => {
+            Op::Input(index) | Op::Returned(index) | Op::Column(index) => {
                 write!(f, "({} {index})", op_word(node.op))?;
             }
             op => f.write_str(op_word(op))?,
@@ -287,6 +299,7 @@ impl<'a> Reading<'a> {
             "call" => self.call(form),
             "effect" => self.effect(form),
             "guard" => self.guard(form),
+            "tape" => self.tape(form),
             "results" => self.results(form),
             _ => Err(self.expected(form, "record of staged graph")),
         }
@@ -578,6 +591,44 @@ impl<'a> Reading<'a> {
         Ok(())
     }
 
+    fn tape(&mut self, form: Datum) -> Result<(), Diagnostic> {
+        self.within(form)?;
+
+        let [_, node, first, base, stride, count] = self.tuple(form)?;
+
+        let at = self.index_in(node, self.nodes(), "node of its table read before it")?;
+
+        if self
+            .staged
+            .strided
+            .last()
+            .is_some_and(|&(last, _)| last >= at)
+        {
+            return Err(self.expected(node, "node past the last strided one"));
+        }
+
+        let stream = self.staged.nodes[at as usize];
+
+        if stream.op != Op::Stream || stream.args.1 > 0 {
+            return Err(self.expected(node, "stream of no element nodes"));
+        }
+
+        let tape = Strided {
+            first: self.index(first)?,
+            base: self.index(base)?,
+            stride: self.step(stride)?,
+            count: self.index(count)?,
+        };
+
+        if tape.stride == 0 || tape.count == 0 {
+            return Err(self.expected(form, "tape of one slot or more, one apart or more"));
+        }
+
+        self.staged.strided.push((at, tape));
+
+        Ok(())
+    }
+
     fn results(&mut self, form: Datum) -> Result<(), Diagnostic> {
         self.within(form)?;
 
@@ -698,6 +749,7 @@ impl<'a> Reading<'a> {
                 ("computed", &[name]) => builtins::prim(self.symbol(name)?)
                     .map(Op::Computed)
                     .ok_or_else(|| self.expected(name, "builtin name or `bit`")),
+                ("input", &[slot]) => self.index(slot).map(Op::Input),
                 ("returned", &[call]) => self
                     .forward_ref(call, |staged| staged.calls.len())
                     .map(Op::Returned),
@@ -872,6 +924,22 @@ impl<'a> Reading<'a> {
 
     fn index(&self, datum: Datum) -> Result<u32, Diagnostic> {
         u32::try_from(self.int(datum)?).map_err(|_| self.expected(datum, "index"))
+    }
+
+    fn step(&self, datum: Datum) -> Result<i32, Diagnostic> {
+        let step = match self.forest.kind(datum) {
+            Kind::Int(int) => {
+                i32::try_from(int.magnitude())
+                    .ok()
+                    .map(|step| match int.negative() {
+                        true => -step,
+                        false => step,
+                    })
+            }
+            _ => None,
+        };
+
+        step.ok_or_else(|| self.expected(datum, "step of 32 bits"))
     }
 
     fn index_in(&self, datum: Datum, within: Range<usize>, what: &str) -> Result<u32, Diagnostic> {
@@ -1147,7 +1215,7 @@ fn value(constant: Constant) -> Value {
 fn op_word(op: Op) -> &'static str {
     match op {
         Op::Placeholder => "placeholder",
-        Op::Input => "input",
+        Op::Input(_) => "input",
         Op::State => "state",
         Op::Hint => "hint",
         Op::Prim(_) => "prim",

@@ -11,14 +11,14 @@ use crate::eval::builtins::{self, Builtin};
 use crate::eval::check::{Arm, Checked, EffectKind, Looped};
 use crate::eval::fault::{Error, Fault, Result, Tag};
 use crate::eval::prim::Entry;
-use crate::eval::term::{Arg, Graph, Op, Phase, Scalar, TermId};
+use crate::eval::term::{Arg, Graph, Op, Phase, Scalar, SeedKind, TermId};
 use crate::eval::types;
 use crate::eval::value::{Field, Repr, Value, Word};
 use crate::rt::shape::range;
 use crate::source::Span;
 
 use super::shape::Encoder;
-use super::{NONE, Plan};
+use super::{NONE, Plan, Strided};
 
 /// What each column of the slice records on each row of its loop.
 #[derive(Clone, Copy)]
@@ -38,21 +38,107 @@ pub(super) enum Source {
     /// Whether this nested loop ran during the row.
     Ran(u32),
 
-    /// Whether the row comes before this row of its run.
-    Below(u32),
+    /// Whether the row's iteration reads one of the `count` items of
+    /// its stream as request `index` names them, or comes below `count`
+    /// where no request names them. The slice fills it once it ends.
+    Picks { index: u32, count: u32 },
 }
 
-/// Column the slice fills over the rows of `owner`, repeating
-/// its last value on rows where no reader runs. It stays `aligned`
-/// while every value computed for its rows equals its row.
+/// Item index each iteration of its loop names through one request, the
+/// same on every run, kept where some stream reads the request as index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Items {
+    /// No stream reads the request as index.
+    Unread,
+
+    /// Item each iteration named on its fresh rows, none where none arose.
+    Named(Vec<Option<u32>>),
+
+    /// Iteration whose runs named different items, or item past `u32`.
+    Broken,
+}
+
+impl Items {
+    fn take(&mut self, row: u32, value: u128) -> i64 {
+        let Self::Named(table) = self else {
+            return 0;
+        };
+
+        let (at, held) = (row as usize, table.len() as i64);
+
+        let named = u32::try_from(value).ok().filter(|&item| {
+            table
+                .get(at)
+                .copied()
+                .flatten()
+                .is_none_or(|seen| seen == item)
+        });
+
+        let Some(item) = named else {
+            *self = Self::Broken;
+
+            return -held;
+        };
+
+        if table.len() <= at {
+            table.resize(at + 1, None);
+        }
+
+        table[at] = Some(item);
+
+        table.len() as i64 - held
+    }
+}
+
+/// Items one stream over `len` items reads on the iterations of
+/// its loop in turn, none where its index names none of them.
+#[derive(Clone, Copy)]
+pub(super) struct Picks<'a> {
+    table: &'a [Option<u32>],
+    len: u32,
+}
+
+impl<'a> Picks<'a> {
+    /// Gives the item iteration `at` reads, none where it reads none.
+    pub(super) fn item(self, at: usize) -> Option<u32> {
+        self.table
+            .get(at)
+            .copied()
+            .flatten()
+            .filter(|&item| item < self.len)
+    }
+
+    /// Gives the item of each iteration in turn, up to the last that reads one.
+    pub(super) fn items(self) -> impl Iterator<Item = Option<u32>> + Clone + 'a {
+        let end = (0..self.table.len())
+            .rev()
+            .find(|&at| self.item(at).is_some())
+            .map_or(0, |at| at + 1);
+
+        (0..end).map(move |at| self.item(at))
+    }
+}
+
+/// Column the slice fills over the rows of `owner`, repeating its
+/// last value on rows where no reader runs. Its `items` keep the
+/// item each iteration names where some stream reads it as index.
 pub(super) struct Request {
     pub(super) source: Source,
     pub(super) owner: u32,
     pub(super) ty: Scalar,
     pub(super) encoder: Encoder,
-    pub(super) aligned: bool,
+    pub(super) items: Items,
 
     common: u32,
+}
+
+impl Request {
+    fn picks(&self, len: u32) -> Option<Picks<'_>> {
+        match &self.items {
+            Items::Named(table) => Some(Picks { table, len }),
+            Items::Unread | Items::Broken => None,
+        }
+    }
 }
 
 /// The loop whose rows each effect or call runs on, and the
@@ -90,6 +176,31 @@ pub(super) struct Wants {
 }
 
 impl Wants {
+    /// Gives the items stream `id` reads on its iterations in turn, none
+    /// where its index names other items on other runs or `id` is no stream.
+    pub(super) fn picks<'r>(
+        &self,
+        checked: &Checked,
+        plan: &Plan,
+        requests: &'r [Request],
+        id: TermId,
+    ) -> Option<Picks<'r>> {
+        let graph = &checked.graph;
+        let args = graph.args(id);
+
+        let Some(&Arg::Term(index)) = args.first() else {
+            return None;
+        };
+
+        let key = (index.index() as u32, plan.loop_of[id.index()]);
+        let request = *self
+            .map
+            .get(&key)
+            .filter(|_| graph.data(id).op == Op::Stream)?;
+
+        requests[request as usize].picks(args.len() as u32 - 1)
+    }
+
     fn term(
         &mut self,
         checked: &Checked,
@@ -131,7 +242,7 @@ impl Wants {
                     owner: at,
                     ty,
                     encoder: Encoder::new(ty),
-                    aligned: true,
+                    items: Items::Unread,
                     common,
                 });
 
@@ -141,8 +252,15 @@ impl Wants {
             }
         };
 
-        if !index {
-            self.uses[request as usize] += 1;
+        match index {
+            true => {
+                let items = &mut self.requests[request as usize].items;
+
+                if *items == Items::Unread {
+                    *items = Items::Named(Vec::new());
+                }
+            }
+            false => self.uses[request as usize] += 1,
         }
 
         Ok(())
@@ -154,7 +272,7 @@ impl Wants {
             owner: at,
             ty: Scalar::Word(1),
             encoder: Encoder::new(Scalar::Word(1)),
-            aligned: false,
+            items: Items::Unread,
             common: at,
         });
 
@@ -365,11 +483,12 @@ impl<'a> Slice<'a> {
     pub(super) fn run(&mut self, interp: &mut Interpreter) -> Result<()> {
         for table in 0..self.roots.len() {
             let program = self.roots[table];
+
             self.walk(interp, program)?;
             self.decide(self.scopes.len() + table)?;
         }
 
-        Ok(())
+        self.guards(interp)
     }
 
     /// The value the slice computed last for the fixed term `term`.
@@ -844,19 +963,66 @@ impl<'a> Slice<'a> {
                     u128::from(self.epochs[child as usize] > self.epochs[at as usize]),
                     false,
                 ),
-                Source::Below(count) => (u128::from(row < count), false),
+                Source::Picks { .. } => continue,
             };
 
             let request = &mut self.requests[index];
 
-            if fresh && value != u128::from(row) {
-                request.aligned = false;
+            if fresh {
+                grown += request.items.take(row, value);
             }
 
             grown += request.encoder.push(value);
         }
 
         Ok(grown)
+    }
+
+    fn guards(&mut self, interp: &mut Interpreter) -> Result<()> {
+        let mut marks = Vec::new();
+        for at in 0..self.requests.len() {
+            let request = &self.requests[at];
+
+            let Source::Picks { index, count } = request.source else {
+                continue;
+            };
+
+            let owner = request.owner as usize;
+
+            let Some(trip) = self.trips[owner] else {
+                continue;
+            };
+
+            let picks = match index {
+                NONE => None,
+                index => self.requests[index as usize].picks(count),
+            };
+
+            marks.clear();
+            marks.extend((0..=trip).map(|row| match picks {
+                Some(picks) => picks.item(row as usize).is_some(),
+                None => row < count,
+            }));
+
+            let encoder = &mut self.requests[at].encoder;
+
+            let mut grown = 0;
+            for _ in 0..self.runs[owner] {
+                for &mark in &marks {
+                    grown += encoder.push(u128::from(mark));
+                }
+            }
+
+            let span = self.checked.loops[owner].span;
+
+            match u64::try_from(grown) {
+                Ok(0) => {}
+                Ok(words) => interp.meter.grow(words).map_err(|error| error.at(span))?,
+                Err(_) => interp.meter.shrink(grown.unsigned_abs()),
+            }
+        }
+
+        Ok(())
     }
 
     fn fresh(&self, term: u32, common: u32) -> bool {
@@ -890,7 +1056,7 @@ pub(super) fn kept(checked: &Checked, plan: &Plan) -> Result<Vec<bool>> {
     for id in graph.ids() {
         let data = graph.data(id);
 
-        let keep = matches!(data.op, Op::Returned(_) | Op::Input)
+        let keep = matches!(data.op, Op::Returned(_) | Op::Input(_))
             || checked.live.contains(id)
                 && data.phase == Phase::Witness
                 && !matches!(data.op, Op::Placeholder | Op::Recurred);
@@ -1004,6 +1170,7 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
         let guarded = kept[id.index()]
             && graph.data(id).phase == Phase::Witness
             && (graph.data(id).op == Op::Hint
+                || top_stream(graph, plan, id)
                 || graph.entry(id, &mut inputs).is_some_and(Entry::checks));
 
         if !guarded {
@@ -1059,12 +1226,23 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
         let (at, data) = (plan.loop_of[id.index()], graph.data(id));
         let stream = kept[id.index()] && data.phase == Phase::Witness && data.op == Op::Stream;
 
-        if !stream || at == NONE {
+        if !stream || at == NONE || top_stream(graph, plan, id) {
             continue;
         }
 
-        let elements = graph.args(id).len() as u32 - 1;
-        let request = wants.bit(Source::Below(elements), at);
+        let (rows, args) = (plan.rows(checked, at)?, graph.args(id));
+
+        let index = match args[0] {
+            Arg::Term(term) => wants.map.get(&(term.index() as u32, at)).copied(),
+            Arg::Const(_) => None,
+        };
+
+        let source = Source::Picks {
+            index: index.unwrap_or(NONE),
+            count: args.len() as u32 - 1,
+        };
+
+        let request = wants.bit(source, rows);
 
         wants.guards.push(Guard {
             term: id.index() as u32,
@@ -1074,6 +1252,92 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
     }
 
     Ok(wants)
+}
+
+/// Finds each stream in loop at table top whose items are secret
+/// inputs of its own binding, read nowhere else, at slots in progression,
+/// and unmarks those inputs, which its slots of the tape replace.
+pub(super) fn tapes(
+    checked: &Checked,
+    plan: &Plan,
+    mut kept: Vec<bool>,
+    wants: &Wants,
+    requests: &[Request],
+) -> (Vec<bool>, Vec<(u32, Strided)>) {
+    let graph = &checked.graph;
+
+    let mut reads = vec![0u32; graph.len()];
+    for id in graph.ids().filter(|id| kept[id.index()]) {
+        let args = graph.args(id);
+        match wants.picks(checked, plan, requests, id) {
+            Some(picks) => picks
+                .items()
+                .flatten()
+                .for_each(|item| read(&mut reads, args[item as usize + 1])),
+            None => args.iter().for_each(|&arg| read(&mut reads, arg)),
+        }
+    }
+
+    let carried = checked
+        .loops
+        .iter()
+        .flat_map(|looped| [&looped.starts, &looped.nexts, &looped.exit]);
+
+    for &arg in carried.flatten().chain(&checked.args) {
+        read(&mut reads, arg);
+    }
+
+    let mut strided = Vec::new();
+    for id in graph.ids() {
+        let data = graph.data(id);
+        let stream =
+            kept[id.index()] && data.phase == Phase::Witness && top_stream(graph, plan, id);
+
+        if !stream {
+            continue;
+        }
+
+        let Some(picks) = wants.picks(checked, plan, requests, id) else {
+            continue;
+        };
+
+        let (args, items) = (graph.args(id), picks.items());
+
+        let slots = items.clone().map(|item| {
+            let Some(item) = item else {
+                return Some(None);
+            };
+
+            let Arg::Term(term) = args[item as usize + 1] else {
+                return None;
+            };
+
+            let input = graph.data(term);
+            let alone = reads[term.index()] == 1
+                && plan.table_of[term.index()] == plan.table_of[id.index()]
+                && input.seed.kind == SeedKind::Secret
+                && input.span == data.seed.span;
+
+            match input.op {
+                Op::Input(slot) if alone => Some(Some(slot)),
+                _ => None,
+            }
+        });
+
+        let Some(tape) = progression(slots) else {
+            continue;
+        };
+
+        for item in items.flatten() {
+            if let Arg::Term(term) = args[item as usize + 1] {
+                kept[term.index()] = false;
+            }
+        }
+
+        strided.push((id.index() as u32, tape));
+    }
+
+    (kept, strided)
 }
 
 fn owned(requests: &[Request], loops: usize) -> (Vec<u32>, Vec<u32>) {
@@ -1211,4 +1475,50 @@ fn call(
         builtins::Op::Function(run) => run(interp, args, span),
         _ => Err(Fault::Form("stage", "function for every fixed operation").into()),
     }
+}
+
+fn top_stream(graph: &Graph, plan: &Plan, id: TermId) -> bool {
+    let at = plan.loop_of[id.index()];
+
+    graph.data(id).op == Op::Stream && at != NONE && plan.parents[at as usize].is_none()
+}
+
+fn read(reads: &mut [u32], arg: Arg) {
+    if let Arg::Term(term) = arg {
+        reads[term.index()] += 1;
+    }
+}
+
+fn progression(slots: impl Iterator<Item = Option<Option<u32>>>) -> Option<Strided> {
+    let mut tape: Option<Strided> = None;
+    for (at, slot) in slots.enumerate() {
+        let Some(slot) = slot? else {
+            match tape {
+                Some(_) => return None,
+                None => continue,
+            }
+        };
+
+        let Some(run) = tape.as_mut() else {
+            tape = Some(Strided {
+                first: at as u32,
+                base: slot,
+                stride: 1,
+                count: 1,
+            });
+
+            continue;
+        };
+
+        let step = i64::from(slot) - i64::from(run.base);
+        match run.count {
+            1 => run.stride = i32::try_from(step).ok().filter(|&stride| stride != 0)?,
+            count if step != i64::from(run.stride) * i64::from(count) => return None,
+            _ => {}
+        }
+
+        run.count += 1;
+    }
+
+    tape
 }

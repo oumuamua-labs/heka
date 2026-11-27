@@ -13,9 +13,10 @@ use crate::eval::value::{Field, Repr, Static, Value, Word};
 use crate::rt::shape::{Settled, range};
 
 use super::shape::{self, Encoder};
-use super::slice::{Context, Request, Slice, Source, Wants};
+use super::slice::{Context, Items, Request, Slice, Source, Wants};
 use super::{
-    Call, Column, Constant, Effect, Loop, NONE, Node, Path, Plan, Rows, Staged, State, Table,
+    Call, Column, Constant, Effect, Loop, NONE, Node, Path, Plan, Rows, Staged, State, Strided,
+    Table,
 };
 
 /// What each request of the slice settled into once its loop ended.
@@ -37,6 +38,7 @@ struct Builder<'a> {
     checked: &'a Checked,
     plan: &'a Plan,
     kept: &'a [bool],
+    strided: &'a [(u32, Strided)],
     wants: &'a Wants,
     slice: &'a Slice<'a>,
     requests: &'a [Request],
@@ -412,34 +414,60 @@ impl Builder<'_> {
         let checked = self.checked;
         let data = *checked.graph.data(id);
         let at = self.plan.loop_of[id.index()];
-        let aligned = aligned(checked, self.plan, self.wants, self.requests, id);
+        let picks = self.wants.picks(checked, self.plan, self.requests, id);
         let args = checked.graph.args(id);
 
         let (op, args) = match data.op {
-            Op::Stream if aligned => (Op::Stream, &args[1..]),
+            Op::Stream if picks.is_some() => (Op::Stream, &args[1..]),
             Op::Stream => (Op::Gather, args),
             Op::Returned(site) => (Op::Returned(self.calls[site as usize]), args),
             op => (op, args),
         };
 
-        let first = self.staged.args.len() as u32;
+        let (first, node) = (
+            self.staged.args.len() as u32,
+            self.staged.nodes.len() as u32,
+        );
 
-        for &arg in args {
-            let arg = match arg {
-                Arg::Term(term) if aligned && checked.graph.data(term).phase != Phase::Fixed => {
-                    self.own(term.index() as u32)?
+        let taped = self
+            .strided
+            .binary_search_by_key(&(id.index() as u32), |&(term, _)| term);
+
+        let ty = checked.graph.resolve(data.ty);
+
+        match (taped, picks) {
+            (Ok(index), _) => self.staged.strided.push((node, self.strided[index].1)),
+            (Err(_), Some(picks)) => {
+                let mut zero = None;
+                for item in picks.items() {
+                    let arg = match item.map(|item| args[item as usize]) {
+                        Some(Arg::Term(term)) if checked.graph.data(term).phase != Phase::Fixed => {
+                            self.own(term.index() as u32)?
+                        }
+                        Some(arg) => self.operand(arg, at)?,
+                        None => Arg::Const(*zero.get_or_insert_with(|| {
+                            self.staged.consts.push(decode(0, ty));
+
+                            self.staged.consts.len() as u32 - 1
+                        })),
+                    };
+
+                    self.staged.args.push(arg);
                 }
-                _ => self.operand(arg, at)?,
-            };
-
-            self.staged.args.push(arg);
+            }
+            (Err(_), None) => {
+                for &arg in args {
+                    let arg = self.operand(arg, at)?;
+                    self.staged.args.push(arg);
+                }
+            }
         }
 
-        self.nodes[id.index()] = self.staged.nodes.len() as u32;
+        self.nodes[id.index()] = node;
 
         self.staged.nodes.push(Node {
             op,
-            ty: checked.graph.resolve(data.ty),
+            ty,
             phase: data.phase,
             span: data.span,
             seed: data.seed,
@@ -591,6 +619,7 @@ pub(super) fn build(
     checked: &Checked,
     plan: &Plan,
     kept: &[bool],
+    strided: &[(u32, Strided)],
     wants: &Wants,
     mut slice: Slice,
 ) -> Result<Staged> {
@@ -601,7 +630,7 @@ pub(super) fn build(
     let mut next = Vec::new();
 
     for (at, request) in requests.iter_mut().enumerate() {
-        let settled = match request.aligned && wants.uses[at] == 0 {
+        let settled = match matches!(request.items, Items::Named(_)) && wants.uses[at] == 0 {
             true => Resolved::Row,
             false => {
                 if let (Source::Term(term), Scalar::Int(_)) = (request.source, request.ty) {
@@ -644,6 +673,7 @@ pub(super) fn build(
         checked,
         plan,
         kept,
+        strided,
         wants,
         slice: &slice,
         requests: &requests,
@@ -786,7 +816,7 @@ fn captures(
 
     let mut captures = Vec::new();
     for id in graph.ids() {
-        if !kept[id.index()] || aligned(checked, plan, wants, requests, id) {
+        if !kept[id.index()] || wants.picks(checked, plan, requests, id).is_some() {
             continue;
         }
 
@@ -863,28 +893,6 @@ fn carry(checked: &Checked, plan: &Plan, captures: &mut Vec<(u32, u32)>, arg: Ar
 
         at = plan.parents[at as usize].unwrap_or(NONE);
     }
-}
-
-fn aligned(
-    checked: &Checked,
-    plan: &Plan,
-    wants: &Wants,
-    requests: &[Request],
-    id: TermId,
-) -> bool {
-    let graph = &checked.graph;
-
-    let Some(&Arg::Term(index)) = graph.args(id).first() else {
-        return false;
-    };
-
-    let key = (index.index() as u32, plan.loop_of[id.index()]);
-
-    graph.data(id).op == Op::Stream
-        && wants
-            .map
-            .get(&key)
-            .is_some_and(|&request| requests[request as usize].aligned)
 }
 
 fn untyped(value: &Value) -> Result<Constant> {
