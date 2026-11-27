@@ -268,6 +268,7 @@ pub(crate) struct Check {
     loops: Vec<Looping>,
     tables: Vec<(Rc<Function>, VarId)>,
     params: Vec<(Value, Seed)>,
+    inputs: u32,
     tabled: Vec<Tabled>,
     sites: Vec<Site>,
     effects: Vec<Effect>,
@@ -426,6 +427,17 @@ impl Check {
             .map_or(0, |at| at as u32 + 1)
     }
 
+    fn slot(&mut self) -> u32 {
+        let count = match self.open_table() {
+            0 => &mut self.inputs,
+            at => &mut self.tabled[at as usize - 1].inputs,
+        };
+
+        *count += 1;
+
+        *count - 1
+    }
+
     fn witness(&self, from: usize) -> Option<Term> {
         self.conditions[from.min(self.conditions.len())..]
             .iter()
@@ -528,6 +540,7 @@ pub(super) struct Tabled {
     pub(super) protocol: Protocol,
     pub(super) results: (u32, u32),
 
+    inputs: u32,
     types: Vec<Value>,
     result: Option<Value>,
 }
@@ -701,6 +714,7 @@ pub(crate) fn start(interp: &mut Interpreter, circuit: VarId) {
         loops: Vec::new(),
         tables,
         params: Vec::new(),
+        inputs: 0,
         tabled: Vec::new(),
         sites: Vec::new(),
         effects: Vec::new(),
@@ -1558,6 +1572,7 @@ fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result
         range: (start, start),
         protocol,
         results: (0, 0),
+        inputs: 0,
         types: Vec::new(),
         result: None,
     });

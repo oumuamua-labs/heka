@@ -88,7 +88,7 @@ impl Buses {
         match selection.answers[table] {
             Ports::Args { args: taken, ret } => {
                 let inputs = range(data.nodes)
-                    .filter(|&at| staged.nodes()[at].op == Op::Input)
+                    .filter(|&at| matches!(staged.nodes()[at].op, Op::Input(_)))
                     .map(|at| column(layout, placed, at as u32));
 
                 self.push(

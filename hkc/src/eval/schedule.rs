@@ -550,7 +550,7 @@ pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
 
 fn paired(staged: &Staged, table: &Table) -> bool {
     let results = &staged.args()[range(table.results)];
-    let inputs = range(table.nodes).filter(|&at| staged.nodes()[at].op == Op::Input);
+    let inputs = range(table.nodes).filter(|&at| matches!(staged.nodes()[at].op, Op::Input(_)));
 
     staged.loops()[range(table.loops)].iter().any(|looped| {
         let states = &staged.states()[range(looped.states)];

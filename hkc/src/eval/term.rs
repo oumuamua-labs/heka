@@ -90,8 +90,9 @@ pub enum Op {
     /// A parameter before its type made it a value of terms.
     Placeholder,
 
-    /// A leaf of a secret or public parameter.
-    Input,
+    /// Leaf of circuit parameter or table argument,
+    /// by its slot in its table's tape of inputs.
+    Input(u32),
 
     /// A leaf of the state of a loop.
     State,
@@ -109,11 +110,11 @@ pub enum Op {
     Select,
 
     /// The element a fixed index reads from a vector, one per row.
-    /// Staged graphs drop the index, which is the row there.
+    /// Staged graphs drop the index and keep the item each iteration reads.
     Stream,
 
-    /// The element its fixed index, other than the row, reads
-    /// from the vector its loop carries, in staged graphs only.
+    /// The element its fixed index, naming other items on other runs,
+    /// reads from the vector its loop carries, in staged graphs only.
     Gather,
 
     /// A value forced into a column.

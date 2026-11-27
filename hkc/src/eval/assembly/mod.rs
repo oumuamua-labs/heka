@@ -995,7 +995,7 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
     for at in range(table.nodes) {
         let node = &staged.nodes()[at];
 
-        if node.op != Op::Input || node.seed.kind != SeedKind::Public {
+        if !matches!(node.op, Op::Input(_)) || node.seed.kind != SeedKind::Public {
             continue;
         }
 

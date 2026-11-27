@@ -48,7 +48,7 @@ impl Report<'_> {
             .map_or("", String::as_str);
 
         match (data.op, data.seed.name) {
-            (Op::Input | Op::State | Op::Hint, Some(name)) => {
+            (Op::Input(_) | Op::State | Op::Hint, Some(name)) => {
                 f.write_str(self.interp.forest.name(name))
             }
             (Op::Prim(name), _) => write!(f, "{name} {at}"),
