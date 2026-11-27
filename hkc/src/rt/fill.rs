@@ -12,7 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::divide;
 use super::field::{self, Tower};
 use super::kernel::{Cell, Kernel, Operand};
-use super::plan::{Arg, Columns, Node, Op, Place, Plan, Rows};
+use super::plan::{Arg, Columns, Node, Op, Place, Plan, Rows, Strided};
 use super::shape::range;
 
 /// Fault of the filler, a trace hekate refuses or a plan at odds with itself.
@@ -27,7 +27,7 @@ pub enum Error {
     /// Node or call whose arguments or results the plan miscounts.
     Miscount,
 
-    /// Inputs other in count than the input nodes of the main table.
+    /// Inputs other in count than the slots of the main table's tape.
     Inputs { expected: u32, got: u32 },
 
     /// Main table without rows.
@@ -178,17 +178,14 @@ impl Filler<'_> {
         mem::swap(&mut tape.now, &mut tape.before);
         tape.row.fill(0);
 
-        let mut input = 0;
         for node in range(data.nodes).map(|node| node as u32) {
             let value = match plan.nodes[node as usize].op {
-                Op::Input => {
+                Op::Input(slot) => {
                     let inputs = &self.tapes[table].inputs;
                     let leaf = match place {
-                        Some(_) => inputs.get(input).copied().ok_or(Error::Miscount)?,
+                        Some(_) => inputs.get(slot as usize).copied().ok_or(Error::Miscount)?,
                         None => 0,
                     };
-
-                    input += 1;
 
                     self.free(table, node, row, place, leaf)
                 }
@@ -260,8 +257,8 @@ impl Filler<'_> {
 
                 self.free(table, node, row, place, own)
             }
-            Op::Stream => {
-                let own = self.element(table, node, place);
+            Op::Stream | Op::Tape(_) => {
+                let own = self.element(table, node, place)?;
 
                 self.free(table, node, row, place, own)
             }
@@ -292,7 +289,7 @@ impl Filler<'_> {
 
                 self.defined(table, node, row, computed)
             }
-            Op::Input | Op::Zero => 0,
+            Op::Input(_) | Op::Zero => 0,
         };
 
         Ok(value)
@@ -380,25 +377,45 @@ impl Filler<'_> {
         self.carried(table, node, row)
     }
 
-    fn element(&self, table: usize, node: u32, place: Option<(u32, u32)>) -> u128 {
+    fn element(&self, table: usize, node: u32, place: Option<(u32, u32)>) -> Result<u128, Error> {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
 
         let (Some((_, offset)), Some(scope)) = (place, data.scope) else {
-            return 0;
+            return Ok(0);
         };
 
         let Some(iteration) = self.iteration_of(node, offset) else {
-            return 0;
+            return Ok(0);
         };
 
-        let trip = plan.loops[scope as usize].trip;
-        let elements = &plan.args[range(data.args)];
+        let step = iteration % (plan.loops[scope as usize].trip + 1);
 
-        match elements.get((iteration % (trip + 1)) as usize) {
-            Some(&element) => self.arg(table, element, Row::Now),
-            None => 0,
-        }
+        let Op::Tape(at) = data.op else {
+            return Ok(match plan.args[range(data.args)].get(step as usize) {
+                Some(&element) => self.arg(table, element, Row::Now),
+                None => 0,
+            });
+        };
+
+        let Strided {
+            first,
+            base,
+            stride,
+            count,
+        } = plan.strided[at as usize];
+
+        let Some(read) = step.checked_sub(first).filter(|&read| read < count) else {
+            return Ok(0);
+        };
+
+        let slot = i64::from(base) + i64::from(stride) * i64::from(read);
+
+        usize::try_from(slot)
+            .ok()
+            .and_then(|slot| self.tapes[table].inputs.get(slot))
+            .copied()
+            .ok_or(Error::Miscount)
     }
 
     fn returned(
@@ -668,10 +685,7 @@ pub(crate) fn fill<F: TowerField>(
     mut inputs: Zeroizing<Vec<u128>>,
 ) -> Result<(ProgramInstance<F>, ProgramWitness<F>), Error> {
     let main = plan.tables.first().ok_or(Error::NoRows)?;
-    let expected = plan.nodes[range(main.nodes)]
-        .iter()
-        .filter(|node| matches!(node.op, Op::Input))
-        .count();
+    let expected = plan.inputs(0);
 
     if inputs.len() != expected {
         return Err(Error::Inputs {

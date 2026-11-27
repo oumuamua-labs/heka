@@ -59,6 +59,9 @@ pub(crate) struct Plan<'p> {
     /// Fixed columns of the staged graph, by iteration of their loop.
     pub(crate) series: Cow<'p, [Series]>,
 
+    /// Slots of the tape each stream of `Op::Tape` reads.
+    pub(crate) strided: Cow<'p, [Strided]>,
+
     /// Values the shapes of `series` read, field elements flat.
     pub(crate) staged: Values<'p>,
 
@@ -124,6 +127,19 @@ impl Plan<'_> {
         let step = (row - origins[run]).checked_div(data.block)?;
 
         (step <= data.trip).then_some(run as u32 * (data.trip + 1) + step)
+    }
+
+    /// Counts the slots of the tape of `table`, one per input
+    /// node and one per slot each of its tape streams reads.
+    pub(crate) fn inputs(&self, table: usize) -> usize {
+        self.nodes[range(self.tables[table].nodes)]
+            .iter()
+            .map(|node| match node.op {
+                Op::Input(_) => 1,
+                Op::Tape(at) => self.strided[at as usize].count as usize,
+                _ => 0,
+            })
+            .sum()
     }
 
     /// Gives the row of one block `iteration` of loop `looped` starts on.
@@ -223,8 +239,8 @@ pub(crate) struct Node {
 /// What one node's value is on each row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op {
-    /// Next input of its table, arising where its guard marks.
-    Input,
+    /// Input at this slot of its table's tape, arising where its guard marks.
+    Input(u32),
 
     /// Value this fixed series holds.
     Fixed(u32),
@@ -237,6 +253,10 @@ pub(crate) enum Op {
 
     /// Argument its iteration picks.
     Stream,
+
+    /// Slot of its table's tape its iteration picks, as
+    /// this entry of `Plan::strided` lays the slots out.
+    Tape(u32),
 
     /// Result of this call site.
     Returned(u32),
@@ -410,6 +430,23 @@ pub(crate) struct Series {
 
     /// Its values by iteration.
     pub(crate) shape: Shape,
+}
+
+/// Slots of its table's tape one stream reads, `base + stride · (k − first)`
+/// on the `k`-th iteration of each run, `count` iterations from `first` on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Strided {
+    /// Iteration of each run that reads the tape first.
+    pub(crate) first: u32,
+
+    /// Slot iteration `first` reads.
+    pub(crate) base: u32,
+
+    /// Slots from the read of one iteration to the read of the next.
+    pub(crate) stride: i32,
+
+    /// Iterations of each run that read the tape.
+    pub(crate) count: u32,
 }
 
 /// Values one array of shapes reads through each shape's ranges.
