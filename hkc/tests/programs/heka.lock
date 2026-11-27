@@ -33,6 +33,12 @@ statics = []
 program-id = "2e2321281b51af94573412ea37299249a53d995a11287f0ca8887267d8cba85f"
 
 [[instance]]
+name = "flat"
+circuit = "app.sponge/flat"
+statics = []
+program-id = "9fa972e2871fde502c693624b81d572dc9b5732df7f66b5e2529fb8d99db536d"
+
+[[instance]]
 name = "round_trip"
 circuit = "app.itype/c"
 statics = []

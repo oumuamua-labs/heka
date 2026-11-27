@@ -46,6 +46,10 @@ name = "hash"
 circuit = "app.sponge/hash"
 
 [[package.metadata.heka.instance]]
+name = "flat"
+circuit = "app.sponge/flat"
+
+[[package.metadata.heka.instance]]
 name = "round_trip"
 circuit = "app.itype/c"
 

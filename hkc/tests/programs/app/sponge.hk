@@ -8,3 +8,11 @@
 
 (defcircuit hash [^:secret ^[[u64 17] 2] blocks]
   (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))
+
+(defcircuit flat [^:secret ^[u64 34] lanes]
+  (publish (loop [i 0, s (vec (repeat 25 0))]
+             (if (< i 2)
+               (let [block (mapv (fn [j] (lanes (+ (* 17 i) j))) (range 17))
+                     absorbed (vec (concat (map xor (take 17 s) block) (drop 17 s)))]
+                 (recur (inc i) (k/keccak-f absorbed)))
+               (vec (take 4 s))))))
