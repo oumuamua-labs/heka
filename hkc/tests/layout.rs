@@ -555,7 +555,7 @@ fn streamed_parameter_override_lands_on_its_stream() {
 
     assert!(text.starts_with(&header), "{text}");
     assert!(
-        text.contains("[:expand-bits 1 b64 [5 u32 :both :override] [:tail 32]]\n"),
+        text.contains("[:expand-bits 1 b64 [1 u32 :both :override] [:tail 32]]\n"),
         "{text}"
     );
     assert!(text.contains("[:reuse-pass-through 1 1]\n"), "{text}");
@@ -646,19 +646,24 @@ fn gather_takes_one_hot_index_and_commits_when_published() {
     let text = laid_out(
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
            (loop [i 0, ^u32 acc 0]\n\
-             (if (< i 4) (recur (inc i) (publish (nth xs (- (as u8 3) i)))) (publish acc))))",
+             (if (< i 2)\n\
+               (recur (inc i) (loop [j 0, ^u32 b acc] (if (< j 2) (recur (inc j) (publish (nth xs (as u8 (+ i j))))) b)))\n\
+               (publish acc))))",
         "c",
     );
 
     assert!(
-        text.contains("[:expand-bits 1 b32 [:column 0 :one-hot 3] [:zero 29]]\n"),
+        text.contains("[:expand-bits 1 b32 [:column 0 :one-hot 2] [:zero 30]]\n"),
         "{text}"
     );
+
+    // Node 15 is the published gather
     assert!(
         text.contains(
-            "[:pass-through 10 b32 [0 u32 :word] [1 u32 :word] [2 u32 :word] [3 u32 :word] \
-             [5 u32 :word] [6 u32 :word] [7 u32 :word] [8 u32 :word] [9 u32 :word] \
-             [10 u32 :word]]\n"
+            "[:pass-through 15 b32 [0 u32 :word] [1 u32 :word] [2 u32 :word] [3 u32 :word] \
+             [4 u32 :word] [5 u32 :word] [6 u32 :word] [7 u32 :word] [8 u32 :word] \
+             [10 u32 :word] [11 u32 :word] [12 u32 :word] [13 u32 :word] [14 u32 :word] \
+             [15 u32 :word]]\n"
         ),
         "{text}"
     );
@@ -692,16 +697,17 @@ fn committed_gather_past_degree_budget_commits_its_heaviest_element() {
     let text = laid_out(
         "(defcircuit c [^:secret ^gf64 x]\n\
            (loop [i 0, ^gf64 a x]\n\
-             (if (< i 4)\n\
-               (recur (inc i) (publish (nth [(* (* a a) a) (* a a) a x] (- (as u8 3) i))))\n\
+             (if (< i 2)\n\
+               (recur (inc i) (loop [j 0, ^gf64 b a] (if (< j 2) (recur (inc j) (publish (nth [(* (* b b) b) (* b b) b x] (as u8 (+ i j))))) b)))\n\
                (publish a))))",
         "c",
     );
 
+    // Node 7 is the heaviest element, (* (* b b) b), and node 9 the published gather
     assert!(
         text.contains(
-            "[:pass-through 5 b64 [0 gf64 :word] [2 gf64 :word] [3 gf64 :word] [5 gf64 :word] \
-             [7 gf64 :word]]\n"
+            "[:pass-through 7 b64 [0 gf64 :word] [1 gf64 :word] [2 gf64 :word] [4 gf64 :word] \
+             [5 gf64 :word] [7 gf64 :word] [9 gf64 :word]]\n"
         ),
         "{text}"
     );
@@ -911,9 +917,9 @@ fn streamed_only_input_takes_no_column_of_its_own() {
     assert_eq!(
         text,
         "[:table user/c 19 7 102]\n\
-         [:expand-bits 2 b32 [4 u32 :both] [5 u32 :both]]\n\
-         [:expand-bits 1 b32 [6 :cells 31] [:tail 1]]\n\
-         [:pass-through 1 b32 [3 u32 :word]]\n\
+         [:expand-bits 2 b32 [1 u32 :both] [2 u32 :both]]\n\
+         [:expand-bits 1 b32 [3 :cells 31] [:tail 1]]\n\
+         [:pass-through 1 b32 [0 u32 :word]]\n\
          [:reuse-pass-through 0 2]\n\
          [:control-bits 3 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
          [:gate [0 :every 0 0]]]\n"
@@ -931,10 +937,10 @@ fn leaf_past_stream_reach_commits_only_when_public() {
 
     assert_eq!(
         laid_out(&source("public"), "c"),
-        "[:table user/c 23 8 103]\n\
+        "[:table user/c 27 9 104]\n\
          [:expand-bits 2 b32 [5 u32 :both] [6 u32 :both]]\n\
          [:expand-bits 1 b32 [7 :cells 31] [:tail 1]]\n\
-         [:pass-through 2 b32 [3 u32 :word] [4 u32 :word]]\n\
+         [:pass-through 3 b32 [2 u32 :word] [3 u32 :word] [4 u32 :word]]\n\
          [:reuse-pass-through 0 2]\n\
          [:control-bits 3 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
          [:gate [0 :every 0 0]]]\n"
@@ -942,9 +948,9 @@ fn leaf_past_stream_reach_commits_only_when_public() {
     assert_eq!(
         laid_out(&source("secret"), "c"),
         "[:table user/c 19 7 102]\n\
-         [:expand-bits 2 b32 [5 u32 :both] [6 u32 :both]]\n\
-         [:expand-bits 1 b32 [7 :cells 31] [:tail 1]]\n\
-         [:pass-through 1 b32 [4 u32 :word]]\n\
+         [:expand-bits 2 b32 [2 u32 :both] [3 u32 :both]]\n\
+         [:expand-bits 1 b32 [4 :cells 31] [:tail 1]]\n\
+         [:pass-through 1 b32 [1 u32 :word]]\n\
          [:reuse-pass-through 0 2]\n\
          [:control-bits 3 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
          [:gate [0 :every 0 0]]]\n"
@@ -1208,4 +1214,30 @@ fn hinted_share_folds() {
          [13 gf64 :word] [14 gf64 :word]]\n\
          [:control-bits 1 [:gate [nil :every 0 0]]]\n"
     );
+}
+
+#[test]
+fn flat_read_lays_out_as_blocks() {
+    let flat = laid_out(
+        "(defcircuit c [^:secret ^[u32 6] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 2)\n\
+               (recur (inc i) (+% a (+% (nth xs (* 3 i)) (+% (nth xs (+ (* 3 i) 1)) (nth xs (+ (* 3 i) 2))))))\n\
+               (publish a))))",
+        "c",
+    );
+
+    let blocks = laid_out(
+        "(defcircuit c [^:secret ^[[u32 3] 2] bs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 2)\n\
+               (let [b (nth bs i)] (recur (inc i) (+% a (+% (nth b 0) (+% (nth b 1) (nth b 2))))))\n\
+               (publish a))))",
+        "c",
+    );
+
+    // The state and three lanes take four words, the three additions three
+    // cell words, and two control bits follow: 30 bytes in 9 columns.
+    assert!(flat.starts_with("[:table user/c 30 9 230]\n"), "{flat}");
+    assert_eq!(flat, blocks);
 }
