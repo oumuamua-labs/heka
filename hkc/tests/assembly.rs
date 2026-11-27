@@ -262,8 +262,8 @@ fn published_leaves_print() {
     let rust = assembly.rust(&session.interp).unwrap().to_string();
 
     let printed = [
-        "for x0 in &published_0 {\npublics.push(F::from(u128::from(x0.0)));\n}\n",
-        "for x0 in &ys {\nleaves.push(u128::from(x0.to_hardware().into_raw().0));\n}\n",
+        "for x0 in published_0 {\npublics.push(F::from(u128::from(x0.0)));\n}\n",
+        "for x0 in ys {\nleaves.push(u128::from(x0.to_hardware().into_raw().0));\n}\n",
     ];
 
     for line in printed {
@@ -285,11 +285,11 @@ fn published_values_typed() {
     let rust = assembly.rust(&session.interp).unwrap().to_string();
 
     let printed = [
-        "(published_0: [u32; 4], published_1: types::Pair, published_2: [[u32; 4]; 2], )",
-        "for x0 in &published_0 {\npublics.push(F::from(u128::from(*x0)));\n}\n",
+        "(published_0: &[u32; 4], published_1: &types::Pair, published_2: &[[u32; 4]; 2], )",
+        "for x0 in published_0 {\npublics.push(F::from(u128::from(*x0)));\n}\n",
         "publics.push(F::from(u128::from(published_1.lo)));\n\
          publics.push(F::from(u128::from(published_1.hi)));\n",
-        "for x0 in &published_2 {\nfor x1 in x0 {\npublics.push(F::from(u128::from(*x1)));\n}\n}\n",
+        "for x0 in published_2 {\nfor x1 in x0 {\npublics.push(F::from(u128::from(*x1)));\n}\n}\n",
     ];
 
     for line in printed {
@@ -379,7 +379,7 @@ fn rust_names() {
         "pub mod types {\n",
         "pub struct Circuit {\npub x: hekate_math::Block64,\n}\n",
         "pub struct Block64 {\npub c: Circuit,\n}\n",
-        "pub fn witness<F: TowerField>(p: types::Block64, )",
+        "pub fn witness<F: TowerField>(p: &types::Block64, )",
     ];
 
     for line in printed {
@@ -419,8 +419,8 @@ fn loop_publishes_grouped() {
     let rust = assembly.rust(&session.interp).unwrap().to_string();
 
     let printed = [
-        "(published_0: [u32; 3], published_1: u32, )",
-        "for x0 in &published_0 {\npublics.push(F::from(u128::from(*x0)));\n}\n\
+        "(published_0: &[u32; 3], published_1: u32, )",
+        "for x0 in published_0 {\npublics.push(F::from(u128::from(*x0)));\n}\n\
          publics.push(F::from(u128::from(published_1)));\n",
     ];
 
@@ -585,4 +585,29 @@ fn dead_nodes_pruned() {
 
         assert!(seen.iter().all(|&seen| seen), "{name}");
     }
+}
+
+#[test]
+fn tape_plan_size() {
+    let mut session = Session::new(&[(
+        "flat.hk",
+        "(ns flat)\n\
+         (defcircuit c [^:static n ^:secret ^[u32 (* 3 n)] xs]\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i n)\n\
+               (recur (inc i) (+% a (+% (nth xs (* 3 i)) (+% (nth xs (+ (* 3 i) 1)) (nth xs (+ (* 3 i) 2))))))\n\
+               (publish a))))",
+    )]);
+
+    let mut rust = |n: &str| {
+        let assembly = session.assemble("flat/c", &[n]).unwrap();
+
+        assembly.rust(&session.interp).unwrap().to_string()
+    };
+
+    let (small, large) = (rust("2"), rust("64"));
+
+    assert_eq!(small.matches("plan::Strided {").count(), 3);
+    assert_eq!(large.matches("plan::Strided {").count(), 3);
+    assert_eq!(small.lines().count(), large.lines().count());
 }
