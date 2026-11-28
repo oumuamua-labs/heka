@@ -209,16 +209,20 @@ fn keccak_twin_lays_out_lanes_round_constant_and_step_as_hekate_keccak() {
         .collect();
     let expanded = format!("[:expand-bits 25 b64 {}]\n", lanes.join(" "));
 
+    assert!(
+        text.contains("[:table lib.keccak/keccak-f 206 28 1659]\n"),
+        "{text}"
+    );
     assert!(text.contains(&expanded), "{text}");
     assert!(
-        text.contains("[:expand-bits 1 b32 [:column 0 :one-hot 22] [:zero 10]]\n"),
+        text.contains("[:expand-bits 1 b32 [:loop 0 :clock 24] [:zero 8]]\n"),
         "{text}"
     );
     assert!(text.contains("[:reuse-pass-through 0 25]\n"), "{text}");
     assert!(
         text.contains(
-            "[:control-bits 4 [:gate [0 (marked 1) 0 0]] [:gate [nil :every 0 0]] \
-             [:gate [0 :every 0 0]] [:gate [nil :every 0 0] [nil :every 24 24]]]\n"
+            "[:control-bits 2 [:gate [0 (marked 1) 0 0]] \
+             [:gate [nil :every 0 0] [nil :every 24 24]]]\n"
         ),
         "{text}"
     );
@@ -514,8 +518,8 @@ fn nested_loop_run_selector_takes_control_bit() {
     assert!(
         text.contains(
             "[:control-bits 8 [:column 0] [:gate [0 (marked 1) 2 2]] [:gate [nil :every 0 0]] \
-             [:gate [1 (marked 2) 0 0]] [:gate [0 (marked 0) 0 0]] [:gate [0 :every 0 2]] \
-             [:gate [0 :every 0 1]] [:gate [1 :every 0 0]]]\n"
+             [:gate [1 (marked 2) 0 0]] [:gate [0 (marked 0) 0 0]] [:gate [0 :every 0 1]] \
+             [:gate [0 :every 0 2]] [:gate [1 :every 0 0]]]\n"
         ),
         "{text}"
     );
@@ -902,7 +906,7 @@ fn stream_element_read_on_its_own_row_stays_virtual() {
          [:expand-bits 2 b32 [1 :cells 31] [4 :cells 31] [:tail 2]]\n\
          [:reuse-pass-through 0 3]\n\
          [:control-bits 4 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
-         [:gate [0 :every 0 0]] [:gate [nil :every 1 1]]]\n"
+         [:gate [nil :every 1 1]] [:gate [0 :every 0 0]]]\n"
     );
 }
 
@@ -970,9 +974,9 @@ fn selector_gating_two_rows_takes_control_bit_per_row() {
 
     assert!(
         text.contains(
-            "[:control-bits 7 [:gate [0 (marked 0) 3 3]] [:gate [nil :every 0 0]] \
-             [:gate [1 (marked 1) 0 0]] [:gate [0 (marked 0) 0 0]] [:gate [0 :every 0 3]] \
-             [:gate [0 :every 0 2]] [:gate [1 :every 0 0]]]\n"
+            "[:control-bits 6 [:gate [0 (marked 0) 3 3]] [:gate [nil :every 0 0]] \
+             [:gate [1 (marked 1) 0 0]] [:gate [0 (marked 0) 0 0]] [:gate [0 :every 0 2]] \
+             [:gate [0 :every 0 3]]]\n"
         ),
         "{text}"
     );
@@ -1108,7 +1112,8 @@ fn budget_forms_refused_at_their_spans() {
         ),
         (
             "(defn ^{:budget {:bytes-per-row 5}} f [x] x)",
-            "test.hk:1:9: error: `:budget` expects `defcircuit` or `^:table` on its definition",
+            "test.hk:1:9: error: `:budget` expects `defcircuit`, `^:table` or `^:mount` on its \
+             definition",
         ),
         (
             "(defcircuit ^{:budget {:bytes-per-row 5}} ^{:budget {:bytes-per-row 6}} c [] (publish 1))",
@@ -1240,4 +1245,98 @@ fn flat_read_lays_out_as_blocks() {
     // cell words, and two control bits follow: 30 bytes in 9 columns.
     assert!(flat.starts_with("[:table user/c 30 9 230]\n"), "{flat}");
     assert_eq!(flat, blocks);
+}
+
+#[test]
+fn live_union_sum() {
+    let text = laid_out(
+        "(defn ^:table thrice [^u32 x]\n\
+           (loop [i 0, ^u32 a x] (if (< i 2) (recur (inc i) (+% a x)) a)))\n\
+         (defcircuit c [^:secret ^u32 x] (publish (thrice x)))",
+        "c",
+    );
+
+    // Its step on rows 0 and 1 and its `ret` on row 2 hold the
+    // states live on rows 0 to 2 of 4, which take no bit of their own
+    assert!(
+        text.contains(
+            "[:control-bits 3 [:gate [0 (marked 0) 0 0]] [:gate [nil :every 0 0]] \
+             [:gate [nil :every 2 2]]]\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn live_union_product() {
+    let text = laid_out(
+        "(defn ^:table ^{:protocol :pair} cube [^gf64 v]\n\
+           (loop [i 0, v v] (if (< i 2) (recur (inc i) (* (* v v) v)) v)))\n\
+         (defcircuit c [^:secret ^gf64 v] (publish (cube v)))",
+        "c",
+    );
+
+    // The step and the port overlap on row 0, and the cube's transition
+    // already holds degree 3, which takes the pin's product
+    assert!(
+        text.contains(
+            "[:control-bits 2 [:gate [0 (marked 0) 0 0]] \
+             [:gate [nil :every 0 0] [nil :every 2 2]]]\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn live_bit_kept() {
+    let text = laid_out(
+        "(defn ^:table ^{:protocol :pair} twice [^u32 x]\n\
+           (loop [i 0, x x] (if (< i 2) (recur (inc i) (+% x x)) x)))\n\
+         (defcircuit c [^:secret ^u32 x] (publish (twice x)))",
+        "c",
+    );
+
+    // The step and the port overlap on row 0, and the product would
+    // raise the table past degree 2, which keeps the live bit
+    assert!(
+        text.contains(
+            "[:control-bits 3 [:gate [0 (marked 0) 0 0]] \
+             [:gate [nil :every 0 0] [nil :every 2 2]] [:gate [0 :every 0 0]]]\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn clock_shared() {
+    let text = laid_out(
+        "(def A [3 5 7 11])\n\
+         (def B [2 4 6 8])\n\
+         (defcircuit c [^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 a x] (if (< i 4) (recur (inc i) (+% (+% a (A i)) (B i))) (publish a))))",
+        "c",
+    );
+
+    // Four rows read both, which one clock of 4 bits holds
+    assert!(
+        text.contains("[:expand-bits 1 b32 [:loop 0 :clock 4] [:zero 28]]\n"),
+        "{text}"
+    );
+    assert!(!text.contains(":one-hot"), "{text}");
+}
+
+#[test]
+fn long_loop_keeps_tags() {
+    let text = laid_out(
+        "(defcircuit c [^:secret ^u64 x]\n\
+           (loop [i 0, ^u64 a x] (if (< i 100) (recur (inc i) (+% a (nth [3 5] (rem i 2)))) (publish a))))",
+        "c",
+    );
+
+    // 100 reading rows would take 4 words of clock, where its two values take one
+    assert!(
+        text.contains("[:expand-bits 1 b32 [:column 0 :one-hot 2] [:zero 30]]\n"),
+        "{text}"
+    );
+    assert!(!text.contains(":clock"), "{text}");
 }
