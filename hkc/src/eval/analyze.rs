@@ -2301,6 +2301,7 @@ impl<'a> Analyzer<'a> {
         let mut meta = Vec::with_capacity(count);
         let mut private = false;
         let mut table = false;
+        let mut mount = None;
         let mut protocol = None;
         let mut budget = None;
 
@@ -2310,21 +2311,37 @@ impl<'a> Analyzer<'a> {
             private |= self.flag(form, self.known.private, ":private")?;
             table |= self.flag(form, self.known.table, ":table")?;
 
+            if self.flag(form, self.known.mount, ":mount")? {
+                mount = Some(form);
+            }
+
             self.protocol(form, &mut protocol)?;
             self.budget(form, var, &mut budget)?;
             meta.push(data::value(self.interp, form)?);
         }
 
-        if let Some(key) = protocol.filter(|_| !table) {
+        if let Some(form) = mount.filter(|_| table) {
             return Err(fail(
-                Fault::Form(":protocol", "`^:table` on its definition"),
+                Fault::Form(":mount", "definition without `^:table`"),
+                self.interp.forest.span(form),
+            ));
+        }
+
+        let tabled = table || mount.is_some();
+
+        if let Some(key) = protocol.filter(|_| !tabled) {
+            return Err(fail(
+                Fault::Form(":protocol", "`^:table` or `^:mount` on its definition"),
                 self.interp.forest.span(key),
             ));
         }
 
-        if let Some(Budget { key, .. }) = budget.filter(|_| !table && !circuit) {
+        if let Some(Budget { key, .. }) = budget.filter(|_| !tabled && !circuit) {
             return Err(fail(
-                Fault::Form(":budget", "`defcircuit` or `^:table` on its definition"),
+                Fault::Form(
+                    ":budget",
+                    "`defcircuit`, `^:table` or `^:mount` on its definition",
+                ),
                 key,
             ));
         }
@@ -2337,7 +2354,7 @@ impl<'a> Analyzer<'a> {
 
         self.interp.defined.retain(|&(known, _)| known != var);
 
-        if table || circuit {
+        if tabled || circuit {
             let at = self.interp.forest.span(name);
             self.interp.defined.push((var, at));
         }

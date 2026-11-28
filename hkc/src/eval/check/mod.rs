@@ -538,6 +538,7 @@ pub(super) struct Tabled {
     pub(super) var: VarId,
     pub(super) range: (u32, u32),
     pub(super) protocol: Protocol,
+    pub(super) mounted: bool,
     pub(super) results: (u32, u32),
 
     inputs: u32,
@@ -689,15 +690,15 @@ pub(crate) enum Called {
 }
 
 /// Opens a check of the circuit `circuit`. Every var whose metadata
-/// says `:table` and holds a function becomes a table function.
+/// says `:table` or `:mount` and holds a function becomes a table function.
 pub(crate) fn start(interp: &mut Interpreter, circuit: VarId) {
-    let table = interp.known.table;
+    let (table, mount) = (interp.known.table, interp.known.mount);
 
     let tables = interp
         .vars
         .iter()
         .enumerate()
-        .filter(|(_, var)| marked(&var.meta, table))
+        .filter(|(_, var)| marked(&var.meta, table) || marked(&var.meta, mount))
         .filter_map(|(index, var)| match &var.value {
             Some(Value(Repr::Fn(function))) => Some((function.clone(), VarId(index as u32))),
             _ => None,
@@ -1564,6 +1565,7 @@ fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result
     let lambda = interp.code.lambda(closure.lambda);
     let known = &interp.known;
     let protocol = protocol(&interp.var(var).meta, known.protocol, known.pair);
+    let mounted = marked(&interp.var(var).meta, known.mount);
     let check = interp.check.as_deref_mut().ok_or_else(idle)?;
     let start = check.graph.len() as u32;
 
@@ -1571,6 +1573,7 @@ fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result
         var,
         range: (start, start),
         protocol,
+        mounted,
         results: (0, 0),
         inputs: 0,
         types: Vec::new(),
