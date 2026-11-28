@@ -51,7 +51,7 @@ const ROUND_TRIP: &str = "(ns app.itype (:require [lib.itype :as it]))\n\
                           (defcircuit c [^:secret ^u32 w] (assert= (it/encode (it/decode w)) w))";
 
 /// Each reader against the place of the value it reads.
-const READERS: [(&str, &[&str]); 52] = [
+const READERS: [(&str, &[&str]); 53] = [
     (
         "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y] (publish x) (publish y) (publish (+% x y)))",
         &["(as u32 5)", "(as u32 7)"],
@@ -400,6 +400,20 @@ const READERS: [(&str, &[&str]); 52] = [
                (publish a))))",
         &["[1 2 3 4]"],
     ),
+    (
+        "(defcircuit c [^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 a x]\n\
+             (if (< i 2)\n\
+               (recur (inc i)\n\
+                 (loop [j 0, ^u32 b a]\n\
+                   (if (< j 1)\n\
+                     (recur (inc j) (+% b (nth [(as u32 5) (as u32 6) (as u32 7) (as u32 8)] j)))\n\
+                     (if (< j 3)\n\
+                       (recur (inc j) (bit-xor b (nth [(as u32 9) (as u32 10) (as u32 11) (as u32 12)] j)))\n\
+                       (+% b (nth [(as u32 5) (as u32 6) (as u32 7) (as u32 8)] j))))))\n\
+               (publish a))))",
+        &["(as u32 9)"],
+    ),
 ];
 
 const WORD_STEP: &str = "(bit-xor (bit-xor a f) (bit-and x f))";
@@ -603,6 +617,12 @@ const CALLS: [&str; 9] = [
            (recur (inc i) (+% a 1))\n\
            (if (= i 9) (recur (inc i) (f a)) (publish a)))))",
 ];
+
+const MOUNTED: &str = "(defn ^:mount ^{:protocol :pair} twice [^u32 x]\n\
+                         (loop [i 0, x x] (if (< i 2) (recur (inc i) (+% x x)) x)))\n\
+                       (defn ^:mount thrice [^u32 x]\n\
+                         (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) (+% a x)) a)))\n\
+                       (defcircuit c [^:secret ^u32 x] (publish (twice x)) (publish (thrice x)))";
 
 struct Session {
     sources: SourceMap,
@@ -1433,7 +1453,7 @@ fn port_forgery() {
     let (instance, mut witness) = session.statement(&assembly, &["(as u32 4)"]);
 
     // `x` = 4 holds row 0 of `c`, the port of `(g x)` rows 0 and 1,
-    // as does `g`'s state, and `g`'s input row 0; all but `x` move to 20.
+    // as does `g`'s state; all but `x` move to 20.
     let rows = |trace: &ColumnTrace, column| {
         (
             cell::b32_at(trace, column, 0),
@@ -1444,16 +1464,13 @@ fn port_forgery() {
     let callee = &witness.chiplet_traces[0];
     let port = words(&witness.trace).find(|&column| rows(&witness.trace, column) == (4, 4));
     let state = words(callee).find(|&column| rows(callee, column) == (4, 4));
-    let input = words(callee).find(|&column| rows(callee, column) == (4, 0));
 
-    let (port, state, input) = (port.unwrap(), state.unwrap(), input.unwrap());
+    let (port, state) = (port.unwrap(), state.unwrap());
 
     for row in 0..2 {
         cell::set_b32(&mut witness.trace, port, row, 20);
         cell::set_b32(&mut witness.chiplet_traces[0], state, row, 20);
     }
-
-    cell::set_b32(&mut witness.chiplet_traces[0], input, 0, 20);
 
     let mut publics = instance.public_inputs().to_vec();
     publics[1] = Block256::from(20u128);
@@ -1796,5 +1813,145 @@ fn picked_tie_forgery() {
             .iter()
             .any(|&(row, label)| row == 1 && label.starts_with("tie ")),
         "{failed:?}"
+    );
+}
+
+#[test]
+fn mounted_witness() {
+    let mut session = Session::new(&[("test.hk", MOUNTED)]);
+    let assembly = session.assembly("c", &[]);
+    let (_, witness) = session.statement(&assembly, &["(as u32 4)"]);
+
+    // The 5 columns of `c`, then the 5 of `twice` and the 7 of `thrice`
+    assert_eq!(witness.trace.columns.len(), 17);
+    assert!(witness.chiplet_traces.is_empty());
+
+    // `twice` doubles 4 twice, `thrice` adds 4 to it three times
+    assert_eq!(
+        session.witnessed("c", &[], &["(as u32 4)"]),
+        [16u128, 16].map(Block128::from)
+    );
+
+    session.scribbled("c", &[], &["(as u32 4)"]);
+}
+
+#[test]
+fn mounted_forgery() {
+    let mut session = Session::new(&[("test.hk", MOUNTED)]);
+    let inputs = ["(as u32 4)"];
+
+    assert_eq!(session.forged("c", &inputs, |_| {}), []);
+
+    // The state of `twice` holds 4, 8 and 16 on rows 0 to 2 of its host
+    let failed = session.forged("c", &inputs, |witness| {
+        let trace = &witness.trace;
+        let column = words(trace)
+            .find(|&column| {
+                (0..3)
+                    .map(|row| cell::b32_at(trace, column, row))
+                    .eq([4, 8, 16])
+            })
+            .unwrap();
+
+        cell::xor_b32(&mut witness.trace, column, 1, 1);
+    });
+
+    assert!(
+        failed
+            .iter()
+            .any(|&(row, label)| row <= 1 && label.starts_with("transition ")),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn mounted_shared_callee() {
+    corpus(
+        "(defn ^:table g [^u32 x] (+% x 1))\n\
+         (defn ^:table a [^u32 x] (g x))\n\
+         (defn ^:mount m [^u32 x] (g (+% x 7)))\n\
+         (defcircuit c [^:secret ^u32 x] (publish (a x)) (publish (m x)))",
+        &["(as u32 5)"],
+    );
+}
+
+#[test]
+fn nested_mount_witness() {
+    let source = "(defn ^:mount inner [^u32 x] (+% x 1))\n\
+                  (defn ^:mount outer [^u32 x] (inner (+% x 2)))\n\
+                  (defcircuit c [^:secret ^u32 x] (publish (outer x)))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let assembly = session.assembly("c", &[]);
+    let (_, witness) = session.statement(&assembly, &["(as u32 4)"]);
+
+    // The 3 columns of `c`, then the 5 of `outer` and the 4 of `inner`
+    assert_eq!(witness.trace.columns.len(), 12);
+    assert!(witness.chiplet_traces.is_empty());
+
+    // `outer` adds 2 to 4, and `inner` 1 more
+    assert_eq!(
+        session.witnessed("c", &[], &["(as u32 4)"]),
+        [7u128].map(Block128::from)
+    );
+
+    session.scribbled("c", &[], &["(as u32 4)"]);
+}
+
+#[test]
+fn pair_override_witness() {
+    let source = "(defn ^:table ^{:protocol :pair} twice [^{:store b32} ^u32 x]\n\
+                    (loop [i 0, x x] (if (< i 2) (recur (inc i) (+% x x)) x)))\n\
+                  (defcircuit c [^:secret ^u32 x] (publish (twice x)))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    // `twice` doubles 4 twice
+    assert_eq!(
+        session.witnessed("c", &[], &["(as u32 4)"]),
+        [16u128].map(Block128::from)
+    );
+
+    session.scribbled("c", &[], &["(as u32 4)"]);
+}
+
+#[test]
+fn union_sum_forgery() {
+    let source = "(defn ^:table thrice [^u32 x]\n\
+                    (loop [i 0, ^u32 a x] (if (< i 2) (recur (inc i) (+% a x)) a)))\n\
+                  (defcircuit c [^:secret ^u32 x] (publish (thrice x)))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let assembly = session.assembly("c", &[]);
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+    let honest = session.statement(&assembly, &["(as u32 4)"]);
+    let (instance, mut witness) = session.statement(&assembly, &["(as u32 4)"]);
+
+    // `a` holds 4, 8 and 12 on rows 0 to 2 of the 4 of `thrice`, where its
+    // step and its `ret` keep it live; on row 3 only its pin reads it
+    let callee = &witness.chiplet_traces[0];
+    let state = words(callee)
+        .find(|&column| {
+            (0..3)
+                .map(|row| cell::b32_at(callee, column, row))
+                .eq([4, 8, 12])
+        })
+        .unwrap();
+
+    cell::set_b32(&mut witness.chiplet_traces[0], state, 3, 1);
+
+    let fault = Fault {
+        constraint_rows: &[(TableId::Chiplet(0), 3, Some("pin test.hk:2:18"))],
+        ..Fault::NONE
+    };
+
+    assert_rejected(
+        &program,
+        (&honest.0, &honest.1),
+        (&instance, &witness),
+        fault,
+        &config(),
     );
 }
