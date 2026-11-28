@@ -79,9 +79,14 @@ impl Text<'_> {
         let var = self.interp.var(table.var);
         let names = &self.interp.forest;
 
+        let mount = match table.mounted {
+            true => " :mount",
+            false => "",
+        };
+
         writeln!(
             f,
-            "[:table {}/{} :{}]",
+            "[:table {}/{} :{}{mount}]",
             names.name(var.ns),
             names.name(var.name),
             protocol_word(table.protocol)
@@ -254,6 +259,12 @@ impl fmt::Display for Text<'_> {
             self.column(f, column)?;
         }
 
+        for (at, column) in self.staged.columns.iter().enumerate() {
+            if column.reads != Rows::Every {
+                writeln!(f, "[:reads {at} {}]", column.reads)?;
+            }
+        }
+
         for table in &self.staged.tables {
             self.table(f, table)?;
         }
@@ -294,6 +305,7 @@ impl<'a> Reading<'a> {
             "files" => self.header(form),
             "consts" => self.consts(form),
             "column" => self.column(form),
+            "reads" => self.reads(form),
             "table" => self.table(form),
             "loop" => self.looped(form),
             "call" => self.call(form),
@@ -396,13 +408,57 @@ impl<'a> Reading<'a> {
             return Err(self.expected(datum, "well-formed column shape"));
         }
 
-        self.staged.columns.push(Column { ty, owner, shape });
+        self.staged.columns.push(Column {
+            ty,
+            owner,
+            shape,
+            reads: Rows::Every,
+        });
+
+        Ok(())
+    }
+
+    fn reads(&mut self, form: Datum) -> Result<(), Diagnostic> {
+        let [_, column, rows] = self.tuple(form)?;
+
+        let at = self.index_in(column, 0..self.staged.columns.len(), "index of column")? as usize;
+
+        if self.staged.columns[at].reads != Rows::Every {
+            return Err(self.expected(column, "column read on its rows once"));
+        }
+
+        let reads = self.rows(rows)?;
+        let owner = self.staged.columns[at].owner;
+
+        let marks = match reads {
+            Rows::Every => false,
+            Rows::Never => true,
+            Rows::Marked(k) => {
+                let marker = self.staged.columns[k as usize];
+
+                matches!(marker.ty, Scalar::Word(1)) && marker.owner == owner
+            }
+        };
+
+        if !marks {
+            return Err(self.expected(rows, "`:never` or `(marked k)` of bit column in its loop"));
+        }
+
+        self.staged.columns[at].reads = reads;
 
         Ok(())
     }
 
     fn table(&mut self, form: Datum) -> Result<(), Diagnostic> {
-        let [_, var, protocol] = self.tuple(form)?;
+        let (var, protocol, mounted) = match *self.vector(form)? {
+            [_, var, protocol] => (var, protocol, false),
+            [_, var, protocol, mount] => match self.keyword(mount)? {
+                "mount" => (var, protocol, true),
+                _ => return Err(self.expected(mount, "`:mount`")),
+            },
+            _ => return Err(self.expected(form, "record of its parts")),
+        };
+
         let var = self.var(var)?;
         let word = self.keyword(protocol)?;
 
@@ -418,6 +474,7 @@ impl<'a> Reading<'a> {
         self.table = Some(Table {
             var,
             protocol,
+            mounted,
             nodes: (staged.nodes.len() as u32, 0),
             loops: (staged.loops.len() as u32, 0),
             calls: (staged.calls.len() as u32, 0),

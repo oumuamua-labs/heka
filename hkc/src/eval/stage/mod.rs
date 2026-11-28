@@ -239,6 +239,7 @@ impl Constant {
 pub(super) struct Table {
     pub(super) var: VarId,
     pub(super) protocol: Protocol,
+    pub(super) mounted: bool,
     pub(super) nodes: (u32, u32),
     pub(super) loops: (u32, u32),
     pub(super) calls: (u32, u32),
@@ -278,18 +279,24 @@ pub(super) struct Path {
 }
 
 /// Fixed column over the rows of the loop `owner`.
-/// Its shape counts rows from the loop's first row.
+/// Its shape counts rows from the loop's first row,
+/// and `reads` marks the rows where terms read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Column {
     pub(super) ty: Scalar,
     pub(super) owner: u32,
 
     shape: Shape,
+    reads: Rows,
 }
 
 impl Column {
     pub(super) fn shape(self) -> Shape {
         self.shape
+    }
+
+    pub(super) fn reads(self) -> Rows {
+        self.reads
     }
 }
 

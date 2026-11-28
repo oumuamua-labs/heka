@@ -149,9 +149,9 @@ pub(super) struct Context {
     pub(super) guard: Option<u32>,
 }
 
-/// Witness term that checks its operands or arises free, with
-/// the arms it sits in and the request for the column of rows it
-/// runs on, none at table top, where the slice decides once.
+/// Term that checks its operands, arises free or fills fixed column,
+/// with the arms it sits in and the request for the column of rows
+/// it runs on, none at table top, where the slice decides once.
 #[derive(Clone, Copy)]
 pub(super) struct Guard {
     pub(super) term: u32,
@@ -173,6 +173,7 @@ pub(super) struct Wants {
     pub(super) effects: Vec<Context>,
     pub(super) arms: Vec<(TermId, bool)>,
     pub(super) guards: Vec<Guard>,
+    pub(super) reads: Vec<Guard>,
 }
 
 impl Wants {
@@ -1167,18 +1168,25 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
     let mut inputs = Vec::new();
 
     for id in graph.ids() {
+        let (at, table) = (plan.loop_of[id.index()], plan.table_of[id.index()]);
+
+        let term = id.index() as u32;
+        let data = graph.data(id);
+
         let guarded = kept[id.index()]
-            && graph.data(id).phase == Phase::Witness
-            && (graph.data(id).op == Op::Hint
+            && data.phase == Phase::Witness
+            && (data.op == Op::Hint
                 || top_stream(graph, plan, id)
                 || graph.entry(id, &mut inputs).is_some_and(Entry::checks));
 
-        if !guarded {
+        let read = data.phase == Phase::Fixed
+            && at != NONE
+            && !matches!(graph.resolve(data.ty), Scalar::Word(1))
+            && wants.map.contains_key(&(term, at));
+
+        if !guarded && !read {
             continue;
         }
-
-        let (at, table) = (plan.loop_of[id.index()], plan.table_of[id.index()]);
-        let term = id.index() as u32;
 
         open.retain(|arm| arm.range.1 > term);
 
@@ -1215,11 +1223,16 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
             _ => wants.bit(Source::Arms(arms), at),
         };
 
-        wants.guards.push(Guard {
+        let guard = Guard {
             term,
             arms,
             request,
-        });
+        };
+
+        match guarded {
+            true => wants.guards.push(guard),
+            false => wants.reads.push(guard),
+        }
     }
 
     for id in graph.ids() {

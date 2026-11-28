@@ -82,8 +82,8 @@ impl Builder<'_> {
 
         self.effects_of(table)?;
 
-        let (var, protocol, results) = match table {
-            0 => (checked.circuit, Protocol::Args, (0, 0)),
+        let (var, protocol, mounted, results) = match table {
+            0 => (checked.circuit, Protocol::Args, false, (0, 0)),
             _ => {
                 let tabled = &checked.tabled[table as usize - 1];
                 let leaves = &checked.args[crate::rt::shape::range(tabled.results)];
@@ -93,7 +93,7 @@ impl Builder<'_> {
                     false => self.operands(leaves, NONE)?,
                 };
 
-                (tabled.var, tabled.protocol, results)
+                (tabled.var, tabled.protocol, tabled.mounted, results)
             }
         };
 
@@ -102,6 +102,7 @@ impl Builder<'_> {
         staged.tables.push(Table {
             var,
             protocol,
+            mounted,
             nodes: (first_node, staged.nodes.len() as u32 - first_node),
             loops: (first_loop, last_loop - first_loop),
             calls: (first_call, staged.calls.len() as u32 - first_call),
@@ -725,6 +726,32 @@ pub(super) fn build(
         .guards
         .sort_unstable_by_key(|&(node, _)| node);
 
+    let mut reads = vec![Rows::Never; builder.staged.columns.len()];
+    for (at, request) in requests.iter().enumerate() {
+        let Resolved::Column(column) = resolved[at] else {
+            continue;
+        };
+
+        let guard = match request.source {
+            Source::Term(term) if plan.loop_of[term as usize] == request.owner => wants
+                .reads
+                .binary_search_by_key(&term, |read| read.term)
+                .ok(),
+            _ => None,
+        };
+
+        let rows = match guard {
+            Some(read) => builder.rows(wants.reads[read].request)?,
+            None => Rows::Every,
+        };
+
+        reads[column as usize] = join(reads[column as usize], rows);
+    }
+
+    for (column, rows) in builder.staged.columns.iter_mut().zip(reads) {
+        column.reads = rows;
+    }
+
     let mut staged_of = vec![NONE; checked.loops.len()];
     for (staged, &at) in builder.sources.iter().enumerate() {
         staged_of[at as usize] = staged as u32;
@@ -798,7 +825,12 @@ fn settle(
     let column = staged.columns.len() as u32;
 
     next.push(heads.insert(key, column).unwrap_or(NONE));
-    staged.columns.push(Column { ty, owner, shape });
+    staged.columns.push(Column {
+        ty,
+        owner,
+        shape,
+        reads: Rows::Every,
+    });
 
     Resolved::Column(column)
 }
@@ -909,5 +941,15 @@ fn decode(bits: u128, ty: Scalar) -> Constant {
         Scalar::Field(tower) => Constant::Field(Field::from_flat(tower, bits)),
         Scalar::Word(width) => Constant::Word(Word::new(width, bits as u64)),
         Scalar::Int(_) => Constant::Int(Static::new(false, bits)),
+    }
+}
+
+/// Joins the rows two terms read one column on,
+/// every row where they mark it apart.
+fn join(reads: Rows, more: Rows) -> Rows {
+    match (reads, more) {
+        (Rows::Never, rows) | (rows, Rows::Never) => rows,
+        (Rows::Marked(first), Rows::Marked(second)) if first == second => reads,
+        _ => Rows::Every,
     }
 }
