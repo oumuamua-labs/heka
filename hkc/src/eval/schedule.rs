@@ -72,6 +72,12 @@ impl Schedule {
         self.timeline.tables[table]
     }
 
+    /// Gives the table whose trace `^:mount` merges `table` into,
+    /// the one its calls run in, none for table of its own.
+    pub(super) fn host(&self, table: usize) -> Option<u32> {
+        self.timeline.hosts[table]
+    }
+
     /// Row of call `call` in its scope's block.
     pub(super) fn call_row(&self, call: u32) -> u32 {
         self.timeline.calls[call as usize].row
@@ -112,6 +118,7 @@ impl Schedule {
 #[derive(Debug)]
 struct Timeline {
     tables: Vec<Height>,
+    hosts: Vec<Option<u32>>,
     loops: Vec<Placement>,
     calls: Vec<Site>,
     rows: Vec<u32>,
@@ -370,11 +377,72 @@ impl Timeline {
         }
     }
 
+    /// Hosts each `^:mount` table in the one table its calls
+    /// run in, refusing calls from two, and pads every table
+    /// of one host's trace to the tallest height among them.
+    fn mount(&mut self, staged: &Staged) -> Result<()> {
+        let (tables, calls) = (staged.tables(), staged.calls());
+        for (host, table) in tables.iter().enumerate() {
+            for call in &calls[range(table.calls)] {
+                let callee = call.table as usize;
+
+                if !tables[callee].mounted {
+                    continue;
+                }
+
+                match self.hosts[callee] {
+                    Some(other) if other != host as u32 => {
+                        let fault = Fault::Form(":mount", "calls from one table");
+                        return Err(Error::from(fault).at(call.span));
+                    }
+                    _ => self.hosts[callee] = Some(host as u32),
+                }
+            }
+        }
+
+        let root = |mut at: usize| {
+            while let Some(host) = self.hosts[at] {
+                at = host as usize;
+            }
+
+            at
+        };
+
+        let mut tallest: Vec<u32> = self.tables.iter().map(|height| height.height).collect();
+        for at in 0..tables.len() {
+            let host = root(at);
+            tallest[host] = tallest[host].max(self.tables[at].height);
+        }
+
+        for at in 0..tables.len() {
+            self.tables[at].height = tallest[root(at)];
+        }
+
+        Ok(())
+    }
+
     fn rank(&mut self, staged: &Staged) {
-        let mut next = vec![0u64; staged.tables().len()];
-        for (site, call) in self.calls.iter_mut().zip(staged.calls()) {
-            site.first = next[call.table as usize];
-            next[call.table as usize] += site.count;
+        let tables = staged.tables().len();
+
+        let mut next = vec![0u64; tables];
+        let mut pending: Vec<usize> = (0..tables)
+            .rev()
+            .filter(|&at| self.hosts[at].is_none())
+            .collect();
+
+        while let Some(table) = pending.pop() {
+            for at in range(staged.tables()[table].calls) {
+                let callee = staged.calls()[at].table as usize;
+                let site = &mut self.calls[at];
+
+                site.first = next[callee];
+                next[callee] += site.count;
+            }
+
+            let hosted = (0..tables)
+                .rev()
+                .filter(|&at| self.hosts[at] == Some(table as u32));
+            pending.extend(hosted);
         }
     }
 }
@@ -512,6 +580,7 @@ impl fmt::Display for Text<'_> {
 pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
     let mut timeline = Timeline {
         tables: vec![Height::default(); staged.tables().len()],
+        hosts: vec![None; staged.tables().len()],
         loops: vec![Placement::default(); staged.loops().len()],
         calls: vec![Site::default(); staged.calls().len()],
         rows: vec![0; staged.nodes().len()],
@@ -543,6 +612,7 @@ pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
     }
 
     timeline.count(&staged)?;
+    timeline.mount(&staged)?;
     timeline.rank(&staged);
 
     Ok(Schedule { staged, timeline })
