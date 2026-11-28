@@ -7,3 +7,6 @@
 
 (defcircuit f [^:secret ^[u64 25] A]
   (publish (k/keccak-f A)))
+
+(defcircuit mounted [^:secret ^[u64 25] A]
+  (publish (k/keccak-f-mounted A)))

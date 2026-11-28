@@ -31,8 +31,14 @@
   (vec (for [y (range 5), x (range 5)]
          (xor (at B x y) (and (not (at B (inc x) y)) (at B (+ x 2) y))))))
 
-(defn ^:table ^{:protocol :pair} keccak-f [^[u64 25] A]
+(defn- rounds [A]
   (loop [r 0, A A]
     (if (< r 24)
       (recur (inc r) (-> A theta rho-pi chi (update 0 xor (RC r))))
       A)))
+
+(defn ^:table ^{:protocol :pair} keccak-f [^[u64 25] A]
+  (rounds A))
+
+(defn ^:mount ^{:protocol :pair} keccak-f-mounted [^[u64 25] A]
+  (rounds A))

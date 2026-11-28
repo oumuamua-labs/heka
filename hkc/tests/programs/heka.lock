@@ -24,19 +24,25 @@ program-id = "942b7b9e3e8d9a1fb26903455678a1df24fd216cfd3322442c9356c1f80ca273"
 name = "permute"
 circuit = "app.keccak/f"
 statics = []
-program-id = "7cead28ccc1e0eb0a2717f7bc724ec445fe002d9053914ad8c2445042983495c"
+program-id = "89572866ffedc0921730531b9276b27baa830ecfd2719a6a8460d4b83716e4bc"
+
+[[instance]]
+name = "mounted"
+circuit = "app.keccak/mounted"
+statics = []
+program-id = "9f75b2737d58fe504355dadba8459f9e04bff82d8f94bc78b066e78656e11803"
 
 [[instance]]
 name = "hash"
 circuit = "app.sponge/hash"
 statics = []
-program-id = "2e2321281b51af94573412ea37299249a53d995a11287f0ca8887267d8cba85f"
+program-id = "d311ea0643cad4c0b951ce54e747c71cf0a78c37d3968bf31de86f0dbaf89f7a"
 
 [[instance]]
 name = "flat"
 circuit = "app.sponge/flat"
 statics = []
-program-id = "9fa972e2871fde502c693624b81d572dc9b5732df7f66b5e2529fb8d99db536d"
+program-id = "b19548a2a0c785b33bdc8dc580082eae8adf48b76498e53d9d3ba2bc379bde6a"
 
 [[instance]]
 name = "round_trip"

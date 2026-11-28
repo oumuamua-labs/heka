@@ -42,6 +42,10 @@ name = "permute"
 circuit = "app.keccak/f"
 
 [[package.metadata.heka.instance]]
+name = "mounted"
+circuit = "app.keccak/mounted"
+
+[[package.metadata.heka.instance]]
 name = "hash"
 circuit = "app.sponge/hash"
 
