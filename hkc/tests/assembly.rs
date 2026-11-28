@@ -11,8 +11,14 @@ use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
 
+const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
 const FIB: &str = include_str!("programs/app/fib.hk");
 const KECCAK: &str = include_str!("programs/lib/keccak.hk");
+
+const COMPRESS: &str = "(ns app.b3 (:require [lib.blake3 :as b3]))\n\
+                        (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
+                                              ^:secret ^u32 len ^:secret ^u32 flags]\n\
+                          (publish (b3/compress h m t len flags)))";
 
 const PERMUTE: &str = "(ns app.keccak (:require [lib.keccak :as k]))\n\
                        (defcircuit f [^:secret ^[u64 25] A] (publish (k/keccak-f A)))";
@@ -116,14 +122,14 @@ fn keccak_twin_round() {
 
     let count = |kind: &str| table.lines().filter(|line| line.contains(kind)).count();
 
-    // 25 lanes of 64 bits step bit by bit; each lane seeds from its
-    // argument, and each argument and lane is pinned where it is dead.
+    // 25 lanes of 64 bits step bit by bit; the lanes open on the arguments
+    // the response binds, and each lane is pinned where it is dead.
     assert_eq!(
         (count(":transition"), count(":seed"), count(":pin")),
-        (1600, 25, 50),
+        (1600, 0, 25),
         "{table}"
     );
-    assert_eq!(count("[:root "), 1675, "{table}");
+    assert_eq!(count("[:root "), 1625, "{table}");
 }
 
 #[test]
@@ -190,7 +196,7 @@ fn call_buses() {
 
     // `c` holds `x`, `(f x)` and the port of `(g x)` in columns 0 to 2,
     // its call row's bit in 3 and the pair's two rows in 4; `f` hold
-    // its result and input in 64 and 65, `g` its state in 65.
+    // its result and input in 64 and 65, `g` its state in 64.
     assert_eq!(
         buses,
         [
@@ -199,7 +205,7 @@ fn call_buses() {
             "[:bus user/g::pair :request 4 [2]]",
             "[:bus user/f::args :response 66 [65]]",
             "[:bus user/f::ret :response 66 [64]]",
-            "[:bus user/g::pair :response 67 [65]]",
+            "[:bus user/g::pair :response 66 [64]]",
         ],
         "{report}"
     );
@@ -465,11 +471,11 @@ fn full_table_keeps_cadence() {
 
     let report = session.assembled("full/c", &[]);
 
-    // 16 calls of 4 rows fill all 64 rows of `g`. The constant 5 sits on
+    // 16 calls of 4 rows fill all 64 rows of `g`. The clock bit of 5 sits on
     // row 1 of each call, where a cadence would end one row past the table.
     assert!(report.contains("[:table full/g 4 16 64]"), "{report}");
     assert!(
-        report.contains("[:fix 2 (cadence 4 16 0 [0 5 0 0])]"),
+        report.contains("[:fix 0 (cadence 4 16 0 [0 1 0 0])]"),
         "{report}"
     );
 }
@@ -610,4 +616,78 @@ fn tape_plan_size() {
     assert_eq!(small.matches("plan::Strided {").count(), 3);
     assert_eq!(large.matches("plan::Strided {").count(), 3);
     assert_eq!(small.lines().count(), large.lines().count());
+}
+
+#[test]
+fn compress_carries_h() {
+    let mut session = Session::new(&[("blake3.hk", BLAKE3), ("test.hk", COMPRESS)]);
+
+    let report = session.assembled("app.b3/compress", &[]);
+    let table = report
+        .split("[:table lib.blake3/compress")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{report}"));
+
+    let count = |kind: &str| table.lines().filter(|line| line.contains(kind)).count();
+
+    // The 16 words of `v` and the 16 of `m` seed and step, as do the
+    // 8 of the captured `h` the exit row reads, each its own state.
+    assert_eq!((count(":seed"), count(":transition")), (40, 40), "{table}");
+}
+
+#[test]
+fn pair_override_seeded() {
+    let seeds = |store: &str| {
+        let source = format!(
+            "(defn ^:table ^{{:protocol :pair}} twice [{store}^u32 x]\n\
+               (loop [i 0, x x] (if (< i 2) (recur (inc i) (+% x x)) x)))\n\
+             (defcircuit c [^:secret ^u32 x] (publish (twice x)))"
+        );
+
+        let mut session = Session::new(&[("test.hk", source.as_str())]);
+        let report = session.assembled("c", &[]);
+        let table = report
+            .split("[:table user/twice")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{report}"));
+
+        table.lines().filter(|line| line.contains(":seed")).count()
+    };
+
+    // The argument opens on the state's cells, or keeps
+    // its column and its seed where an override stores it.
+    assert_eq!((seeds(""), seeds("^{:store b32} ")), (0, 1));
+}
+
+#[test]
+fn rider_zeros_dropped() {
+    let mut session = Session::new(&[(
+        "test.hk",
+        "(defcircuit c [^:secret ^gf32 x]\n\
+           (loop [i 0, ^gf32 a x]\n\
+             (if (< i 2)\n\
+               (recur (inc i)\n\
+                 (loop [j 0, ^gf32 b a]\n\
+                   (if (< j 1)\n\
+                     (recur (inc j) (* b (nth [(as gf32 5) (as gf32 6) (as gf32 7) (as gf32 8)] j)))\n\
+                     (if (< j 3)\n\
+                       (recur (inc j) (* b (nth [(as gf32 9) (as gf32 10) (as gf32 11) (as gf32 12)] j)))\n\
+                       (* b (nth [(as gf32 5) (as gf32 6) (as gf32 7) (as gf32 8)] j))))))\n\
+               (publish a))))",
+    )]);
+
+    let assembly = session.assemble("c", &[]).unwrap();
+    let program = assembly.build::<Block128>(&session.interp).unwrap();
+    let ast = program.constraint_ast();
+
+    // The exit arm's constant shares its loop's clock with the middle arm's
+    // and holds zero on that arm's rows 1 and 2, which its word leaves out.
+    let zero = Block128::from(0u128);
+    let zeros = (0..ast.arena.len() as u32)
+        .filter(|&at| {
+            matches!(ast.arena.get(ExprId(at)), ConstraintExpr::Scale(coeff, _) if *coeff == zero)
+        })
+        .count();
+
+    assert_eq!(zeros, 0);
 }
