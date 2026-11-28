@@ -83,6 +83,9 @@ impl fmt::Display for Text<'_> {
                         Holder::OneHot { column, count } => {
                             write!(f, " [:column {column} :one-hot {count}]")?
                         }
+                        Holder::Clock { owner, count } => {
+                            write!(f, " [:loop {owner} :clock {count}]")?
+                        }
                         Holder::Packed { node } => write!(f, " [{node} :packed]")?,
                         Holder::Tail { count } => write!(f, " [:tail {count}]")?,
                         Holder::Zero { count } => write!(f, " [:zero {count}]")?,

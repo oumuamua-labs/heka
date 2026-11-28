@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
-use crate::eval::layout::{Gate, entry_fault, form};
+use crate::eval::layout::{Gate, Lives, Start, entry_fault, form};
 use crate::eval::prim::{self, Entry, Faces, Gating, Need, Out, Roots, Trace};
 use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, TermId};
@@ -117,13 +117,22 @@ impl<B: Trace> Writer<'_, B> {
             self.packing.clear();
 
             for (k, &raw) in values.iter().enumerate() {
+                if raw == 0 {
+                    continue;
+                }
+
                 let on = self.backend.col((hot.0 + k as u32) as usize);
                 let term = self.backend.scale(tower(ty, raw), on);
 
                 self.packing.push(term);
             }
 
-            self.words[local] = Some(self.backend.sum(&self.packing));
+            let word = match self.packing.as_slice() {
+                [] => self.backend.constant(0),
+                terms => self.backend.sum(terms),
+            };
+
+            self.words[local] = Some(word);
         }
 
         if need.bits {
@@ -410,21 +419,41 @@ impl<B: Trace> Writer<'_, B> {
             self.hold(Kind::Copy, span, gates.copy, copy);
         }
 
-        if gates.live == Gate::Always {
+        if gates.live == Lives::Gate(Gate::Always) {
             return;
         }
 
         let value = self.word(columns, Row::This);
 
         let pin = match gates.live {
-            Gate::Bit(selector) => {
-                let one = self.backend.constant(1);
-                let live = self.gate(selector);
-                let off = self.backend.add(one, live);
+            Lives::Gate(Gate::Bit(selector)) => {
+                let off = self.off(selector);
 
                 self.backend.mul(off, value)
             }
-            _ => value,
+            Lives::Either {
+                first,
+                second,
+                disjoint: true,
+            } => {
+                let first = self.off(first);
+                let second = self.gate(second);
+                let off = self.backend.add(first, second);
+
+                self.backend.mul(off, value)
+            }
+            Lives::Either {
+                first,
+                second,
+                disjoint: false,
+            } => {
+                let first = self.off(first);
+                let second = self.off(second);
+                let off = self.backend.mul(first, second);
+
+                self.backend.mul(off, value)
+            }
+            Lives::Gate(_) => value,
         };
 
         self.root(Kind::Pin, span, Gate::Always, pin);
@@ -485,7 +514,7 @@ impl<B: Trace> Writer<'_, B> {
             }
 
             for (offset, state) in states.iter().enumerate() {
-                if selection.bounds[looped.states.0 as usize + offset] {
+                if selection.starts[looped.states.0 as usize + offset] != Start::Seed {
                     continue;
                 }
 
@@ -739,6 +768,13 @@ impl<B: Trace> Writer<'_, B> {
         let column = self.assembly.placed.gates[selector as usize];
 
         self.backend.col(column as usize)
+    }
+
+    fn off(&mut self, selector: u32) -> B::Expr {
+        let one = self.backend.constant(1);
+        let on = self.gate(selector);
+
+        self.backend.add(one, on)
     }
 
     fn gated(&mut self, gate: Gate, x: B::Expr) -> Option<B::Expr> {

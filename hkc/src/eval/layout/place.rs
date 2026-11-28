@@ -13,7 +13,7 @@ use crate::rt::kernel::Cell;
 use crate::rt::shape::range;
 
 use super::demand::Demand;
-use super::{Distinct, Expansion, Holder, Layout, Plan, Storage};
+use super::{Expansion, Families, Holder, Layout, Plan, Storage, distinct};
 
 const ARENA: u32 = 32;
 
@@ -142,7 +142,7 @@ impl Groups {
     /// whole, and as its own column where read whole or not one-hot.
     fn fixed(
         &mut self,
-        distinct: &mut Distinct,
+        families: &mut Families,
         staged: &Staged,
         column: u32,
         ty: Scalar,
@@ -159,7 +159,7 @@ impl Groups {
             Scalar::Int(_) => return,
         };
 
-        let count = distinct.record(staged, column);
+        let count = families.record(staged, column);
         let cheap = count.div_ceil(ARENA) * Storage::B32.bytes() < WHOLE[slot].bytes();
         let hot = count > 0 && (gathered || (cheap && !whole));
 
@@ -342,14 +342,17 @@ pub(super) fn place(schedule: Schedule, demand: Demand) -> Layout {
 
     let staged = schedule.staged();
 
-    let mut distinct = Distinct {
+    let mut families = Families {
         values: Vec::new(),
         ranges: vec![(0, 0); staged.columns().len()],
+        rides: vec![false; staged.columns().len()],
+        offsets: Vec::new(),
+        clocks: vec![(0, 0); staged.loops().len()],
     };
 
     let mut reads = vec![(Need::default(), false); staged.columns().len()];
     for (at, table) in staged.tables().iter().enumerate() {
-        let groups = sort(staged, &demand, at, table, &mut reads, &mut distinct);
+        let groups = sort(staged, &demand, at, table, &mut reads, &mut families);
         let plan = placer.emit(groups);
 
         placer.plans.push(plan);
@@ -369,7 +372,7 @@ pub(super) fn place(schedule: Schedule, demand: Demand) -> Layout {
         asserted: demand.asserted,
         degrees: demand.degrees,
         crosses: demand.crosses,
-        distinct,
+        families,
     }
 }
 
@@ -379,7 +382,7 @@ fn sort(
     table_at: usize,
     table: &Table,
     reads: &mut [(Need, bool)],
-    distinct: &mut Distinct,
+    families: &mut Families,
 ) -> Groups {
     let mut groups = Groups::default();
 
@@ -418,15 +421,22 @@ fn sort(
         }
     }
 
+    for owner in range(table.loops).map(|owner| owner as u32) {
+        if let Some(count) = clock(staged, owner, reads, &demand.gathered, families) {
+            groups.hot.push((Holder::Clock { owner, count }, count));
+        }
+    }
+
     for (column, fixed) in staged.columns().iter().enumerate() {
         let (need, whole) = reads[column];
         let gathered = demand.gathered[column];
 
         let read = need != Need::default() || whole || gathered;
+        let owned = range(table.loops).contains(&(fixed.owner as usize));
 
-        if read && range(table.loops).contains(&(fixed.owner as usize)) {
+        if read && owned && !families.rides[column] {
             groups.fixed(
-                distinct,
+                families,
                 staged,
                 column as u32,
                 fixed.ty,
@@ -443,6 +453,76 @@ fn sort(
     }
 
     groups
+}
+
+/// Puts the fixed columns of loop `owner` read only through their
+/// faces on its clock, one bit per row of its run where one holds
+/// nonzero value, where that costs no more bytes than they take alone.
+fn clock(
+    staged: &Staged,
+    owner: u32,
+    reads: &[(Need, bool)],
+    gathered: &[bool],
+    families: &mut Families,
+) -> Option<u32> {
+    let looped = &staged.loops()[owner as usize];
+    let period = looped.trip + 1;
+
+    let (mut riders, mut alone) = (Vec::new(), 0);
+    for (column, fixed) in staged.columns().iter().enumerate() {
+        let (need, whole) = reads[column];
+
+        if fixed.owner != owner || need == Need::default() || whole || gathered[column] {
+            continue;
+        }
+
+        let slot = match fixed.ty {
+            Scalar::Word(1) | Scalar::Int(_) => continue,
+            Scalar::Word(width) => above(u32::from(width)),
+            Scalar::Field(tower) => tower_slot(tower),
+        };
+
+        let (at, reads) = (column as u32, fixed.reads());
+        let count = distinct(staged, at).len() as u32;
+
+        let periodic = (period..period * looped.runs).all(|row| {
+            let (read, first) = (staged.marks(reads, row), row % period);
+
+            read == staged.marks(reads, first)
+                && (!read || staged.value(at, row) == staged.value(at, first))
+        });
+
+        if count == 0 || !periodic {
+            continue;
+        }
+
+        let tags = count.div_ceil(ARENA) * Storage::B32.bytes();
+        let own = WHOLE[slot].bytes();
+
+        alone += tags.min(own);
+
+        riders.push(at);
+    }
+
+    let offsets: Vec<u32> = (0..period)
+        .filter(|&row| {
+            riders.iter().any(|&column| {
+                let reads = staged.columns()[column as usize].reads();
+
+                staged.marks(reads, row) && staged.value(column, row) != 0
+            })
+        })
+        .collect();
+
+    let count = offsets.len() as u32;
+
+    if count == 0 || count.div_ceil(ARENA) * Storage::B32.bytes() > alone {
+        return None;
+    }
+
+    families.clock(staged, owner, &offsets, &riders);
+
+    Some(count)
 }
 
 fn exact(width: u32) -> Option<usize> {

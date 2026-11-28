@@ -30,6 +30,7 @@ impl Report<'_> {
             Holder::Column { column } => write!(f, "fixed {column}"),
             Holder::Gate { .. } => f.write_str("gate"),
             Holder::OneHot { column, count } => write!(f, "one-hot {count} of fixed {column}"),
+            Holder::Clock { owner, count } => write!(f, "clock {count} of loop {owner}"),
             Holder::Packed { node } => {
                 self.value(f, node)?;
                 f.write_str(" packed")

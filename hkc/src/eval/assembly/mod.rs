@@ -37,7 +37,7 @@ use hekate_program::{
 use super::Interpreter;
 use super::check::{EffectKind, Signature};
 use super::fault::{self, Error, Fault, Result};
-use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Storage};
+use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Start, Storage};
 use super::prim::Build;
 use super::stage::{Constant, Staged};
 use super::term::{Arg, Op, Scalar, Seed, SeedKind, TermId};
@@ -110,17 +110,25 @@ impl Assembly {
     {
         let refused = |table, error| fault::diagnostic(interp, self.refused(table, None, error));
 
-        let mut main = self.circuit::<F>(0).map_err(|error| refused(0, error))?;
+        let mut main = self
+            .hosting::<F>(0)
+            .map_err(|(table, error)| refused(table, error))?;
         for table in 1..self.sheets.len() {
-            if self.sheets[table].grid.height.height == 0 {
+            let mounted = self.layout.schedule().host(table).is_some();
+
+            if self.sheets[table].grid.height.height == 0 || mounted {
                 continue;
             }
 
             let chiplet = self
-                .circuit::<F>(table)
-                .and_then(Circuit::compile)
-                .and_then(|program| ChipletDef::from_air(&program))
-                .map_err(|error| refused(table, error))?;
+                .hosting::<F>(table)
+                .and_then(|circuit| {
+                    circuit
+                        .compile()
+                        .and_then(|program| ChipletDef::from_air(&program))
+                        .map_err(|error| (table, error))
+                })
+                .map_err(|(table, error)| refused(table, error))?;
 
             main.attach(chiplet);
         }
@@ -157,6 +165,32 @@ impl Assembly {
 
     pub(super) fn params(&self) -> &[(Value, Seed)] {
         &self.signature.params
+    }
+
+    /// Builds the circuit of `table` with each table it hosts
+    /// mounted in table order, each refusal beside its own table.
+    fn hosting<F>(&self, table: usize) -> core::result::Result<Circuit<F>, (usize, errors::Error)>
+    where
+        F: TowerField + HardwareField + TraceCompatibleField + PackableField + 'static,
+        <F as PackableField>::Packed: Copy + Send + Sync,
+    {
+        let mut circuit = self.circuit::<F>(table).map_err(|error| (table, error))?;
+        for mounted in 1..self.sheets.len() {
+            let hosted = self.layout.schedule().host(mounted) == Some(table as u32);
+            if !hosted || self.sheets[mounted].grid.height.height == 0 {
+                continue;
+            }
+
+            let chiplet = self
+                .hosting::<F>(mounted)?
+                .compile()
+                .and_then(|program| ChipletDef::from_air(&program))
+                .map_err(|error| (mounted, error))?;
+
+            circuit.mount(chiplet);
+        }
+
+        Ok(circuit)
     }
 
     fn sheet(&mut self, interp: &Interpreter, table: usize) -> Result<()> {
@@ -525,6 +559,7 @@ struct Placed {
     fixed: Vec<Columns>,
     apart: Vec<bool>,
     hot: Vec<(u32, u32)>,
+    clocks: Vec<(u32, u32)>,
     gates: Vec<u32>,
     packs: Vec<(u32, u32)>,
     tails: Vec<(u32, u32)>,
@@ -548,6 +583,7 @@ impl Placed {
             }
             Holder::Gate { .. }
             | Holder::OneHot { .. }
+            | Holder::Clock { .. }
             | Holder::Tail { .. }
             | Holder::Zero { .. } => {}
         }
@@ -559,6 +595,7 @@ impl Placed {
             Holder::Cells { node, .. } => self.cells[node as usize].bits = bits,
             Holder::Column { column } => self.fixed[column as usize].bits = bits,
             Holder::OneHot { column, .. } => self.hot[column as usize] = bits,
+            Holder::Clock { owner, .. } => self.clocks[owner as usize] = bits,
             Holder::Tail { .. } => self.tails.push(bits),
             Holder::Zero { .. } => self.zeros.push(bits),
             Holder::Gate { .. } | Holder::Packed { .. } => {}
@@ -702,7 +739,7 @@ pub(crate) fn assemble(
     let staged = layout.schedule().staged();
 
     let (nodes, columns) = (staged.nodes().len(), staged.columns().len());
-    let tables = staged.tables().len();
+    let (tables, loops) = (staged.tables().len(), staged.loops().len());
     let selectors = layout.selection().selectors.len();
     let positions = positions(staged, sources);
 
@@ -716,6 +753,7 @@ pub(crate) fn assemble(
             fixed: vec![Columns::default(); columns],
             apart: vec![false; columns],
             hot: vec![(0, 0); columns],
+            clocks: vec![(0, 0); loops],
             gates: vec![0; selectors],
             packs: Vec::new(),
             tails: Vec::new(),
@@ -848,6 +886,13 @@ fn replay(layout: &Layout, table: usize, placed: &mut Placed) -> Result<()> {
         }
     }
 
+    let loops = range(staged.tables()[table].loops);
+    for (at, column) in staged.columns().iter().enumerate() {
+        if loops.contains(&(column.owner as usize)) && layout.rides(at as u32) {
+            placed.hot[at] = placed.clocks[column.owner as usize];
+        }
+    }
+
     Ok(())
 }
 
@@ -880,13 +925,17 @@ fn fix(
             continue;
         }
 
-        let (key, ty) = ((at as u32, column.owner), column.ty);
+        let (owner, ty) = (column.owner, column.ty);
+
+        let raw = |iteration| staged.value(at as u32, iteration);
 
         let fixed = placed.fixed[at];
         let span = Some(staged.loops()[column.owner as usize].span);
 
         if let Some(word) = fixed.word {
-            let shape = grid.fixed(staged, key, ty, |raw| tower(ty, raw), &mut pins.values)?;
+            let value = |iteration| tower(ty, raw(iteration));
+
+            let shape = grid.fixed(owner, ty, value, &mut pins.values)?;
             pins.shapes.push(Pin {
                 column: word,
                 ty,
@@ -898,9 +947,9 @@ fn fix(
         if fixed.word.is_none() || placed.apart[at] {
             let (first, count) = fixed.bits;
             for k in 0..count {
-                let bit = |raw| (tower(ty, raw) >> k) & 1;
+                let bit = |iteration| (tower(ty, raw(iteration)) >> k) & 1;
 
-                let shape = grid.fixed(staged, key, Scalar::Word(1), bit, &mut pins.values)?;
+                let shape = grid.fixed(owner, Scalar::Word(1), bit, &mut pins.values)?;
                 pins.shapes.push(Pin {
                     column: first + k,
                     ty: Scalar::Word(1),
@@ -912,19 +961,37 @@ fn fix(
 
         let hot = placed.hot[at];
 
-        if hot.1 == 0 {
+        if hot.1 == 0 || layout.rides(at as u32) {
             continue;
         }
 
         for (k, &value) in layout.one_hot(at as u32).iter().enumerate() {
-            let marks = |raw| u128::from(raw == value);
+            let marks = |iteration| u128::from(raw(iteration) == value);
 
-            let shape = grid.fixed(staged, key, Scalar::Word(1), marks, &mut pins.values)?;
+            let shape = grid.fixed(owner, Scalar::Word(1), marks, &mut pins.values)?;
             pins.shapes.push(Pin {
                 column: hot.0 + k as u32,
                 ty: Scalar::Word(1),
                 shape,
                 span,
+            });
+        }
+    }
+
+    let (offsets, spans) = layout.clocks();
+    for owner in loops {
+        let looped = &staged.loops()[owner];
+        let (first, period) = (placed.clocks[owner].0, looped.trip + 1);
+
+        for (k, &offset) in offsets[range(spans[owner])].iter().enumerate() {
+            let marks = |iteration: u32| u128::from(iteration % period == offset);
+
+            let shape = grid.fixed(owner as u32, Scalar::Word(1), marks, &mut pins.values)?;
+            pins.shapes.push(Pin {
+                column: first + k as u32,
+                ty: Scalar::Word(1),
+                shape,
+                span: Some(looped.span),
             });
         }
     }
@@ -943,7 +1010,7 @@ fn fix(
 
 fn bound(layout: &Layout, table: usize, grid: &Grid, placed: &Placed, pins: &mut Pins) {
     let staged = layout.schedule().staged();
-    let bounds = &layout.selection().bounds;
+    let starts = &layout.selection().starts;
 
     for at in range(staged.tables()[table].loops) {
         let looped = &staged.loops()[at];
@@ -955,7 +1022,7 @@ fn bound(layout: &Layout, table: usize, grid: &Grid, placed: &Placed, pins: &mut
         for index in range(looped.states) {
             let state = staged.states()[index];
 
-            let (true, Arg::Const(start)) = (bounds[index], state.start) else {
+            let (Start::Bound, Arg::Const(start)) = (starts[index], state.start) else {
                 continue;
             };
 
@@ -1196,6 +1263,7 @@ fn taken(staged: &Staged, holder: Holder) -> u32 {
         Holder::Column { column } => width(staged.columns()[column as usize].ty),
         Holder::Cells { count, .. }
         | Holder::OneHot { count, .. }
+        | Holder::Clock { count, .. }
         | Holder::Tail { count }
         | Holder::Zero { count } => count,
         Holder::Gate { .. } | Holder::Packed { .. } => 0,

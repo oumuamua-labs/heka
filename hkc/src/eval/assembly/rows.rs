@@ -118,14 +118,13 @@ impl Grid {
         Ok(fill.settle(counted, values))
     }
 
-    /// Settles the column holding, on every row of each iteration of
-    /// loop `owner`, `map` of fixed column `column`'s value there.
+    /// Settles the column holding, on every row of each
+    /// iteration of loop `owner`, `map` of that iteration.
     pub(super) fn fixed(
         &self,
-        staged: &Staged,
-        (column, owner): (u32, u32),
+        owner: u32,
         ty: Scalar,
-        map: impl Fn(u128) -> u128,
+        map: impl Fn(u32) -> u128,
         values: &mut Values,
     ) -> Result<Settled> {
         let Height {
@@ -140,7 +139,7 @@ impl Grid {
         for at in 0..blocks {
             for (iteration, &origin) in self.starts(owner).iter().enumerate() {
                 let row = at * block + origin;
-                let value = map(staged.value(column, iteration as u32));
+                let value = map(iteration as u32);
 
                 fill.put(row, row + length - 1, value)?;
             }

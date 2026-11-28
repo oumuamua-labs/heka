@@ -142,7 +142,24 @@ pub(super) struct Gates {
     pub(super) copy: Gate,
 
     /// Rows its value lives on, its pin holding it at zero elsewhere.
-    pub(super) live: Gate,
+    pub(super) live: Lives,
+}
+
+/// Rows one committed value lives on, its pin
+/// holding it at zero on every other row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lives {
+    /// Rows of one gate, unpinned where it marks every row.
+    Gate(Gate),
+
+    /// Rows either of two planned selectors marks, which
+    /// take no bit of their own, `disjoint` where no row
+    /// holds both and the pin stays at degree 2.
+    Either {
+        first: u32,
+        second: u32,
+        disjoint: bool,
+    },
 }
 
 /// Selectors of the rows one call or one called table emits on.
@@ -153,6 +170,21 @@ pub(super) enum Ports {
 
     /// One `:pair` service carrying the arguments, then the result.
     Pair(Option<u32>),
+}
+
+/// Source of one state's value on its loop's opening row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Start {
+    /// Seed root tying it to the value it starts at.
+    Seed,
+
+    /// Boundary pin of its literal start,
+    /// its loop running once in the main table.
+    Bound,
+
+    /// Opening cells holding its `:pair` argument,
+    /// which the response binds there.
+    Opened,
 }
 
 /// Selectors of every table, each one range of bands,
@@ -185,30 +217,46 @@ pub(super) struct Selection {
     /// which keeps its shape bounded at any height.
     pub(super) ordered: Vec<bool>,
 
-    /// Whether each state's literal start takes a boundary
-    /// pin, its loop running once, in the main table.
-    pub(super) bounds: Vec<bool>,
+    /// Source of each state's value on its loop's opening row.
+    pub(super) starts: Vec<Start>,
 
     /// Stream node, element and the gate of the root
     /// tying them on the row of the element's iteration.
     pub(super) ties: Vec<(u32, u32, Gate)>,
 }
 
-/// Sorted distinct nonzero values of each fixed column a table reads,
-/// counted to decide placement, one per one-hot bit where it is one-hot.
+/// Coefficients of each fixed column tables read, one per bit of
+/// its one-hot family, and the rows of one run each loop's clock marks.
 #[derive(Debug)]
-struct Distinct {
+struct Families {
     values: Vec<u128>,
     ranges: Vec<(u32, u32)>,
+    rides: Vec<bool>,
+    offsets: Vec<u32>,
+    clocks: Vec<(u32, u32)>,
 }
 
-impl Distinct {
+impl Families {
+    fn clock(&mut self, staged: &Staged, owner: u32, offsets: &[u32], riders: &[u32]) {
+        let start = self.offsets.len() as u32;
+
+        self.offsets.extend_from_slice(offsets);
+
+        self.clocks[owner as usize] = (start, offsets.len() as u32);
+
+        for &column in riders {
+            let first = self.values.len() as u32;
+            let values = offsets.iter().map(|&row| staged.value(column, row));
+
+            self.values.extend(values);
+
+            self.ranges[column as usize] = (first, offsets.len() as u32);
+            self.rides[column as usize] = true;
+        }
+    }
+
     fn record(&mut self, staged: &Staged, column: u32) -> u32 {
-        let mut values: Vec<u128> = staged.values(column).filter(|&value| value != 0).collect();
-
-        values.sort_unstable();
-        values.dedup();
-
+        let values = distinct(staged, column);
         let (start, count) = (self.values.len() as u32, values.len() as u32);
 
         self.values.extend(values);
@@ -265,6 +313,10 @@ pub(super) enum Holder {
     /// One-hot bits of fixed column `column`, one per distinct nonzero value.
     OneHot { column: u32, count: u32 },
 
+    /// Clock of loop `owner`, one bit per row of its run where
+    /// fixed column riding the clock holds nonzero value.
+    Clock { owner: u32, count: u32 },
+
     /// Whole column of narrow word `node`, defined as the packing of its bits.
     Packed { node: u32 },
 
@@ -302,7 +354,7 @@ pub struct Layout {
     asserted: Vec<bool>,
     degrees: Vec<u32>,
     crosses: Vec<bool>,
-    distinct: Distinct,
+    families: Families,
 }
 
 impl Layout {
@@ -376,10 +428,21 @@ impl Layout {
         self.crosses[node as usize]
     }
 
-    /// Lists the distinct values of fixed column `column`, which
-    /// are its one-hot bits only where layout places it one-hot.
+    /// Lists the value each one-hot bit of fixed column `column` stands
+    /// for, one per bit only where layout places it one-hot or clocked.
     pub(super) fn one_hot(&self, column: u32) -> &[u128] {
-        self.distinct.of(column)
+        self.families.of(column)
+    }
+
+    /// Lists the rows of one run each loop's clock marks, one per bit,
+    /// with each loop's range among them, empty where unclocked.
+    pub(super) fn clocks(&self) -> (&[u32], &[(u32, u32)]) {
+        (&self.families.offsets, &self.families.clocks)
+    }
+
+    /// Tells whether fixed column `column` rides its loop's clock.
+    pub(super) fn rides(&self, column: u32) -> bool {
+        self.families.rides[column as usize]
     }
 }
 
@@ -443,4 +506,14 @@ pub(super) fn entry_fault(op: &'static str, refusal: Refusal) -> Fault {
         }
         Refusal::Face { .. } | Refusal::Need => Fault::Faces(op),
     }
+}
+
+/// Lists the sorted distinct nonzero values of fixed column `column`.
+fn distinct(staged: &Staged, column: u32) -> Vec<u128> {
+    let mut values: Vec<u128> = staged.values(column).filter(|&value| value != 0).collect();
+
+    values.sort_unstable();
+    values.dedup();
+
+    values
 }

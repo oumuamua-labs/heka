@@ -10,8 +10,8 @@ use crate::eval::assembly::rows::Grid;
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::{
-    BUDGET, Band, Budget, Gate, Gates, Override, Ports, Selection, Storage, TERMS_PER_CELL,
-    entry_fault, form,
+    BUDGET, Band, Budget, Gate, Gates, Lives, Override, Ports, Selection, Start, Storage,
+    TERMS_PER_CELL, entry_fault, form,
 };
 use crate::eval::prim::{self, Entry, Faces, Gating, Input, Need, Out, Roots, TermCount, Terms};
 use crate::eval::schedule::Schedule;
@@ -67,6 +67,13 @@ pub(super) struct Demand {
     /// stream but one of top-level loop, which runs once.
     streams: Vec<u32>,
 
+    /// Inputs of `:pair` table no override names that only the seed
+    /// of its top-loop state reads, held by that state's opening cells.
+    opened: Vec<bool>,
+
+    /// Degrees of each node's own roots before their gates.
+    bases: Vec<Bases>,
+
     /// Last row of its own scope's block that reads each node.
     reach: Vec<u32>,
 
@@ -99,6 +106,8 @@ impl Demand {
             copies: vec![0; count],
             degrees: vec![0; count],
             streams: vec![0; count],
+            opened: vec![false; count],
+            bases: vec![Bases::default(); count],
             crosses: vec![false; count],
             cuts: vec![false; count],
             terms: vec![(Terms::CELL, Terms::CELL); count],
@@ -115,7 +124,7 @@ impl Demand {
 
             demand.lower(staged, table)?;
             demand.count(staged, table);
-            demand.read(schedule, at, table);
+            demand.read(schedule, at, table, overrides);
             demand.pin(staged, table, overrides)?;
             demand.cross(schedule, at, table)?;
             demand.budget(staged, table, worth)?;
@@ -196,7 +205,13 @@ impl Demand {
         }
     }
 
-    fn read(&mut self, schedule: &Schedule, table_at: usize, table: &Table) {
+    fn read(
+        &mut self,
+        schedule: &Schedule,
+        table_at: usize,
+        table: &Table,
+        overrides: &[Override],
+    ) {
         let staged = schedule.staged();
         let args = staged.args();
 
@@ -204,7 +219,18 @@ impl Demand {
             for state in &staged.states()[range(looped.states)] {
                 self.needs[state.node as usize].word = true;
 
-                self.take_word(state.start);
+                match state.start {
+                    Arg::Term(term)
+                        if table.protocol == Protocol::Pair
+                            && looped.parent.is_none()
+                            && matches!(staged.nodes()[term.index()].op, Op::Input(_))
+                            && self.readers[term.index()] == 1
+                            && leaf_pin(staged, state.start, overrides).is_none() =>
+                    {
+                        self.opened[term.index()] = true;
+                    }
+                    start => self.take_word(start),
+                }
             }
 
             for path in &staged.paths()[range(looped.paths)] {
@@ -256,6 +282,8 @@ impl Demand {
         self.stream(schedule, table);
         self.spread(staged, table);
 
+        let keyed = table_at > 0 && table.protocol == Protocol::Args;
+
         for at in range(table.nodes) {
             let node = &staged.nodes()[at];
             let op = node.op;
@@ -277,7 +305,7 @@ impl Demand {
 
             let public = public_leaf(staged, at) && !self.streamed_only(staged, at);
 
-            if (table_at > 0 && matches!(op, Op::Input(_))) || public || carries {
+            if (keyed && matches!(op, Op::Input(_))) || public || carries {
                 self.needs[at].word = true;
                 self.whole[at] = true;
             }
@@ -620,6 +648,7 @@ impl Demand {
             if !range(table.nodes).contains(&operand)
                 || staged.nodes()[operand].phase != Phase::Witness
                 || self.streamed_only(staged, operand)
+                || self.opened[operand]
             {
                 continue;
             }
@@ -723,6 +752,18 @@ impl Demand {
                         let declared = entry.degree(&operands).map_err(|_| miscounted())?;
                         let gated = u32::from(self.crosses[at]);
 
+                        self.bases[at] = Bases {
+                            constraints: declared.constraints,
+                            checks: match entry.checks() {
+                                true => declared.checks,
+                                false => 0,
+                            },
+                            defines: match self.commits[at] {
+                                true => declared.result.max(1),
+                                false => 0,
+                            },
+                        };
+
                         let over = declared.constraints > BUDGET
                             || (entry.checks() && declared.checks + 1 > BUDGET)
                             || (self.commits[at] && declared.result.max(1) + gated > BUDGET);
@@ -744,6 +785,14 @@ impl Demand {
                         let highest = elements.iter().map(|&arg| self.degree(arg)).max();
                         let degree = 1 + highest.unwrap_or(0);
 
+                        self.bases[at] = Bases {
+                            defines: match self.commits[at] {
+                                true => degree,
+                                false => 0,
+                            },
+                            ..Bases::default()
+                        };
+
                         if self.commits[at]
                             && degree + u32::from(self.crosses[at]) > BUDGET
                             && let Some(heaviest) = self.heaviest(elements)
@@ -760,6 +809,7 @@ impl Demand {
                         }
                     }
                     (None, Op::Commit) => {
+                        let mut defines = 0;
                         for &arg in inputs {
                             let Arg::Term(term) = arg else {
                                 continue;
@@ -772,15 +822,21 @@ impl Demand {
                                 .heaviest(operands)
                                 .or((!self.commits[value]).then_some(value));
 
+                            defines = defines.max(self.degree(arg));
+
                             if self.degree(arg) + u32::from(self.crosses[at]) > BUDGET
                                 && let Some(heaviest) = split
                             {
                                 let deepest = self.split(staged, heaviest);
-
                                 self.commits[deepest] = true;
                                 added = true;
                             }
                         }
+
+                        self.bases[at] = Bases {
+                            defines,
+                            ..Bases::default()
+                        };
 
                         1
                     }
@@ -867,6 +923,7 @@ impl Demand {
         let first = self.selection.selectors.len() as u32;
 
         let mut cover = Cover::new(schedule, table_at);
+        let mut peak = 0;
 
         self.beyond.sort_unstable();
 
@@ -892,18 +949,29 @@ impl Demand {
                 };
 
                 let gate = cover.gate(&mut self.selection, &[band])?;
+
                 self.selection.paths.push(gate);
+
+                for &next in &args[range(path.next)] {
+                    peak = peak.max(gated(self.degree(next).max(1), gate));
+                }
             }
 
             let once = table_at == 0 && looped.parent.is_none();
 
-            let mut seeded = false;
+            let mut seeds = 0;
             for state in &staged.states()[range(looped.states)] {
-                let bound = once && matches!(state.start, Arg::Const(_));
+                let start = match state.start {
+                    Arg::Const(_) if once => Start::Bound,
+                    Arg::Term(term) if self.opened[term.index()] => Start::Opened,
+                    _ => Start::Seed,
+                };
 
-                seeded |= !bound;
+                if start == Start::Seed {
+                    seeds = seeds.max(self.degree(state.start).max(1));
+                }
 
-                self.selection.bounds.push(bound);
+                self.selection.starts.push(start);
             }
 
             let start = schedule.start(index);
@@ -914,10 +982,12 @@ impl Demand {
                 to: start,
             };
 
-            let gate = match seeded {
+            let gate = match seeds > 0 {
                 true => cover.gate(&mut self.selection, &[opening])?,
                 false => Gate::Never,
             };
+
+            peak = peak.max(gated(seeds, gate));
 
             self.selection.openings.push(gate);
         }
@@ -940,6 +1010,10 @@ impl Demand {
                 }
                 _ => Gate::Never,
             };
+
+            for &arg in &args[range(effect.args)] {
+                peak = peak.max(gated(self.degree(arg).max(1), gate));
+            }
 
             self.selection.effects.push(gate);
         }
@@ -995,6 +1069,7 @@ impl Demand {
         }
 
         let (mut live, mut copy) = (Vec::new(), Vec::new());
+        let (mut planned, mut lived) = (Vec::new(), Vec::new());
 
         for at in range(table.nodes) {
             let node = &staged.nodes()[at];
@@ -1033,7 +1108,14 @@ impl Demand {
                 false => Gate::Always,
             };
 
-            let (live_gate, copy_gate) = match pinned {
+            let bases = self.bases[at];
+
+            peak = peak
+                .max(bases.constraints)
+                .max(gated(bases.checks, check))
+                .max(gated(bases.defines, define));
+
+            let (lives, copy_gate) = match pinned {
                 true => {
                     let arises = match node.op {
                         Op::Returned(call) => staged.calls()[call as usize].selector,
@@ -1060,20 +1142,17 @@ impl Demand {
                         });
                     }
 
-                    let live_gate = cover.gate(&mut self.selection, &live)?;
                     let copy_gate = cover.gate(&mut self.selection, &copy)?;
+                    let from = lived.len() as u32;
 
-                    (live_gate, copy_gate)
+                    lived.extend_from_slice(&live);
+
+                    (Some((from, live.len() as u32)), copy_gate)
                 }
-                false => (Gate::Always, Gate::Never),
+                false => (None, Gate::Never),
             };
 
-            self.selection.nodes.push(Gates {
-                check,
-                define,
-                copy: copy_gate,
-                live: live_gate,
-            });
+            planned.push((check, define, copy_gate, lives));
 
             if node.op == Op::Stream
                 && self.commits[at]
@@ -1103,7 +1182,10 @@ impl Demand {
                     };
 
                     let gate = cover.gate(&mut self.selection, &[band])?;
+
                     self.selection.ties.push((index, k as u32, gate));
+
+                    peak = peak.max(gated(self.degree(arg).max(1), gate));
                 }
             }
         }
@@ -1150,6 +1232,24 @@ impl Demand {
         };
 
         self.selection.answers.push(answered);
+
+        let cubic = peak >= BUDGET;
+
+        for (check, define, copy, lives) in planned {
+            let live = match lives {
+                Some(bands) => {
+                    cover.lives(&mut self.selection, &lived[range(bands)], first, cubic)?
+                }
+                None => Lives::Gate(Gate::Always),
+            };
+
+            self.selection.nodes.push(Gates {
+                check,
+                define,
+                copy,
+                live,
+            });
+        }
 
         let count = self.selection.selectors.len() as u32 - first;
         self.selection.tables.push((first, count));
@@ -1506,6 +1606,15 @@ impl Demand {
     }
 }
 
+/// Degrees of one node's entry constraints, check and
+/// define before their gates, zero where it has none.
+#[derive(Clone, Copy, Default)]
+struct Bases {
+    constraints: u32,
+    checks: u32,
+    defines: u32,
+}
+
 /// Distributed forms of the faces one node builds while it folds, its
 /// word, its widest bit, the terms of all its bits and how many it has.
 #[derive(Clone, Copy)]
@@ -1533,6 +1642,7 @@ struct Cover<'a> {
     keys: HashMap<u64, Vec<u32>>,
     kept: Vec<Band>,
     spans: Vec<(u32, u32)>,
+    merged: Vec<(u32, u32)>,
 }
 
 impl<'a> Cover<'a> {
@@ -1545,6 +1655,7 @@ impl<'a> Cover<'a> {
             keys: HashMap::new(),
             kept: Vec::new(),
             spans: Vec::new(),
+            merged: Vec::new(),
         }
     }
 
@@ -1558,6 +1669,66 @@ impl<'a> Cover<'a> {
         };
 
         Ok(gate)
+    }
+
+    /// Decides the rows pinned values live on, as the union of two
+    /// selectors of the table from `first` on where one fits, sparing
+    /// the bit their own selector would take, and as one gate elsewhere.
+    fn lives(
+        &mut self,
+        selection: &mut Selection,
+        bands: &[Band],
+        first: u32,
+        cubic: bool,
+    ) -> Result<Lives> {
+        keep(bands, &mut self.kept);
+
+        let rows = self.mark()?;
+        let height = u64::from(self.grid.height.height);
+
+        let lives = match (rows, self.known(selection)) {
+            (0, _) => Lives::Gate(Gate::Never),
+            (rows, _) if rows >= height => Lives::Gate(Gate::Always),
+            (_, Some(selector)) => Lives::Gate(Gate::Bit(selector)),
+            (_, None) => match self.either(selection, first, cubic) {
+                Some(either) => either,
+                None => Lives::Gate(self.gate(selection, bands)?),
+            },
+        };
+
+        Ok(lives)
+    }
+
+    /// Finds two selectors of the table from `first` on whose rows join
+    /// into the runs `mark` left, disjoint ones before overlapping ones,
+    /// which only `cubic` takes, their pin reaching degree 3.
+    fn either(&mut self, selection: &Selection, first: u32, cubic: bool) -> Option<Lives> {
+        let count = selection.selectors.len() as u32;
+        let spans = |at: u32| &selection.spans[range(selection.covers[at as usize])];
+
+        let mut overlapping = None;
+        for a in first..count {
+            for b in a + 1..count {
+                let disjoint = union(spans(a), spans(b), &mut self.merged);
+
+                if self.merged != self.spans {
+                    continue;
+                }
+
+                let either = Lives::Either {
+                    first: a,
+                    second: b,
+                    disjoint,
+                };
+
+                match disjoint {
+                    true => return Some(either),
+                    false => overlapping = overlapping.or(Some(either)),
+                }
+            }
+        }
+
+        overlapping.filter(|_| cubic)
     }
 
     /// Picks the selector the bus counts emits over on the rows
@@ -1603,18 +1774,14 @@ impl<'a> Cover<'a> {
     /// Finds the selector holding 1 on the runs `mark` left, in every
     /// block, or makes one, printed in the layout text as the kept bands.
     fn find(&mut self, selection: &mut Selection) -> u32 {
+        if let Some(selector) = self.known(selection) {
+            return selector;
+        }
+
         let bucket = self
             .keys
             .entry(self.hasher.hash_one(self.spans.as_slice()))
             .or_default();
-
-        let found = bucket.iter().copied().find(|&selector| {
-            selection.spans[range(selection.covers[selector as usize])] == self.spans[..]
-        });
-
-        if let Some(selector) = found {
-            return selector;
-        }
 
         let selector = selection.selectors.len() as u32;
 
@@ -1631,6 +1798,17 @@ impl<'a> Cover<'a> {
         bucket.push(selector);
 
         selector
+    }
+
+    /// Finds the selector holding 1 on the runs `mark` left, in every block.
+    fn known(&self, selection: &Selection) -> Option<u32> {
+        let bucket = self
+            .keys
+            .get(&self.hasher.hash_one(self.spans.as_slice()))?;
+
+        bucket.iter().copied().find(|&selector| {
+            selection.spans[range(selection.covers[selector as usize])] == self.spans[..]
+        })
     }
 
     /// Collects the rows the kept bands mark into sorted disjoint runs of
@@ -1772,5 +1950,37 @@ fn top(row: u32) -> Band {
         rows: Rows::Every,
         from: row,
         to: row,
+    }
+}
+
+/// Joins two sorted runs of rows into `merged`,
+/// telling whether no row lies in both.
+fn union(first: &[(u32, u32)], second: &[(u32, u32)], merged: &mut Vec<(u32, u32)>) -> bool {
+    merged.clear();
+    merged.extend_from_slice(first);
+    merged.extend_from_slice(second);
+    merged.sort_unstable();
+
+    let mut disjoint = true;
+
+    merged.dedup_by(|next, run| {
+        let joins = next.0.saturating_sub(1) <= run.1;
+
+        if joins {
+            disjoint &= next.0 > run.1;
+            run.1 = run.1.max(next.1);
+        }
+
+        joins
+    });
+
+    disjoint
+}
+
+fn gated(degree: u32, gate: Gate) -> u32 {
+    match gate {
+        Gate::Never => 0,
+        Gate::Always => degree,
+        Gate::Bit(_) => degree + 1,
     }
 }
