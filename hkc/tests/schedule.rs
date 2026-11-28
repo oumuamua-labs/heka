@@ -416,7 +416,7 @@ fn protocol_without_table_or_given_twice_is_refused_at_its_key() {
     let cases = [
         (
             "(defn ^{:protocol :pair} f [^u32 x] x)",
-            "test.hk:1:9: error: `:protocol` expects `^:table` on its definition\n",
+            "test.hk:1:9: error: `:protocol` expects `^:table` or `^:mount` on its definition\n",
         ),
         (
             "(defn ^:table ^{:protocol :args} ^{:protocol :pair} f [^u32 x] x)",
@@ -481,4 +481,49 @@ fn pair_without_port_refused() {
             "{table}"
         );
     }
+}
+
+#[test]
+fn mounted_tables_share_height() {
+    let text = scheduled(
+        "(defn ^:mount ^{:protocol :pair} twice [^u32 x]\n\
+           (loop [i 0, x x] (if (< i 2) (recur (inc i) (+% x x)) x)))\n\
+         (defn ^:mount thrice [^u32 x]\n\
+           (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) (+% a x)) a)))\n\
+         (defcircuit c [^:secret ^u32 x] (publish (twice x)) (publish (thrice x)))",
+    );
+
+    // The host's 16 rows pad the 3 and 4 rows of the tables it mounts
+    for table in [
+        "[:table user/c 2 1 16]\n",
+        "[:table user/twice 3 1 16]\n",
+        "[:table user/thrice 4 1 16]\n",
+    ] {
+        assert!(text.contains(table), "{text}");
+    }
+}
+
+#[test]
+fn mount_beside_table_refused() {
+    let mut session = Session::new(&[]);
+
+    assert_eq!(
+        session
+            .loaded("test.hk", "(defn ^:table ^:mount f [^u32 x] x)")
+            .err()
+            .as_deref(),
+        Some("test.hk:1:16: error: `:mount` expects definition without `^:table`\n")
+    );
+}
+
+#[test]
+fn mount_from_two_tables_refused() {
+    assert_eq!(
+        scheduled(
+            "(defn ^:mount g [^u32 x] (+% x 1))\n\
+             (defn ^:table f [^u32 x] (g x))\n\
+             (defcircuit c [^:secret ^u32 x] (publish (g x)) (publish (f x)))"
+        ),
+        "test.hk:2:26: error: `:mount` expects calls from one table\n"
+    );
 }
