@@ -884,3 +884,38 @@ fn malformed_tape_is_refused() {
         );
     }
 }
+
+#[test]
+fn reads_record_refused() {
+    let source = "(defcircuit c [^:secret ^u32 x]\n\
+                    (loop [i 0, ^u32 a x]\n\
+                      (if (< i 2)\n\
+                        (recur (inc i)\n\
+                          (loop [j 0, ^u32 b a]\n\
+                            (if (< j 1)\n\
+                              (recur (inc j) (+% b (nth [(as u32 5) (as u32 6) (as u32 7) (as u32 8)] j)))\n\
+                              (if (< j 3)\n\
+                                (recur (inc j) (bit-xor b (nth [(as u32 9) (as u32 10) (as u32 11) (as u32 12)] j)))\n\
+                                (+% b (nth [(as u32 5) (as u32 6) (as u32 7) (as u32 8)] j))))))\n\
+                        (publish a))))";
+
+    // Column 0 of the inner loop reads on the rows bit column 4 of that
+    // loop marks; column 1 holds a word, column 2 a bit of the outer loop.
+    for to in [":every", "(marked 1)", "(marked 2)"] {
+        let mut session = Session::new(&[]);
+        session.load("test.hk", source);
+
+        let text = session.stage("c", &[]).replacen(
+            "[:reads 0 (marked 4)]",
+            &format!("[:reads 0 {to}]"),
+            1,
+        );
+        let error = Staged::read(&mut session.interp, &mut session.sources, &text).unwrap_err();
+
+        assert_eq!(
+            error.display(&session.sources).to_string(),
+            "staged:10:11: error: expected `:never` or `(marked k)` of bit column in its loop\n",
+            "{to}"
+        );
+    }
+}
