@@ -298,6 +298,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
             types: sheet.types,
             pins: sheet.pins,
             pair: data.protocol == Protocol::Pair,
+            host: schedule.host(at),
         });
     }
 
@@ -305,6 +306,8 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
     let mut origins = Vec::new();
     let mut states = Vec::new();
     let mut paths = Vec::new();
+
+    let (clocks, spans) = assembly.layout.clocks();
 
     for (looped, &table) in loop_tables.iter().enumerate() {
         let data = &staged.loops()[looped];
@@ -337,6 +340,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
             origins: since(origin, origins.len()),
             states: since(state, states.len()),
             paths: since(path, paths.len()),
+            clock: spans[looped],
         });
     }
 
@@ -388,10 +392,12 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
     let series = staged
         .columns()
         .iter()
-        .map(|column| plan::Series {
+        .enumerate()
+        .map(|(at, column)| plan::Series {
             owner: column.owner,
             pack: column.ty.pack(),
             shape: column.shape(),
+            rides: assembly.layout.rides(at as u32),
         })
         .collect();
 
@@ -418,6 +424,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
             rows: Cow::Borrowed(&pinned.rows),
         },
         series: Cow::Owned(series),
+        clocks: Cow::Borrowed(clocks),
         strided: Cow::Owned(lowering.strided),
         staged: Values {
             store: store.view(),

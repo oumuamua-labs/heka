@@ -59,6 +59,9 @@ pub(crate) struct Plan<'p> {
     /// Fixed columns of the staged graph, by iteration of their loop.
     pub(crate) series: Cow<'p, [Series]>,
 
+    /// Rows of one run each loop's clock marks, which `Loop::clock` ranges.
+    pub(crate) clocks: Cow<'p, [u32]>,
+
     /// Slots of the tape each stream of `Op::Tape` reads.
     pub(crate) strided: Cow<'p, [Strided]>,
 
@@ -109,9 +112,20 @@ impl Plan<'_> {
         }
 
         let fixed = self.series[series as usize];
-        match self.iteration(fixed.owner, row % data.block) {
-            Some(iteration) => self.value(series, iteration),
-            None => 0,
+        let Some(iteration) = self.iteration(fixed.owner, row % data.block) else {
+            return 0;
+        };
+
+        if !fixed.rides {
+            return self.value(series, iteration);
+        }
+
+        let looped = &self.loops[fixed.owner as usize];
+        let offset = iteration % (looped.trip + 1);
+
+        match self.clocks[range(looped.clock)].binary_search(&offset) {
+            Ok(_) => self.value(series, offset),
+            Err(_) => 0,
         }
     }
 
@@ -190,6 +204,10 @@ pub(crate) struct Table {
 
     /// Whether its callers spend two rows per call, input then output.
     pub(crate) pair: bool,
+
+    /// Table whose trace `^:mount` appends its columns to,
+    /// none where it keeps its own trace.
+    pub(crate) host: Option<u32>,
 }
 
 /// Node of one table, its op and the columns of its value and cells.
@@ -330,6 +348,9 @@ pub(crate) struct Loop {
 
     /// Its paths in `Plan::paths`.
     pub(crate) paths: (u32, u32),
+
+    /// Its clock's rows of one run in `Plan::clocks`.
+    pub(crate) clock: (u32, u32),
 }
 
 /// Value one loop carries from iteration to iteration.
@@ -430,6 +451,10 @@ pub(crate) struct Series {
 
     /// Its values by iteration.
     pub(crate) shape: Shape,
+
+    /// Whether it rides its loop's clock, which reads its first run
+    /// on the rows the clock marks and zero on every other row.
+    pub(crate) rides: bool,
 }
 
 /// Slots of its table's tape one stream reads, `base + stride · (k − first)`

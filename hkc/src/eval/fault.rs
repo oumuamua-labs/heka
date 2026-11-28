@@ -346,6 +346,9 @@ pub(crate) enum Fault {
     /// Main table the schedule gave no rows.
     NoRows,
 
+    /// Mounted table the schedule gave other height than its host.
+    MountRows(u32),
+
     /// Check step taken outside the check, pass or copy it belongs to.
     Progress(&'static str),
 
@@ -430,6 +433,7 @@ impl From<fill::Error> for Fault {
             fill::Error::Wide { width } => Self::SecretDoesNotFit {
                 into: Tag::Word(width),
             },
+            fill::Error::Mount { table } => Self::MountRows(table),
         }
     }
 }
@@ -721,6 +725,9 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         }
         Fault::Trace => String::from("internal: witness writes cell outside its trace"),
         Fault::NoRows => String::from("internal: main table has no rows"),
+        Fault::MountRows(table) => {
+            format!("internal: mounted table {table} and its host differ in height")
+        }
         Fault::Progress(what) => format!("internal: no {what} in progress"),
         Fault::Statics { expected, got } => format!(
             "circuit takes {}, got {got}",

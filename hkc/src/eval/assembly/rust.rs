@@ -223,7 +223,7 @@ impl<'a> Rust<'a> {
             write!(
                 w,
                 "plan::Table {{ rows: {}, block: {}, blocks: {}, nodes: {:?}, results: {:?}, \
-                 calls: {:?}, places: {:?}, types: {:?}, pins: {:?}, pair: {} }}",
+                 calls: {:?}, places: {:?}, types: {:?}, pins: {:?}, pair: {}, host: {:?} }}",
                 table.rows,
                 table.block,
                 table.blocks,
@@ -233,7 +233,8 @@ impl<'a> Rust<'a> {
                 table.places,
                 table.types,
                 table.pins,
-                table.pair
+                table.pair,
+                table.host
             )
         })?;
 
@@ -261,8 +262,14 @@ impl<'a> Rust<'a> {
         list(w, "loops", &plan.loops, |w, looped| {
             write!(
                 w,
-                "plan::Loop {{ trip: {}, block: {}, origins: {:?}, states: {:?}, paths: {:?} }}",
-                looped.trip, looped.block, looped.origins, looped.states, looped.paths
+                "plan::Loop {{ trip: {}, block: {}, origins: {:?}, states: {:?}, paths: {:?}, \
+                 clock: {:?} }}",
+                looped.trip,
+                looped.block,
+                looped.origins,
+                looped.states,
+                looped.paths,
+                looped.clock
             )
         })?;
 
@@ -312,8 +319,10 @@ impl<'a> Rust<'a> {
             pack_literal(w, uses, series.pack)?;
             w.write_str(", shape: ")?;
             shape_literal(w, series.shape)?;
-            w.write_str(" }")
+            write!(w, ", rides: {} }}", series.rides)
         })?;
+
+        list(w, "clocks", &plan.clocks, |w, row| write!(w, "{row}"))?;
 
         list(w, "strided", &plan.strided, |w, strided| {
             write!(
@@ -367,7 +376,13 @@ impl<'a> Rust<'a> {
              {\n",
         )?;
 
-        let mut chiplets = self.emitted().skip(1).peekable();
+        let schedule = self.assembly.layout.schedule();
+
+        let mut chiplets = self
+            .emitted()
+            .skip(1)
+            .filter(|&at| schedule.host(at).is_none())
+            .peekable();
 
         if chiplets.peek().is_none() {
             return w.write_str("table_0::<F>()?.compile()\n}\n\n");
@@ -500,11 +515,26 @@ impl<'a> Rust<'a> {
         let assembly = self.assembly;
         let sheet = &assembly.sheets[table];
         let circuit = &self.tables[table];
+        let schedule = assembly.layout.schedule();
 
-        writeln!(
-            w,
-            "fn table_{table}<F: TowerField + HardwareField>() -> errors::Result<Circuit<F>> {{"
-        )?;
+        match self
+            .emitted()
+            .any(|at| schedule.host(at) == Some(table as u32))
+        {
+            true => writeln!(
+                w,
+                "fn table_{table}<F>() -> errors::Result<Circuit<F>>\n\
+                 where\n\
+                 F: TowerField + HardwareField + TraceCompatibleField + PackableField + 'static,\n\
+                 <F as PackableField>::Packed: Copy + Send + Sync,\n\
+                 {{"
+            )?,
+            false => writeln!(
+                w,
+                "fn table_{table}<F: TowerField + HardwareField>() -> errors::Result<Circuit<F>> {{"
+            )?,
+        }
+
         writeln!(
             w,
             "let mut cx = Circuit::new({:?}, {})?;",
@@ -603,6 +633,18 @@ impl<'a> Rust<'a> {
         }
 
         writeln!(w, "ast::replay(cx.cs(), &AST_{table})?;")?;
+
+        for mounted in self
+            .emitted()
+            .filter(|&at| schedule.host(at) == Some(table as u32))
+        {
+            uses.chiplets = true;
+
+            writeln!(
+                w,
+                "cx.mount(ChipletDef::from_air(&table_{mounted}::<F>()?.compile()?)?);"
+            )?;
+        }
 
         w.write_str("Ok(cx)\n}\n\n")
     }

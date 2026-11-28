@@ -4,7 +4,7 @@
 
 use std::{fmt, mem};
 
-use hekate_core::trace::{ColumnType, TraceBuilder};
+use hekate_core::trace::{ColumnTrace, ColumnType, TraceBuilder};
 use hekate_math::{Bit, Block8, Block16, Block32, Block64, Block128, Flat, TowerField};
 use hekate_program::{ProgramInstance, ProgramWitness};
 use zeroize::{Zeroize, Zeroizing};
@@ -35,6 +35,9 @@ pub enum Error {
 
     /// Word input holding bits past its width of `width` bits.
     Wide { width: u8 },
+
+    /// Mounted table other in height than its host.
+    Mount { table: u32 },
 }
 
 impl fmt::Display for Error {
@@ -51,6 +54,9 @@ impl fmt::Display for Error {
             Self::NoRows => f.write_str("main table without rows"),
             Self::Wide { width } => {
                 write!(f, "word input holding bits past its width of {width} bits")
+            }
+            Self::Mount { table } => {
+                write!(f, "mounted table {table} other in height than its host")
             }
         }
     }
@@ -727,13 +733,24 @@ pub(crate) fn fill<F: TowerField>(
     let rows = main.rows as usize;
     let publics = filler.publics.iter().map(|&value| F::from(value)).collect();
 
-    let mut traces = filler
+    let mut traces: Vec<Option<ColumnTrace>> = filler
         .tapes
         .into_iter()
-        .map(|tape| tape.builder.map(TraceBuilder::build));
+        .map(|tape| tape.builder.map(TraceBuilder::build))
+        .collect();
 
-    let main = traces.next().flatten().ok_or(Error::NoRows)?;
-    let witness = ProgramWitness::new(main).with_chiplets(traces.flatten().collect());
+    let main = merged(plan, &mut traces, 0)?.ok_or(Error::NoRows)?;
+
+    let mut chiplets = Vec::new();
+    for table in 1..plan.tables.len() {
+        if plan.tables[table].host.is_none()
+            && let Some(trace) = merged(plan, &mut traces, table)?
+        {
+            chiplets.push(trace);
+        }
+    }
+
+    let witness = ProgramWitness::new(main).with_chiplets(chiplets);
 
     Ok((ProgramInstance::new(rows, publics), witness))
 }
@@ -835,4 +852,34 @@ fn tower(ty: ColumnType) -> Tower {
         ColumnType::B64 => Tower::B64,
         ColumnType::B128 => Tower::B128,
     }
+}
+
+/// Takes the trace of `table` with each table it hosts appended in table
+/// order, as `Circuit::mount` appends their columns, theirs merged first.
+fn merged(
+    plan: &Plan<'_>,
+    traces: &mut [Option<ColumnTrace>],
+    table: usize,
+) -> Result<Option<ColumnTrace>, Error> {
+    let mut own = traces[table].take();
+    for mounted in 0..plan.tables.len() {
+        if plan.tables[mounted].host != Some(table as u32) {
+            continue;
+        }
+
+        let Some(trace) = merged(plan, traces, mounted)? else {
+            continue;
+        };
+
+        let fault = Error::Mount {
+            table: mounted as u32,
+        };
+
+        let host = own.as_mut().ok_or(fault)?;
+        for column in trace.into_columns() {
+            host.add_column(column).map_err(|_| fault)?;
+        }
+    }
+
+    Ok(own)
 }
