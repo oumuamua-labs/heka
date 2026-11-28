@@ -574,6 +574,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hekate-keccak"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50e1b534ad7bc2db41b1d0ffe4a3a9bd92098f98fcc10a52b77351ea8580b8a6"
+dependencies = [
+ "hekate-core",
+ "hekate-math",
+ "hekate-program",
+ "once_cell",
+ "zeroize",
+]
+
+[[package]]
 name = "hekate-math"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -689,6 +702,7 @@ dependencies = [
  "hekate-core",
  "hekate-crypto",
  "hekate-gadgets",
+ "hekate-keccak",
  "hekate-math",
  "hekate-program",
  "hekate-scribble",

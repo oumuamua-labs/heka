@@ -36,6 +36,7 @@ clap = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+hekate-keccak.workspace = true
 hekate-scribble.workspace = true
 hekate-sdk = { workspace = true, features = ["std"] }
 hekate-testkit = { workspace = true, features = ["blake3", "public"] }
