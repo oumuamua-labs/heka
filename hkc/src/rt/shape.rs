@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::field::Tower;
+use super::field::{Limbs, Tower};
 
 /// Type of one fixed column's values, as `Store` packs them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,22 +16,23 @@ pub(crate) enum Pack {
     /// Word of up to 64 bits, one `u64` each.
     Word,
 
-    /// Element of this field, one `u128` each.
+    /// Element of this field, one `u128` each, two for `gf256`.
     Field(Tower),
 }
 
-/// Values of every fixed column, packed by type. Bits take one
-/// bit each, words one `u64` and field elements one `u128`.
+/// Values of every fixed column, packed by type. Bits take one bit each,
+/// words one `u64`, field elements one `u128` and `gf256` two, low first.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Store<'s> {
     bits: Cow<'s, [u64]>,
     bit_count: u32,
     words: Cow<'s, [u64]>,
     fields: Cow<'s, [u128]>,
+    wides: Cow<'s, [Limbs]>,
 }
 
 impl<'s> Store<'s> {
-    pub(crate) fn push(&mut self, pack: Pack, value: u128) -> u32 {
+    pub(crate) fn push(&mut self, pack: Pack, value: Limbs) -> u32 {
         match pack {
             Pack::Bit => {
                 let at = self.bit_count;
@@ -41,7 +42,7 @@ impl<'s> Store<'s> {
                     bits.push(0);
                 }
 
-                if value != 0 {
+                if value[0] != 0 {
                     bits[(at / 64) as usize] |= 1 << (at % 64);
                 }
 
@@ -49,34 +50,46 @@ impl<'s> Store<'s> {
 
                 at
             }
+            Pack::Field(Tower::B256) => {
+                let wides = self.wides.to_mut();
+
+                wides.push(value);
+
+                wides.len() as u32 - 1
+            }
             Pack::Field(_) => {
                 let fields = self.fields.to_mut();
 
-                fields.push(value);
+                fields.push(value[0]);
 
                 fields.len() as u32 - 1
             }
             Pack::Word => {
                 let words = self.words.to_mut();
 
-                words.push(value as u64);
+                words.push(value[0] as u64);
 
                 words.len() as u32 - 1
             }
         }
     }
 
-    pub(crate) fn get(&self, pack: Pack, at: u32) -> u128 {
+    pub(crate) fn get(&self, pack: Pack, at: u32) -> Limbs {
         match pack {
-            Pack::Bit => u128::from((self.bits[(at / 64) as usize] >> (at % 64)) & 1),
-            Pack::Field(_) => self.fields[at as usize],
-            Pack::Word => u128::from(self.words[at as usize]),
+            Pack::Bit => [
+                u128::from((self.bits[(at / 64) as usize] >> (at % 64)) & 1),
+                0,
+            ],
+            Pack::Field(Tower::B256) => self.wides[at as usize],
+            Pack::Field(_) => [self.fields[at as usize], 0],
+            Pack::Word => [u128::from(self.words[at as usize]), 0],
         }
     }
 
     pub(crate) fn len(&self, pack: Pack) -> u32 {
         match pack {
             Pack::Bit => self.bit_count,
+            Pack::Field(Tower::B256) => self.wides.len() as u32,
             Pack::Field(_) => self.fields.len() as u32,
             Pack::Word => self.words.len() as u32,
         }
@@ -97,6 +110,7 @@ impl<'s> Store<'s> {
                     *last &= (1 << (len % 64)) - 1;
                 }
             }
+            Pack::Field(Tower::B256) => self.wides.to_mut().truncate(len as usize),
             Pack::Field(_) => self.fields.to_mut().truncate(len as usize),
             Pack::Word => self.words.to_mut().truncate(len as usize),
         }
@@ -108,7 +122,13 @@ impl<'s> Store<'s> {
 
     /// Lends the values of this store to a store of the borrow's lifetime.
     pub(crate) fn view(&self) -> Store<'_> {
-        Store::borrowed(&self.bits, self.bit_count, &self.words, &self.fields)
+        Store::borrowed(
+            &self.bits,
+            self.bit_count,
+            &self.words,
+            &self.fields,
+            &self.wides,
+        )
     }
 
     /// Builds store over borrowed values, `bit_count` of them
@@ -118,12 +138,14 @@ impl<'s> Store<'s> {
         bit_count: u32,
         words: &'s [u64],
         fields: &'s [u128],
+        wides: &'s [Limbs],
     ) -> Self {
         Self {
             bits: Cow::Borrowed(bits),
             bit_count,
             words: Cow::Borrowed(words),
             fields: Cow::Borrowed(fields),
+            wides: Cow::Borrowed(wides),
         }
     }
 }
@@ -165,7 +187,7 @@ impl Shape {
         pack: Pack,
         (store, runs, rows): (&Store, &[(u32, u32)], &[u32]),
         row: u32,
-    ) -> u128 {
+    ) -> Limbs {
         match self {
             Self::Cadence {
                 stride,
@@ -176,7 +198,7 @@ impl Shape {
                 Some(offset) if offset / stride < count => {
                     store.get(pack, values.0 + offset % stride)
                 }
-                _ => 0,
+                _ => [0, 0],
             },
             Self::Segments { runs: at, values } => {
                 let runs = &runs[range(at)];
@@ -186,15 +208,15 @@ impl Shape {
                     Some(at) if row - runs[at].0 < runs[at].1 => {
                         store.get(pack, values.0 + at as u32)
                     }
-                    _ => 0,
+                    _ => [0, 0],
                 }
             }
             Self::Sparse { rows: at, values } => match rows[range(at)].binary_search(&row) {
                 Ok(at) => store.get(pack, values.0 + at as u32),
-                Err(_) => 0,
+                Err(_) => [0, 0],
             },
             Self::Dense(values) if row < values.1 => store.get(pack, values.0 + row),
-            Self::Dense(_) => 0,
+            Self::Dense(_) => [0, 0],
         }
     }
 
@@ -234,7 +256,7 @@ impl Shape {
     pub(crate) fn ones(self, store: &Store, pack: Pack, runs: &[(u32, u32)]) -> u64 {
         let sum = |(start, len): (u32, u32)| {
             (start..start + len)
-                .map(|at| store.get(pack, at) as u64)
+                .map(|at| store.get(pack, at)[0] as u64)
                 .sum::<u64>()
         };
 
@@ -243,7 +265,7 @@ impl Shape {
             Self::Segments { runs: at, values } => runs[range(at)]
                 .iter()
                 .zip(values.0..)
-                .map(|(&(_, count), at)| u64::from(count) * store.get(pack, at) as u64)
+                .map(|(&(_, count), at)| u64::from(count) * store.get(pack, at)[0] as u64)
                 .sum(),
             Self::Sparse { values, .. } | Self::Dense(values) => sum(values),
         }
@@ -254,7 +276,7 @@ impl Shape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Settled {
     /// The one value it takes on every row.
-    Constant(u128),
+    Constant(Limbs),
 
     /// Its shape.
     Shaped(Shape),

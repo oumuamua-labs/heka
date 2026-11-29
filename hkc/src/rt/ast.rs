@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use hekate_core::errors;
-use hekate_math::TowerField;
+use hekate_math::{Block256, TowerField};
 use hekate_program::constraint::builder::{ConstraintSystem, Expr};
 
 const UNREAD: errors::Error = errors::Error::InvariantViolation {
@@ -22,7 +22,7 @@ pub(crate) struct Constraints<'c> {
     pub(crate) terms: Cow<'c, [u32]>,
 
     /// Tower coordinates of every constant and scale factor.
-    pub(crate) values: Cow<'c, [u128]>,
+    pub(crate) values: Cow<'c, [[u128; 2]]>,
 
     /// Root nodes in constraint order, each with its label.
     pub(crate) roots: Cow<'c, [(u32, Option<&'static str>)]>,
@@ -58,7 +58,7 @@ pub(crate) enum Node {
 ///
 /// # Errors
 /// Node reading a node, term or value past those before it.
-pub(crate) fn replay<F: TowerField>(
+pub(crate) fn replay<F: TowerField + From<Block256>>(
     cs: &ConstraintSystem<F>,
     constraints: &Constraints<'_>,
 ) -> errors::Result<()> {
@@ -108,10 +108,13 @@ fn read<'a, F: TowerField>(built: &[Expr<'a, F>], at: u32) -> errors::Result<Exp
     built.get(at as usize).copied().ok_or(UNREAD)
 }
 
-fn value<F: TowerField>(constraints: &Constraints<'_>, at: u32) -> errors::Result<F> {
+fn value<F: TowerField + From<Block256>>(
+    constraints: &Constraints<'_>,
+    at: u32,
+) -> errors::Result<F> {
     constraints
         .values
         .get(at as usize)
-        .map(|&value| F::from(value))
+        .map(|&value| F::from(Block256(value)))
         .ok_or(UNREAD)
 }

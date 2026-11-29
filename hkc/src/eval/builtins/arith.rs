@@ -419,9 +419,11 @@ fn arith(
         (Arith::AddWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_add(y))),
         (Arith::SubWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_sub(y))),
         (Arith::MulWrapping, Pair::Words(width, x, y)) => Ok(word(width, x.wrapping_mul(y))),
-        (Arith::Quot, Pair::Words(width, x, y)) => Ok(word(width, divide::words(width, x, y).0)),
+        (Arith::Quot, Pair::Words(width, x, y)) => {
+            Ok(word(width, divide::words(u16::from(width), x, y).0))
+        }
         (Arith::Rem | Arith::Mod, Pair::Words(width, x, y)) => {
-            Ok(word(width, divide::words(width, x, y).1))
+            Ok(word(width, divide::words(u16::from(width), x, y).1))
         }
         (Arith::Max, Pair::Words(width, x, y)) => Ok(word(width, x.max(y))),
         (Arith::Min, Pair::Words(width, x, y)) => Ok(word(width, x.min(y))),

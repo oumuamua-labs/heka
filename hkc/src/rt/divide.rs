@@ -6,7 +6,7 @@ use subtle::{ConditionallySelectable, ConstantTimeGreater};
 
 /// Divides `x` by `y` as `width`-bit words, past 64 as 64, in time set
 /// by `width` alone, zero `y` giving all-ones quotient and `x` as remainder.
-pub fn words(width: u8, x: u64, y: u64) -> (u64, u64) {
+pub fn words(width: u16, x: u64, y: u64) -> (u64, u64) {
     let (x, y) = (u128::from(x), u128::from(y));
 
     let mut quotient = 0;

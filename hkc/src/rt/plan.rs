@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use hekate_core::trace::ColumnType;
 
-use super::field::Tower;
+use super::field::{Limbs, Tower};
 use super::kernel::Kernel;
 use super::shape::{Pack, Settled, Shape, Store, range};
 
@@ -87,33 +87,35 @@ impl Plan<'_> {
         let pin = self.pins[pin as usize];
         let Values { store, runs, rows } = &self.pinned;
 
-        match pin.shape {
+        let [value, _] = match pin.shape {
             Settled::Constant(value) => value,
             Settled::Shaped(shape) => shape.at(pin.pack, (store, runs, rows), row),
-        }
+        };
+
+        value
     }
 
     /// Tells whether `rows` marks `iteration` of its loop.
     pub(crate) fn marks(&self, rows: Rows, iteration: u32) -> bool {
         match rows {
             Rows::Every => true,
-            Rows::Marked(series) => self.value(series, iteration) != 0,
+            Rows::Marked(series) => self.value(series, iteration) != [0, 0],
             Rows::Never => false,
         }
     }
 
     /// Reads the value `series` holds on `row` of `table`,
     /// as the tape holds it, zero past the table's blocks.
-    pub(crate) fn fixed(&self, series: u32, table: usize, row: u32) -> u128 {
+    pub(crate) fn fixed(&self, series: u32, table: usize, row: u32) -> Limbs {
         let data = &self.tables[table];
 
         if row >= data.block * data.blocks {
-            return 0;
+            return [0, 0];
         }
 
         let fixed = self.series[series as usize];
         let Some(iteration) = self.iteration(fixed.owner, row % data.block) else {
-            return 0;
+            return [0, 0];
         };
 
         if !fixed.rides {
@@ -125,7 +127,7 @@ impl Plan<'_> {
 
         match self.clocks[range(looped.clock)].binary_search(&offset) {
             Ok(_) => self.value(series, offset),
-            Err(_) => 0,
+            Err(_) => [0, 0],
         }
     }
 
@@ -143,15 +145,18 @@ impl Plan<'_> {
         (step <= data.trip).then_some(run as u32 * (data.trip + 1) + step)
     }
 
-    /// Counts the slots of the tape of `table`, one per input
-    /// node and one per slot each of its tape streams reads.
+    /// Counts the slots of the tape of `table`, those its input
+    /// nodes take and those each of its tape streams reads.
     pub(crate) fn inputs(&self, table: usize) -> usize {
         self.nodes[range(self.tables[table].nodes)]
             .iter()
-            .map(|node| match node.op {
-                Op::Input(_) => 1,
-                Op::Tape(at) => self.strided[at as usize].count as usize,
-                _ => 0,
+            .map(|node| {
+                let limbs = node.field.map_or(1, Tower::limbs) as usize;
+                match node.op {
+                    Op::Input(_) => limbs,
+                    Op::Tape(at) => self.strided[at as usize].count as usize * limbs,
+                    _ => 0,
+                }
             })
             .sum()
     }
@@ -164,7 +169,7 @@ impl Plan<'_> {
         self.origins[(data.origins.0 + iteration / per) as usize] + (iteration % per) * data.block
     }
 
-    fn value(&self, series: u32, iteration: u32) -> u128 {
+    fn value(&self, series: u32, iteration: u32) -> Limbs {
         let data = self.series[series as usize];
         let Values { store, runs, rows } = &self.staged;
 
@@ -220,7 +225,7 @@ pub(crate) struct Node {
     pub(crate) args: (u32, u32),
 
     /// Bits of its value as operand, the degree for field elements.
-    pub(crate) width: u8,
+    pub(crate) width: u16,
 
     /// Field its value lies in, which the tape
     /// holds flat, none for words and bits.
@@ -312,10 +317,10 @@ pub(crate) enum Arg {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Const {
     /// Its bits for a word, its flat bits for a field element.
-    pub(crate) value: u128,
+    pub(crate) value: Limbs,
 
     /// Bits it holds as operand.
-    pub(crate) width: u8,
+    pub(crate) width: u16,
 
     /// Field it lies in, none for words and integers.
     pub(crate) field: Option<Tower>,
@@ -490,7 +495,7 @@ pub(crate) struct Values<'p> {
 /// Virtual columns of one value, its word and its bits.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Columns {
-    /// Column holding it whole.
+    /// Column holding it whole, the low half of `gf256` with its high half next.
     pub(crate) word: Option<u32>,
 
     /// First and count of the columns holding its bits, lowest first.
@@ -500,7 +505,8 @@ pub(crate) struct Columns {
 /// Virtual columns of one entry's cells.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Cells {
-    /// Column of its field element cell.
+    /// Column of its field element cell, the low
+    /// half of `gf256` with its high half next.
     pub(crate) field: Option<u32>,
 
     /// First and count of its bit cells.

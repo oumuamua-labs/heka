@@ -10,7 +10,7 @@ use hekate_program::{ProgramInstance, ProgramWitness};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::divide;
-use super::field::{self, Tower};
+use super::field::{self, Limbs, Tower};
 use super::kernel::{Cell, Kernel, Operand};
 use super::plan::{Arg, Columns, Node, Op, Place, Plan, Rows, Strided};
 use super::shape::range;
@@ -38,6 +38,9 @@ pub enum Error {
 
     /// Mounted table other in height than its host.
     Mount { table: u32 },
+
+    /// Widening into narrower field, which no lowering builds.
+    Narrowing,
 }
 
 impl fmt::Display for Error {
@@ -58,6 +61,7 @@ impl fmt::Display for Error {
             Self::Mount { table } => {
                 write!(f, "mounted table {table} other in height than its host")
             }
+            Self::Narrowing => f.write_str("widening into narrower field"),
         }
     }
 }
@@ -68,13 +72,13 @@ struct Tape {
     builder: Option<TraceBuilder>,
     flat: Vec<bool>,
     row: Zeroizing<Vec<u128>>,
-    now: Zeroizing<Vec<u128>>,
-    before: Zeroizing<Vec<u128>>,
-    cells: Zeroizing<Vec<u128>>,
+    now: Zeroizing<Vec<Limbs>>,
+    before: Zeroizing<Vec<Limbs>>,
+    cells: Zeroizing<Vec<Limbs>>,
     operands: Zeroizing<Vec<Operand>>,
     inputs: Zeroizing<Vec<u128>>,
     fired: Vec<u32>,
-    returns: Vec<Zeroizing<Vec<u128>>>,
+    returns: Vec<Zeroizing<Vec<Limbs>>>,
 }
 
 impl Tape {
@@ -116,8 +120,8 @@ impl Tape {
             builder,
             flat,
             row: Zeroizing::new(vec![0; types.len()]),
-            now: Zeroizing::new(vec![0; table.nodes.1 as usize]),
-            before: Zeroizing::new(vec![0; table.nodes.1 as usize]),
+            now: Zeroizing::new(vec![[0, 0]; table.nodes.1 as usize]),
+            before: Zeroizing::new(vec![[0, 0]; table.nodes.1 as usize]),
             cells: Zeroizing::new(Vec::with_capacity(cells)),
             operands: Zeroizing::new(Vec::with_capacity(operands)),
             inputs,
@@ -142,7 +146,7 @@ struct Filler<'f> {
 }
 
 impl Filler<'_> {
-    fn block(&mut self, table: usize, block: u32, results: &mut Vec<u128>) -> Result<(), Error> {
+    fn block(&mut self, table: usize, block: u32, results: &mut Vec<Limbs>) -> Result<(), Error> {
         let plan = self.plan;
         let data = &plan.tables[table];
         let leaves = &plan.results[range(data.results)];
@@ -150,7 +154,7 @@ impl Filler<'_> {
         self.tapes[table].fired.fill(0);
 
         results.zeroize();
-        results.resize(leaves.len(), 0);
+        results.resize(leaves.len(), [0, 0]);
 
         for offset in 0..data.block {
             self.row(table, block * data.block + offset, Some((block, offset)))?;
@@ -188,9 +192,11 @@ impl Filler<'_> {
             let value = match plan.nodes[node as usize].op {
                 Op::Input(slot) => {
                     let inputs = &self.tapes[table].inputs;
+                    let field = plan.nodes[node as usize].field;
+
                     let leaf = match place {
-                        Some(_) => inputs.get(slot as usize).copied().ok_or(Error::Miscount)?,
-                        None => 0,
+                        Some(_) => slotted(inputs, slot as usize, field)?,
+                        None => [0, 0],
                     };
 
                     self.free(table, node, row, place, leaf)
@@ -250,7 +256,7 @@ impl Filler<'_> {
         node: u32,
         row: u32,
         place: Option<(u32, u32)>,
-    ) -> Result<u128, Error> {
+    ) -> Result<Limbs, Error> {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
         let args = &plan.args[range(data.args)];
@@ -269,10 +275,10 @@ impl Filler<'_> {
                 self.free(table, node, row, place, own)
             }
             Op::Returned(call) => self.returned(table, node, call, row, place)?,
-            Op::Computed(kernel) => self.computed(table, node, kernel, row, place),
+            Op::Computed(kernel) => self.computed(table, node, kernel, row, place)?,
             Op::Divide { remainder } => self.divide(table, node, remainder, row, place)?,
             Op::Entry(kernel) => {
-                let computed = self.entry(table, node, kernel, row);
+                let computed = self.entry(table, node, kernel, row)?;
 
                 self.defined(table, node, row, computed)
             }
@@ -281,11 +287,14 @@ impl Filler<'_> {
                     return Err(Error::Miscount);
                 };
 
-                let index = usize::try_from(self.arg(table, *at, Row::Now));
+                let index = match self.arg(table, *at, Row::Now) {
+                    [low, 0] => usize::try_from(low).ok(),
+                    _ => None,
+                };
 
-                let computed = match index.ok().and_then(|index| elements.get(index)) {
+                let computed = match index.and_then(|index| elements.get(index)) {
                     Some(&element) => self.arg(table, element, Row::Now),
-                    None => 0,
+                    None => [0, 0],
                 };
 
                 self.defined(table, node, row, computed)
@@ -295,7 +304,7 @@ impl Filler<'_> {
 
                 self.defined(table, node, row, computed)
             }
-            Op::Input(_) | Op::Zero => 0,
+            Op::Input(_) | Op::Zero => [0, 0],
         };
 
         Ok(value)
@@ -307,8 +316,8 @@ impl Filler<'_> {
         node: u32,
         row: u32,
         place: Option<(u32, u32)>,
-        own: u128,
-    ) -> u128 {
+        own: Limbs,
+    ) -> Limbs {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
 
@@ -326,7 +335,7 @@ impl Filler<'_> {
         }
     }
 
-    fn defined(&self, table: usize, node: u32, row: u32, computed: u128) -> u128 {
+    fn defined(&self, table: usize, node: u32, row: u32, computed: Limbs) -> Limbs {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
 
@@ -340,7 +349,7 @@ impl Filler<'_> {
         }
     }
 
-    fn carried(&self, table: usize, node: u32, row: u32) -> u128 {
+    fn carried(&self, table: usize, node: u32, row: u32) -> Limbs {
         let plan = self.plan;
         let copy = plan.nodes[node as usize].copy;
         let first = plan.tables[table].nodes.0;
@@ -349,15 +358,22 @@ impl Filler<'_> {
             Some(previous) if plan.on(copy, previous) => {
                 self.tapes[table].before[(node - first) as usize]
             }
-            _ => 0,
+            _ => [0, 0],
         }
     }
 
-    fn state(&self, table: usize, node: u32, at: u32, row: u32, place: Option<(u32, u32)>) -> u128 {
+    fn state(
+        &self,
+        table: usize,
+        node: u32,
+        at: u32,
+        row: u32,
+        place: Option<(u32, u32)>,
+    ) -> Limbs {
         let plan = self.plan;
 
         let Some(scope) = plan.nodes[node as usize].scope else {
-            return 0;
+            return [0, 0];
         };
 
         let looped = &plan.loops[scope as usize];
@@ -383,16 +399,16 @@ impl Filler<'_> {
         self.carried(table, node, row)
     }
 
-    fn element(&self, table: usize, node: u32, place: Option<(u32, u32)>) -> Result<u128, Error> {
+    fn element(&self, table: usize, node: u32, place: Option<(u32, u32)>) -> Result<Limbs, Error> {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
 
         let (Some((_, offset)), Some(scope)) = (place, data.scope) else {
-            return Ok(0);
+            return Ok([0, 0]);
         };
 
         let Some(iteration) = self.iteration_of(node, offset) else {
-            return Ok(0);
+            return Ok([0, 0]);
         };
 
         let step = iteration % (plan.loops[scope as usize].trip + 1);
@@ -400,7 +416,7 @@ impl Filler<'_> {
         let Op::Tape(at) = data.op else {
             return Ok(match plan.args[range(data.args)].get(step as usize) {
                 Some(&element) => self.arg(table, element, Row::Now),
-                None => 0,
+                None => [0, 0],
             });
         };
 
@@ -412,16 +428,13 @@ impl Filler<'_> {
         } = plan.strided[at as usize];
 
         let Some(read) = step.checked_sub(first).filter(|&read| read < count) else {
-            return Ok(0);
+            return Ok([0, 0]);
         };
 
         let slot = i64::from(base) + i64::from(stride) * i64::from(read);
+        let slot = usize::try_from(slot).map_err(|_| Error::Miscount)?;
 
-        usize::try_from(slot)
-            .ok()
-            .and_then(|slot| self.tapes[table].inputs.get(slot))
-            .copied()
-            .ok_or(Error::Miscount)
+        slotted(&self.tapes[table].inputs, slot, data.field)
     }
 
     fn returned(
@@ -431,7 +444,7 @@ impl Filler<'_> {
         call: u32,
         row: u32,
         place: Option<(u32, u32)>,
-    ) -> Result<u128, Error> {
+    ) -> Result<Limbs, Error> {
         let plan = self.plan;
         let site = plan.calls[call as usize];
         let first = plan.tables[table].calls.0;
@@ -513,11 +526,16 @@ impl Filler<'_> {
         let mut inputs = mem::take(&mut self.tapes[target].inputs);
 
         inputs.zeroize();
-        inputs.extend(
-            plan.args[range(site.args)]
-                .iter()
-                .map(|&arg| self.arg(table, arg, Row::Now)),
-        );
+
+        for &arg in &plan.args[range(site.args)] {
+            let field = match arg {
+                Arg::Node(at) => plan.nodes[at as usize].field,
+                Arg::Const(at) => plan.consts[at as usize].field,
+            };
+
+            let value = self.arg(table, arg, Row::Now);
+            inputs.extend_from_slice(&value[..field.map_or(1, Tower::limbs) as usize]);
+        }
 
         self.tapes[target].inputs = inputs;
 
@@ -541,10 +559,10 @@ impl Filler<'_> {
         kernel: Kernel,
         row: u32,
         place: Option<(u32, u32)>,
-    ) -> u128 {
+    ) -> Result<Limbs, Error> {
         match self.runs(node, place) {
             true => self.evaluate(table, node, kernel),
-            false => self.carried(table, node, row),
+            false => Ok(self.carried(table, node, row)),
         }
     }
 
@@ -555,7 +573,7 @@ impl Filler<'_> {
         remainder: bool,
         row: u32,
         place: Option<(u32, u32)>,
-    ) -> Result<u128, Error> {
+    ) -> Result<Limbs, Error> {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
 
@@ -568,27 +586,29 @@ impl Filler<'_> {
         }
 
         let (x, y) = (self.arg(table, x, Row::Now), self.arg(table, y, Row::Now));
-        let (quotient, rest) = divide::words(data.width, x as u64, y as u64);
+        let (quotient, rest) = divide::words(data.width, x[0] as u64, y[0] as u64);
 
-        Ok(u128::from(match remainder {
+        let value = match remainder {
             true => rest,
             false => quotient,
-        }))
+        };
+
+        Ok([u128::from(value), 0])
     }
 
-    fn entry(&mut self, table: usize, node: u32, kernel: Kernel, row: u32) -> u128 {
+    fn entry(&mut self, table: usize, node: u32, kernel: Kernel, row: u32) -> Result<Limbs, Error> {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
         let places = &plan.places[range(plan.tables[table].places)];
 
-        let mut result = self.evaluate(table, node, kernel);
+        let mut result = self.evaluate(table, node, kernel)?;
 
         let tape = &mut self.tapes[table];
 
         if kernel.zeroed() && !plan.on(data.check, row) {
-            tape.cells.fill(0);
+            tape.cells.fill([0, 0]);
 
-            result = 0;
+            result = [0, 0];
         }
 
         let cells = data.cells;
@@ -598,20 +618,29 @@ impl Filler<'_> {
             match (group, cells.field) {
                 (Cell::Bits(count), _) if cells.bits.1 > 0 => {
                     for k in 0..u32::from(count) {
-                        put(&mut tape.row, places[bit as usize], (value >> k) & 1);
+                        put(
+                            &mut tape.row,
+                            places[bit as usize],
+                            field::bits(value, k, 1),
+                        );
 
                         bit += 1;
                     }
                 }
-                (Cell::Field(_), Some(field)) => put(&mut tape.row, places[field as usize], value),
+                (Cell::Field(tower), Some(field)) => {
+                    for limb in 0..tower.limbs() {
+                        let place = places[(field + limb) as usize];
+                        put(&mut tape.row, place, value[limb as usize]);
+                    }
+                }
                 _ => {}
             }
         }
 
-        result
+        Ok(result)
     }
 
-    fn evaluate(&mut self, table: usize, node: u32, kernel: Kernel) -> u128 {
+    fn evaluate(&mut self, table: usize, node: u32, kernel: Kernel) -> Result<Limbs, Error> {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
         let first = plan.tables[table].nodes.0;
@@ -642,9 +671,11 @@ impl Filler<'_> {
         }
 
         tape.cells.clear();
-        tape.cells.resize(kernel.cells().count(), 0);
+        tape.cells.resize(kernel.cells().count(), [0, 0]);
 
-        kernel.fill(&tape.operands, &mut tape.cells)
+        kernel
+            .fill(&tape.operands, &mut tape.cells)
+            .ok_or(Error::Narrowing)
     }
 
     fn runs(&self, node: u32, place: Option<(u32, u32)>) -> bool {
@@ -666,7 +697,7 @@ impl Filler<'_> {
         (offset == plan.start(scope, iteration) + data.row).then_some(iteration)
     }
 
-    fn arg(&self, table: usize, arg: Arg, row: Row) -> u128 {
+    fn arg(&self, table: usize, arg: Arg, row: Row) -> Limbs {
         let plan = self.plan;
         match arg {
             Arg::Node(node) => {
@@ -704,7 +735,7 @@ pub(crate) fn fill<F: TowerField>(
     for at in 0..plan.tables.len() {
         let own = match at {
             0 => mem::take(&mut inputs),
-            _ => Zeroizing::default(),
+            _ => Zeroizing::new(Vec::with_capacity(plan.inputs(at))),
         };
 
         tapes.push(Tape::new(plan, at, own)?);
@@ -722,7 +753,7 @@ pub(crate) fn fill<F: TowerField>(
         next: 0,
     };
 
-    let mut results: Zeroizing<Vec<u128>> = Zeroizing::default();
+    let mut results: Zeroizing<Vec<Limbs>> = Zeroizing::default();
 
     filler.block(0, 0, &mut results)?;
 
@@ -764,7 +795,7 @@ pub fn word(value: u128, width: u8) -> Result<u128, Error> {
     }
 }
 
-fn write(row: &mut [u128], places: &[Place], columns: Columns, flat: Option<Tower>, value: u128) {
+fn write(row: &mut [u128], places: &[Place], columns: Columns, flat: Option<Tower>, value: Limbs) {
     let word = columns.word.map(|word| places[word as usize]);
     let (first, count) = columns.bits;
 
@@ -775,14 +806,38 @@ fn write(row: &mut [u128], places: &[Place], columns: Columns, flat: Option<Towe
         _ => value,
     };
 
-    match word {
-        Some(place @ Place::Flat(_)) => put(row, place, value),
-        Some(place) => put(row, place, coordinates),
-        None => {}
+    if let Some(word) = columns.word {
+        for limb in 0..flat.map_or(1, Tower::limbs) {
+            let place = places[(word + limb) as usize];
+            let held = match place {
+                Place::Flat(_) => value[limb as usize],
+                _ => coordinates[limb as usize],
+            };
+
+            put(row, place, held);
+        }
     }
 
     for k in 0..count {
-        put(row, places[(first + k) as usize], (coordinates >> k) & 1);
+        put(
+            row,
+            places[(first + k) as usize],
+            field::bits(coordinates, k, 1),
+        );
+    }
+}
+
+/// Reads the leaf on `slot` of tape `inputs`, two slots,
+/// low half first, for an element of `gf256`.
+fn slotted(inputs: &[u128], slot: usize, field: Option<Tower>) -> Result<Limbs, Error> {
+    let low = inputs.get(slot).copied().ok_or(Error::Miscount)?;
+    match field {
+        Some(Tower::B256) => {
+            let high = inputs.get(slot + 1).copied().ok_or(Error::Miscount)?;
+
+            Ok([low, high])
+        }
+        _ => Ok([low, 0]),
     }
 }
 
@@ -799,7 +854,7 @@ fn read(row: &[u128], types: &[ColumnType], place: Place) -> u128 {
         Place::Flat(column) => {
             let column = column as usize;
 
-            field::coordinates(tower(types[column]), row[column])
+            field::coordinates(tower(types[column]), [row[column], 0])[0]
         }
         Place::Bit(column, bit) => (row[column as usize] >> bit) & 1,
     }
