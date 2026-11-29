@@ -42,18 +42,18 @@ pub(super) fn gate<B: Backend>(site: &mut Site<'_, '_, B>, gate: Gate) {
 
 /// Complements each bit as `1 + x_k`, and the word face as `x`
 /// plus the constant with all `width` coordinates set.
-pub(super) fn not<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
+pub(super) fn not<B: Backend>(site: &mut Site<'_, '_, B>, width: u16) {
     let x = site.operands[0];
 
     if site.need.word {
         let word = word_of(site.backend, x);
-        let ones = site.backend.constant(mask(u32::from(width)));
+        let ones = site.backend.constant([mask(u32::from(width)), 0]);
 
         site.out.word = Some(site.backend.add(word, ones));
     }
 
     if site.need.bits {
-        let one = site.backend.constant(1);
+        let one = site.backend.constant([1, 0]);
         for &bit in x.bits {
             let flipped = site.backend.add(one, bit);
             site.out.bits.push(flipped);
@@ -69,7 +69,7 @@ pub(super) fn index<B: Backend>(site: &mut Site<'_, '_, B>, index: Index) {
 
     let bits: Vec<B::Expr> = match index {
         Index::Shl(by) => {
-            let (by, zero) = (usize::from(by), site.backend.constant(0));
+            let (by, zero) = (usize::from(by), site.backend.constant([0, 0]));
 
             (0..n)
                 .map(|k| match k.checked_sub(by) {
@@ -79,7 +79,7 @@ pub(super) fn index<B: Backend>(site: &mut Site<'_, '_, B>, index: Index) {
                 .collect()
         }
         Index::Shr(by) => {
-            let (by, zero) = (usize::from(by), site.backend.constant(0));
+            let (by, zero) = (usize::from(by), site.backend.constant([0, 0]));
 
             (0..n)
                 .map(|k| x.get(k + by).copied().unwrap_or(zero))
@@ -102,7 +102,7 @@ pub(super) fn index<B: Backend>(site: &mut Site<'_, '_, B>, index: Index) {
 
 /// Hands the operand on in wider type as the same element,
 /// its bits padded with zeros up to `width`.
-pub(super) fn widen<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
+pub(super) fn widen<B: Backend>(site: &mut Site<'_, '_, B>, width: u16) {
     let x = site.operands[0];
 
     if site.need.word {
@@ -110,7 +110,7 @@ pub(super) fn widen<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
     }
 
     if site.need.bits {
-        let zero = site.backend.constant(0);
+        let zero = site.backend.constant([0, 0]);
 
         site.out.bits.extend_from_slice(x.bits);
         site.out.bits.resize(usize::from(width), zero);
@@ -120,7 +120,7 @@ pub(super) fn widen<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
 /// Writes the faces of `if` on witness bit, each
 /// chosen from the arms' faces as `choose` does.
 /// Bit arm beside field arm reads zeros above its bit.
-pub(super) fn select<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
+pub(super) fn select<B: Backend>(site: &mut Site<'_, '_, B>, width: u16) {
     let (c, x, y) = (site.operands[0], site.operands[1], site.operands[2]);
     let c = word_of(site.backend, c);
 
@@ -130,7 +130,7 @@ pub(super) fn select<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
     }
 
     if site.need.bits {
-        let zero = site.backend.constant(0);
+        let zero = site.backend.constant([0, 0]);
         for k in 0..usize::from(width) {
             let a = x.bits.get(k).copied().unwrap_or(zero);
             let b = y.bits.get(k).copied().unwrap_or(zero);

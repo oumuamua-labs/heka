@@ -7,12 +7,12 @@ use super::{Backend, Site, word_of};
 /// Binds the bit of `x = y`. Wider than one bit, it commits the inverse `t`
 /// of `x + y` and the bit `e`, held by `(x + y)·t = 1 + e`, `(x + y)·e = 0`
 /// and `t·e = 0`, the last pinning `t` to zero where `x = y`.
-pub(super) fn equal<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
+pub(super) fn equal<B: Backend>(site: &mut Site<'_, '_, B>, width: u16) {
     let (x, y) = (site.operands[0], site.operands[1]);
 
     let words = (word_of(site.backend, x), word_of(site.backend, y));
     let diff = site.backend.add(words.0, words.1);
-    let one = site.backend.constant(1);
+    let one = site.backend.constant([1, 0]);
 
     let bit = match width {
         1 => site.backend.add(one, diff),
@@ -45,7 +45,7 @@ pub(super) fn inverse<B: Backend>(site: &mut Site<'_, '_, B>) {
     let x = word_of(site.backend, site.operands[0]);
     let inverse = site.cells[0];
 
-    let one = site.backend.constant(1);
+    let one = site.backend.constant([1, 0]);
     let product = site.backend.mul(x, inverse);
     let held = site.backend.add(product, one);
 
@@ -65,7 +65,7 @@ pub(super) fn divide<B: Backend>(site: &mut Site<'_, '_, B>) {
     let words = (word_of(site.backend, x), word_of(site.backend, y));
     let inverse = site.cells[0];
 
-    let one = site.backend.constant(1);
+    let one = site.backend.constant([1, 0]);
     let product = site.backend.mul(words.1, inverse);
     let held = site.backend.add(product, one);
 

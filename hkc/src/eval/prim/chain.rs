@@ -34,7 +34,7 @@ pub(super) fn negate<B: Backend>(site: &mut Site<'_, '_, B>) {
     let x = site.operands[0];
     let cells = site.cells;
 
-    let zero = site.backend.constant(0);
+    let zero = site.backend.constant([0, 0]);
     let zeros = vec![zero; x.bits.len()];
 
     define(site, &zeros, x.bits, cells, true);
@@ -51,12 +51,12 @@ pub(super) fn negate<B: Backend>(site: &mut Site<'_, '_, B>) {
 
 /// Holds the operand at zero and gives zero,
 /// the one input checked negation `-` accepts.
-pub(super) fn zero<B: Backend>(site: &mut Site<'_, '_, B>, width: u8) {
+pub(super) fn zero<B: Backend>(site: &mut Site<'_, '_, B>, width: u16) {
     let word = word_of(site.backend, site.operands[0]);
 
     site.check(word);
 
-    let zero = site.backend.constant(0);
+    let zero = site.backend.constant([0, 0]);
 
     if site.need.word {
         site.out.word = Some(zero);
@@ -86,7 +86,7 @@ pub(super) fn below<B: Backend>(site: &mut Site<'_, '_, B>, swap: bool, flip: bo
     let bit = match flip {
         false => bit,
         true => {
-            let one = site.backend.constant(1);
+            let one = site.backend.constant([1, 0]);
             site.backend.add(one, bit)
         }
     };
@@ -324,7 +324,7 @@ fn packed<B: Backend>(site: &mut Site<'_, '_, B>, words: &[B::Expr], cells: &[B:
     terms.extend_from_slice(words);
 
     for (k, &cell) in cells.iter().enumerate() {
-        terms.push(site.backend.scale(1 << (k + 1), cell));
+        terms.push(site.backend.scale([1 << (k + 1), 0], cell));
     }
 
     site.backend.sum(&terms)

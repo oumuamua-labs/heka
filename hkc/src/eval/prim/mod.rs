@@ -7,10 +7,11 @@ mod inverse;
 mod linear;
 
 use hekate_gadgets::atoms::int_arith::{self, SchoolbookMulWitness};
-use hekate_math::TowerField;
+use hekate_math::{Block256, TowerField};
 use hekate_program::constraint::builder::{ConstraintSystem, Expr};
 
 use super::term::{Op, Scalar};
+use crate::rt::field::{self, Limbs};
 use crate::rt::kernel::{Cell, Gate, Index, Kernel, Lowering};
 
 /// Destination of the constraints the primitive table writes.
@@ -22,7 +23,7 @@ pub trait Backend {
 
     /// Constant field element given by its tower coordinates.
     /// For words, the coordinates are the word's bits.
-    fn constant(&mut self, coordinates: u128) -> Self::Expr;
+    fn constant(&mut self, coordinates: Limbs) -> Self::Expr;
 
     /// Field sum `x + y`. In characteristic 2 it XORs
     /// coordinates and serves as subtraction too.
@@ -33,7 +34,7 @@ pub trait Backend {
 
     /// Product of `x` and the constant of tower coordinates `coordinates`.
     /// Word packing scales bit k by the constant whose coordinate k is set.
-    fn scale(&mut self, coordinates: u128, x: Self::Expr) -> Self::Expr;
+    fn scale(&mut self, coordinates: Limbs, x: Self::Expr) -> Self::Expr;
 
     /// Sum of all `terms` in one node, the cheap form for
     /// long linear combinations such as word packings.
@@ -95,21 +96,21 @@ pub struct Schoolbook<'s, E> {
 
 /// Backend that writes straight into hekate's constraint
 /// system, whose AST preflight and the prover read.
-pub struct Build<'a, F: TowerField> {
+pub struct Build<'a, F: TowerField + From<Block256>> {
     cs: &'a ConstraintSystem<F>,
 }
 
-impl<'a, F: TowerField> Build<'a, F> {
+impl<'a, F: TowerField + From<Block256>> Build<'a, F> {
     pub fn new(cs: &'a ConstraintSystem<F>) -> Self {
         Self { cs }
     }
 }
 
-impl<'a, F: TowerField> Backend for Build<'a, F> {
+impl<'a, F: TowerField + From<Block256>> Backend for Build<'a, F> {
     type Expr = Expr<'a, F>;
 
-    fn constant(&mut self, coordinates: u128) -> Expr<'a, F> {
-        self.cs.constant(F::from(coordinates))
+    fn constant(&mut self, coordinates: Limbs) -> Expr<'a, F> {
+        self.cs.constant(F::from(Block256(coordinates)))
     }
 
     fn add(&mut self, x: Expr<'a, F>, y: Expr<'a, F>) -> Expr<'a, F> {
@@ -120,8 +121,8 @@ impl<'a, F: TowerField> Backend for Build<'a, F> {
         x * y
     }
 
-    fn scale(&mut self, coordinates: u128, x: Expr<'a, F>) -> Expr<'a, F> {
-        self.cs.scale(F::from(coordinates), x)
+    fn scale(&mut self, coordinates: Limbs, x: Expr<'a, F>) -> Expr<'a, F> {
+        self.cs.scale(F::from(Block256(coordinates)), x)
     }
 
     fn sum(&mut self, terms: &[Expr<'a, F>]) -> Expr<'a, F> {
@@ -167,7 +168,7 @@ impl<'a, F: TowerField> Backend for Build<'a, F> {
     }
 }
 
-impl<'a, F: TowerField> Trace for Build<'a, F> {
+impl<'a, F: TowerField + From<Block256>> Trace for Build<'a, F> {
     fn col(&mut self, column: usize) -> Expr<'a, F> {
         self.cs.col(column)
     }
@@ -262,7 +263,7 @@ pub struct TermCount;
 impl Backend for TermCount {
     type Expr = Terms;
 
-    fn constant(&mut self, _: u128) -> Terms {
+    fn constant(&mut self, _: Limbs) -> Terms {
         Terms::CONSTANT
     }
 
@@ -274,7 +275,7 @@ impl Backend for TermCount {
         x.times(y)
     }
 
-    fn scale(&mut self, _: u128, x: Terms) -> Terms {
+    fn scale(&mut self, _: Limbs, x: Terms) -> Terms {
         x
     }
 
@@ -416,7 +417,7 @@ pub struct Entry {
     result: Scalar,
     int: Scalar,
     operands: u8,
-    widths: [u8; 3],
+    widths: [u16; 3],
 }
 
 impl Entry {
@@ -428,7 +429,7 @@ impl Entry {
 
     /// Counts the bits operand `operand` holds, the length of its bit
     /// face, a static integer operand taking the width the op gives it.
-    pub fn operand_width(self, operand: usize) -> u8 {
+    pub fn operand_width(self, operand: usize) -> u16 {
         self.widths[operand]
     }
 
@@ -629,7 +630,7 @@ impl Entry {
             Lowering::Gate(gate) => linear::gate(&mut site, gate),
             Lowering::Not => linear::not(&mut site, self.width()),
             Lowering::Index(index) => linear::index(&mut site, index),
-            Lowering::Widen { to } => linear::widen(&mut site, to),
+            Lowering::Widen { to, .. } => linear::widen(&mut site, to),
             Lowering::Select => linear::select(&mut site, width_of(self.result)),
             Lowering::FieldAdd => linear::field_add(&mut site),
             Lowering::FieldMul => linear::field_mul(&mut site),
@@ -642,7 +643,7 @@ impl Entry {
         Ok(out.checks.len())
     }
 
-    fn width(self) -> u8 {
+    fn width(self) -> u16 {
         self.kernel.width
     }
 
@@ -740,7 +741,7 @@ impl<B: Backend> Site<'_, '_, B> {
             Gating::Always => {}
             Gating::Never => self.hold(cell),
             Gating::Bit(gate) => {
-                let one = self.backend.constant(1);
+                let one = self.backend.constant([1, 0]);
                 let off = self.backend.add(one, gate);
                 let held = self.backend.mul(off, cell);
 
@@ -952,7 +953,18 @@ fn lowering(name: &str, ty: Scalar, operand: Scalar, inputs: &[Input]) -> Option
                 _ => false,
             };
 
-            widens.then_some((Lowering::Widen { to: width_of(ty) }, 1))
+            let into = match ty {
+                Scalar::Field(tower) => Some(tower),
+                _ => None,
+            };
+
+            widens.then_some((
+                Lowering::Widen {
+                    to: width_of(ty),
+                    into,
+                },
+                1,
+            ))
         }
         ("+" | "-" | "+%" | "-%" | "inc" | "dec" | "xor" | "bit-xor", Scalar::Field(_), 2) => {
             binary(Lowering::FieldAdd)
@@ -1004,20 +1016,20 @@ fn joins(scalar: Scalar, operand: Scalar) -> bool {
 }
 
 /// Whether the table's arithmetic holds values of `scalar`,
-/// words of 1 to 64 bits and fields its `u8` widths count.
+/// words of 1 to 64 bits and every field.
 fn fits(scalar: Scalar) -> bool {
     match scalar {
         Scalar::Word(width) => (1..=64).contains(&width),
-        Scalar::Field(tower) => u8::try_from(tower.bits()).is_ok(),
+        Scalar::Field(_) => true,
         Scalar::Int(_) => false,
     }
 }
 
 /// Width of `scalar` in bits. Integers whose width inference left open count as zero.
-fn width_of(scalar: Scalar) -> u8 {
+fn width_of(scalar: Scalar) -> u16 {
     match scalar {
-        Scalar::Word(width) => width,
-        Scalar::Field(tower) => tower.bits() as u8,
+        Scalar::Word(width) => u16::from(width),
+        Scalar::Field(tower) => tower.bits() as u16,
         Scalar::Int(_) => 0,
     }
 }
@@ -1026,14 +1038,14 @@ fn width_of(scalar: Scalar) -> u8 {
 /// as the sum of each bit times the constant of its place.
 fn pack<B: Backend>(backend: &mut B, bits: &[B::Expr]) -> B::Expr {
     match bits {
-        [] => backend.constant(0),
+        [] => backend.constant([0, 0]),
         [bit] => *bit,
         _ => {
             let mut terms = Vec::with_capacity(bits.len());
             for (place, &bit) in bits.iter().enumerate() {
                 match place {
                     0 => terms.push(bit),
-                    _ => terms.push(backend.scale(1 << place, bit)),
+                    _ => terms.push(backend.scale(field::bit(place), bit)),
                 }
             }
 
