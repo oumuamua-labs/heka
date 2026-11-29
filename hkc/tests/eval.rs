@@ -4,7 +4,7 @@
 
 use std::{panic, thread};
 
-use hekate_math::{Block8, Block16, Block32, Block64, Block128, TowerField};
+use hekate_math::{Block8, Block16, Block32, Block64, Block128, Block256, TowerField};
 use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits, RunError};
 use hkc::source::SourceMap;
@@ -102,6 +102,13 @@ fn tower_inverse(bits: u32, a: u128) -> u128 {
         32 => u128::from(Block32::from(a).invert().0),
         64 => u128::from(Block64::from(a).invert().0),
         _ => Block128::from(a).invert().0,
+    }
+}
+
+fn gf256(coordinates: [u128; 2]) -> String {
+    match coordinates {
+        [low, 0] => format!("(as gf256 0x{low:x})"),
+        [low, high] => format!("(as gf256 [(as gf128 0x{low:x}) (as gf128 0x{high:x})])"),
     }
 }
 
@@ -238,6 +245,29 @@ fn fields_add_by_xor_and_multiply_flat() {
         (
             "(as gf8 (as gf16 1))",
             "test.hk:1:1: error: gf16 does not fit gf8: take its bits with `slice`\n",
+        ),
+    ]);
+}
+
+#[test]
+fn gf256_forms() {
+    check(&[
+        ("(as gf256 5)", "(as gf256 0x5)"),
+        ("(as gf256 (as gf128 0x53))", "(as gf256 0x53)"),
+        (
+            "(as gf256 [(as gf128 0x1) (as gf128 0x2)])",
+            "(as gf256 [(as gf128 0x1) (as gf128 0x2)])",
+        ),
+        ("(bit (as gf256 [(as gf128 0) (as gf128 1)]) 128)", "true"),
+        ("(count (bits (as gf256 1)))", "256"),
+        (
+            "(let [x (as gf256 [(as gf128 7) (as gf128 9)])] (* x (inv x)))",
+            "(as gf256 0x1)",
+        ),
+        (
+            "(as gf128 (as gf256 1))",
+            "test.hk:1:1: error: gf256 does not fit gf128: take its bits with `slice`, \
+             64 at a time, and join them with `as`\n",
         ),
     ]);
 }
@@ -1450,6 +1480,37 @@ proptest! {
         match expected.filter(|&bits| bits <= mask) {
             Some(bits) => prop_assert_eq!(value.unwrap().word(), Some((width, bits))),
             None => prop_assert!(value.unwrap_err().contains("leaves the range of")),
+        }
+    }
+
+    #[test]
+    fn gf256_arithmetic_matches_block256(a in any::<[u128; 2]>(), b in any::<[u128; 2]>()) {
+        let b = match b {
+            [0, 0] => [1, 0],
+            b => b,
+        };
+
+        let product = outcome(&format!("(* {} {})", gf256(a), gf256(b)));
+        let inverse = outcome(&format!("(inv {})", gf256(b)));
+        let sum = outcome(&format!("(+ {} {})", gf256(a), gf256(b)));
+
+        prop_assert_eq!(product, gf256((Block256(a) * Block256(b)).0));
+        prop_assert_eq!(inverse, gf256(Block256(b).invert().0));
+        prop_assert_eq!(sum, gf256([a[0] ^ b[0], a[1] ^ b[1]]));
+    }
+
+    #[test]
+    fn gf256_embedding_commutes(tower in 0usize..5, a in any::<u128>(), b in any::<u128>()) {
+        let (name, bits) = TOWERS[tower];
+        let (a, b) = (a & mask(bits), b & mask(bits));
+
+        for op in ["+", "*"] {
+            let source = format!(
+                "(= (as gf256 ({op} (as {name} {a}) (as {name} {b}))) \
+                 ({op} (as gf256 (as {name} {a})) (as gf256 (as {name} {b}))))"
+            );
+
+            prop_assert_eq!(outcome(&source), "true");
         }
     }
 }
