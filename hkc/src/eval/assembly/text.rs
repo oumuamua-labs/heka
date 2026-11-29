@@ -46,7 +46,8 @@ impl fmt::Display for Text<'_> {
                 write!(f, "[:fix {} ", pin.column)?;
 
                 match pin.shape {
-                    Settled::Constant(value) => write!(f, "(constant {value})")?,
+                    Settled::Constant([low, 0]) => write!(f, "(constant {low})")?,
+                    Settled::Constant([low, high]) => write!(f, "(constant [{low} {high}])")?,
                     Settled::Shaped(settled) => {
                         let stores = (
                             &values.store,

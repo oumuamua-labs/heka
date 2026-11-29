@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use hekate_math::{Block128, TowerField};
+use hekate_math::{Block256, TowerField};
 use hekate_program::constraint::builder::ConstraintSystem;
 use hekate_program::constraint::{ConstraintExpr, ExprId};
 use hekate_program::{ProgramInstance, ProgramWitness};
@@ -21,7 +21,7 @@ use crate::eval::term::{self, Op, Scalar, SeedKind};
 use crate::eval::types;
 use crate::eval::value::{Field, Repr, Value, Word};
 use crate::rt::ast;
-use crate::rt::field::Tower;
+use crate::rt::field::{Limbs, Tower};
 use crate::rt::fill;
 use crate::rt::plan::{self, Plan, Values};
 use crate::rt::shape::range;
@@ -35,7 +35,7 @@ struct Lowering<'a> {
     args: Vec<plan::Arg>,
     consts: Vec<plan::Const>,
     strided: Vec<plan::Strided>,
-    known: HashMap<(u128, u8, Option<Tower>), u32>,
+    known: HashMap<(Limbs, u16, Option<Tower>), u32>,
 }
 
 impl Lowering<'_> {
@@ -149,13 +149,13 @@ impl Lowering<'_> {
 
         let constant = match (staged.consts()[index as usize], field) {
             (Constant::Word(word), _) => plan::Const {
-                value: u128::from(word.bits()),
-                width: word.width(),
+                value: [u128::from(word.bits()), 0],
+                width: u16::from(word.width()),
                 field: None,
             },
             (Constant::Field(value), _) => plan::Const {
                 value: value.flat(),
-                width: value.tower().bits() as u8,
+                width: value.tower().bits() as u16,
                 field: Some(value.tower()),
             },
             (Constant::Int(int), Some(tower)) => {
@@ -171,7 +171,7 @@ impl Lowering<'_> {
                 }
             }
             (Constant::Int(int), None) => plan::Const {
-                value: int.magnitude(),
+                value: [int.magnitude(), 0],
                 width: width(),
                 field: None,
             },
@@ -438,7 +438,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
 /// Writes one table's roots into a scratch builder and lowers the
 /// nodes they reach to the constraints `rt::ast::replay` builds.
 pub(super) fn constraints(assembly: &Assembly, table: usize) -> Result<ast::Constraints<'static>> {
-    let cs = ConstraintSystem::<Block128>::new();
+    let cs = ConstraintSystem::<Block256>::new();
 
     roots::write(assembly, table, &mut Build::new(&cs), &mut Vec::new())?;
 
@@ -584,9 +584,14 @@ fn leaves(staged: &Staged, inputs: &[Value]) -> Result<Zeroizing<Vec<u128>>> {
         .into());
     }
 
-    let mut values = Zeroizing::new(Vec::with_capacity(flat.len()));
-    for (at, (leaf, &(slot, node))) in flat.iter().zip(&slots).enumerate() {
-        if slot != at as i64 {
+    let limbs = slots
+        .iter()
+        .map(|&(_, node)| node.ty.limbs() as usize)
+        .sum();
+
+    let mut values = Zeroizing::new(Vec::with_capacity(limbs));
+    for (leaf, &(slot, node)) in flat.iter().zip(&slots) {
+        if slot != values.len() as i64 {
             return Err(Fault::Form("stage", "one input or tape slot per leaf").into());
         }
 
@@ -594,7 +599,7 @@ fn leaves(staged: &Staged, inputs: &[Value]) -> Result<Zeroizing<Vec<u128>>> {
         let value =
             scalar(leaf, node.ty).map_err(|error| error.withheld(secret).at(node.seed.span))?;
 
-        values.push(value);
+        values.extend_from_slice(&value[..node.ty.limbs() as usize]);
     }
 
     Ok(values)
@@ -616,7 +621,7 @@ fn flatten<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
     }
 }
 
-fn scalar(leaf: &Value, ty: Scalar) -> Result<u128> {
+fn scalar(leaf: &Value, ty: Scalar) -> Result<Limbs> {
     let expected = match ty {
         Scalar::Word(width) => Tag::Word(width),
         Scalar::Field(tower) => Tag::Field(tower),
@@ -632,14 +637,14 @@ fn scalar(leaf: &Value, ty: Scalar) -> Result<u128> {
 
     match (&leaf.0, ty) {
         (Repr::Word(word), Scalar::Word(width)) if word.width() == width => {
-            Ok(u128::from(word.bits()))
+            Ok([u128::from(word.bits()), 0])
         }
         (Repr::Field(field), Scalar::Field(tower)) if field.tower() == tower => Ok(field.flat()),
         (Repr::Int(int), Scalar::Word(width)) => Word::from_static(width, *int)
-            .map(|word| u128::from(word.bits()))
+            .map(|word| [u128::from(word.bits()), 0])
             .ok_or_else(|| fits(*int)),
         (Repr::Int(int), Scalar::Field(tower)) => Field::from_static(tower, *int)
-            .map(Field::flat)
+            .map(|field| field.flat())
             .ok_or_else(|| fits(*int)),
         _ => Err(Fault::Mismatch {
             expected,
@@ -669,10 +674,10 @@ fn divide(data: stage::Node, name: &'static str) -> Result<plan::Op> {
     }
 }
 
-fn width(ty: Scalar) -> u8 {
+fn width(ty: Scalar) -> u16 {
     match ty {
-        Scalar::Word(width) => width,
-        Scalar::Field(tower) => tower.bits() as u8,
+        Scalar::Word(width) => u16::from(width),
+        Scalar::Field(tower) => tower.bits() as u16,
         Scalar::Int(_) => 0,
     }
 }

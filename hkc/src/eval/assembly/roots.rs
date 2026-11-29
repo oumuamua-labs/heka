@@ -9,13 +9,18 @@ use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::{Gate, Lives, Start, entry_fault, form};
 use crate::eval::prim::{self, Entry, Faces, Gating, Need, Out, Roots, Trace};
 use crate::eval::stage::Constant;
-use crate::eval::term::{Arg, Op, TermId};
+use crate::eval::term::{Arg, Op, Scalar, TermId};
+use crate::rt::field::{self, Limbs, Tower};
 use crate::rt::kernel::Cell;
 use crate::rt::plan::Columns;
 use crate::rt::shape::range;
 use crate::source::Span;
 
 use super::{Assembly, Kind, Written, tower, width};
+
+/// Tower coordinates of `X`, generator of `gf256` over `gf128`,
+/// which weights the high half of each `gf256` value read whole.
+const X: Limbs = [0, 1];
 
 #[derive(Clone, Copy)]
 enum Row {
@@ -99,8 +104,10 @@ impl<B: Trace> Writer<'_, B> {
             self.bits.push(expr);
         }
 
-        self.words[local] = columns.word.map(|word| self.backend.col(word as usize));
+        let ty = self.assembly.layout.schedule().staged().nodes()[node as usize].ty;
+
         self.spans[local] = (start, count);
+        self.words[local] = columns.word.map(|word| self.whole(word, ty, Row::This));
     }
 
     fn marked(&mut self, node: u32, column: u32) {
@@ -117,7 +124,7 @@ impl<B: Trace> Writer<'_, B> {
             self.packing.clear();
 
             for (k, &raw) in values.iter().enumerate() {
-                if raw == 0 {
+                if raw == [0, 0] {
                     continue;
                 }
 
@@ -128,7 +135,7 @@ impl<B: Trace> Writer<'_, B> {
             }
 
             let word = match self.packing.as_slice() {
-                [] => self.backend.constant(0),
+                [] => self.backend.constant([0, 0]),
                 terms => self.backend.sum(terms),
             };
 
@@ -140,14 +147,14 @@ impl<B: Trace> Writer<'_, B> {
                 self.packing.clear();
 
                 for (k, &raw) in values.iter().enumerate() {
-                    if (tower(ty, raw) >> bit) & 1 == 1 {
+                    if field::bits(tower(ty, raw), bit, 1) == 1 {
                         let on = self.backend.col((hot.0 + k as u32) as usize);
                         self.packing.push(on);
                     }
                 }
 
                 let sum = match self.packing.as_slice() {
-                    [] => self.backend.constant(0),
+                    [] => self.backend.constant([0, 0]),
                     [one] => *one,
                     terms => self.backend.sum(terms),
                 };
@@ -199,14 +206,14 @@ impl<B: Trace> Writer<'_, B> {
                 Arg::Const(index) => {
                     let value = staged.consts()[index as usize];
                     let width = match value {
-                        Constant::Word(word) => word.width(),
-                        Constant::Field(field) => field.tower().bits() as u8,
+                        Constant::Word(word) => u16::from(word.width()),
+                        Constant::Field(field) => field.tower().bits() as u16,
                         Constant::Int(_) => entry.operand_width(at),
                     };
 
                     let coordinates = value.coordinates();
-                    for k in 0..width {
-                        let bit = self.backend.constant((coordinates >> k) & 1);
+                    for k in 0..u32::from(width) {
+                        let bit = self.backend.constant([field::bits(coordinates, k, 1), 0]);
                         self.scratch.push(bit);
                     }
 
@@ -236,12 +243,13 @@ impl<B: Trace> Writer<'_, B> {
                     }
                 }
                 Cell::Field(_) if shared => {
-                    let value = self.word(assembly.placed.values[node as usize], Row::This);
+                    let value =
+                        self.word(assembly.placed.values[node as usize], data.ty, Row::This);
                     self.cells.push(value);
                 }
-                Cell::Field(_) => {
+                Cell::Field(tower) => {
                     let column = cells.field.ok_or_else(refused)?;
-                    let cell = self.backend.col(column as usize);
+                    let cell = self.whole(column, Scalar::Field(tower), Row::This);
 
                     self.cells.push(cell);
                 }
@@ -319,6 +327,16 @@ impl<B: Trace> Writer<'_, B> {
         let marked = layout.one_hot(column);
         let base = *elements.first().ok_or_else(unplaced)?;
 
+        let element = |value: Limbs| {
+            let at = match value {
+                [low, 0] => usize::try_from(low).ok(),
+                _ => None,
+            };
+
+            at.and_then(|at| elements.get(at).copied())
+                .ok_or_else(unplaced)
+        };
+
         let need = match layout.commits(node) {
             true => Need {
                 word: true,
@@ -336,8 +354,7 @@ impl<B: Trace> Writer<'_, B> {
 
             let mut sum = first;
             for (k, &value) in marked.iter().enumerate() {
-                let element = *elements.get(value as usize).ok_or_else(unplaced)?;
-                let word = self.arg_word(element, "nth", data.span)?;
+                let word = self.arg_word(element(value)?, "nth", data.span)?;
                 let picked = self.pick(hot.0 + k as u32, word, first);
 
                 sum = self.backend.add(sum, picked);
@@ -352,8 +369,7 @@ impl<B: Trace> Writer<'_, B> {
 
                 let mut sum = first;
                 for (k, &value) in marked.iter().enumerate() {
-                    let element = *elements.get(value as usize).ok_or_else(unplaced)?;
-                    let element = self.arg_bit(element, bit, "nth", data.span)?;
+                    let element = self.arg_bit(element(value)?, bit, "nth", data.span)?;
                     let picked = self.pick(hot.0 + k as u32, element, first);
 
                     sum = self.backend.add(sum, picked);
@@ -398,7 +414,7 @@ impl<B: Trace> Writer<'_, B> {
             return Err(Error::from(Fault::Faces(form(data.op))).at(data.span));
         };
 
-        let value = self.word(columns, Row::This);
+        let value = self.word(columns, data.ty, Row::This);
         let tie = self.backend.add(value, defined);
 
         self.hold(Kind::Define, Some(data.span), gate, tie);
@@ -408,12 +424,13 @@ impl<B: Trace> Writer<'_, B> {
 
     fn carry(&mut self, node: u32, columns: Columns) {
         let assembly = self.assembly;
-        let span = Some(assembly.layout.schedule().staged().nodes()[node as usize].span);
+        let data = &assembly.layout.schedule().staged().nodes()[node as usize];
+        let (span, ty) = (Some(data.span), data.ty);
         let gates = assembly.layout.selection().nodes[node as usize];
 
         if gates.copy != Gate::Never {
-            let now = self.word(columns, Row::This);
-            let next = self.word(columns, Row::Next);
+            let now = self.word(columns, ty, Row::This);
+            let next = self.word(columns, ty, Row::Next);
             let copy = self.backend.add(next, now);
 
             self.hold(Kind::Copy, span, gates.copy, copy);
@@ -423,7 +440,7 @@ impl<B: Trace> Writer<'_, B> {
             return;
         }
 
-        let value = self.word(columns, Row::This);
+        let value = self.word(columns, ty, Row::This);
 
         let pin = match gates.live {
             Lives::Gate(Gate::Bit(selector)) => {
@@ -465,13 +482,10 @@ impl<B: Trace> Writer<'_, B> {
         let nodes = assembly.layout.schedule().staged().nodes();
 
         for &(node, column) in &assembly.placed.packs[range(sheet.packs)] {
-            let bits = Columns {
-                word: None,
-                ..assembly.placed.values[node as usize]
-            };
+            let bits = assembly.placed.values[node as usize].bits;
 
-            let packed = self.word(bits, Row::This);
-            let whole = self.backend.col(column as usize);
+            let packed = self.packed_word(bits, Row::This);
+            let whole = self.whole(column, nodes[node as usize].ty, Row::This);
             let root = self.backend.add(whole, packed);
 
             self.root(
@@ -483,7 +497,7 @@ impl<B: Trace> Writer<'_, B> {
         }
 
         for &bits in &assembly.placed.tails[range(sheet.tails)] {
-            let tail = self.word(Columns { word: None, bits }, Row::This);
+            let tail = self.packed_word(bits, Row::This);
             self.root(Kind::Tail, None, Gate::Always, tail);
         }
     }
@@ -518,7 +532,10 @@ impl<B: Trace> Writer<'_, B> {
                     continue;
                 }
 
-                let value = self.word(assembly.placed.values[state.node as usize], Row::This);
+                let columns = assembly.placed.values[state.node as usize];
+                let ty = staged.nodes()[state.node as usize].ty;
+
+                let value = self.word(columns, ty, Row::This);
                 let start = self.arg_word(state.start, "loop", looped.span)?;
                 let seed = self.backend.add(value, start);
 
@@ -550,7 +567,9 @@ impl<B: Trace> Writer<'_, B> {
         };
 
         let Some(first) = bits else {
-            let state = self.word(columns, Row::Next);
+            let ty = layout.schedule().staged().nodes()[state as usize].ty;
+
+            let state = self.word(columns, ty, Row::Next);
             let value = self.arg_word(next, "recur", span)?;
             let root = self.backend.add(state, value);
 
@@ -614,7 +633,7 @@ impl<B: Trace> Writer<'_, B> {
                 }
                 _ => {
                     let bit = self.arg_word(arg, "assert", effect.span)?;
-                    let one = self.backend.constant(1);
+                    let one = self.backend.constant([1, 0]);
 
                     (Kind::Assert, self.backend.add(one, bit))
                 }
@@ -676,7 +695,7 @@ impl<B: Trace> Writer<'_, B> {
                 return Err(Error::from(Fault::Miscount("nth")).at(data.span));
             };
 
-            let value = self.word(assembly.placed.values[stream as usize], Row::This);
+            let value = self.word(assembly.placed.values[stream as usize], data.ty, Row::This);
             let element = self.arg_word(element, "nth", data.span)?;
             let tie = self.backend.add(value, element);
 
@@ -686,14 +705,29 @@ impl<B: Trace> Writer<'_, B> {
         Ok(())
     }
 
-    fn word(&mut self, columns: Columns, row: Row) -> B::Expr {
-        if let Some(word) = columns.word {
-            return self.cell(word, row);
+    fn word(&mut self, columns: Columns, ty: Scalar, row: Row) -> B::Expr {
+        match columns.word {
+            Some(word) => self.whole(word, ty, row),
+            None => self.packed_word(columns.bits, row),
         }
+    }
 
+    fn whole(&mut self, column: u32, ty: Scalar, row: Row) -> B::Expr {
+        let low = self.cell(column, row);
+        match ty {
+            Scalar::Field(Tower::B256) => {
+                let high = self.cell(column + 1, row);
+                let high = self.backend.scale(X, high);
+
+                self.backend.add(low, high)
+            }
+            _ => low,
+        }
+    }
+
+    fn packed_word(&mut self, (first, count): (u32, u32), row: Row) -> B::Expr {
         self.packing.clear();
 
-        let (first, count) = columns.bits;
         for bit in first..first + count {
             let expr = self.cell(bit, row);
             self.packing.push(expr);
@@ -745,7 +779,9 @@ impl<B: Trace> Writer<'_, B> {
             Arg::Term(term) => term,
             Arg::Const(index) => {
                 let value = self.assembly.layout.schedule().staged().consts()[index as usize];
-                return Ok(self.backend.constant((value.coordinates() >> bit) & 1));
+                return Ok(self
+                    .backend
+                    .constant([field::bits(value.coordinates(), bit, 1), 0]));
             }
         };
 
@@ -771,7 +807,7 @@ impl<B: Trace> Writer<'_, B> {
     }
 
     fn off(&mut self, selector: u32) -> B::Expr {
-        let one = self.backend.constant(1);
+        let one = self.backend.constant([1, 0]);
         let on = self.gate(selector);
 
         self.backend.add(one, on)

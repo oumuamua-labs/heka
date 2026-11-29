@@ -7,7 +7,9 @@ use hekate_program::permutation::{EMIT_RANK_LABEL, PermutationCheckSpec, Side, S
 
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::{Layout, Ports};
-use crate::eval::term::{Arg, Op};
+use crate::eval::stage::Constant;
+use crate::eval::term::{Arg, Op, Scalar};
+use crate::rt::field::Tower;
 use crate::rt::shape::range;
 use crate::source::Span;
 
@@ -158,7 +160,7 @@ impl Buses {
         span: Option<Span>,
         selector: Option<u32>,
         placed: &Placed,
-        keys: impl Iterator<Item = Result<Key>>,
+        keys: impl Iterator<Item = Result<(Key, Option<Key>)>>,
     ) -> Result<()> {
         let Some(selector) = selector else {
             return Ok(());
@@ -166,7 +168,10 @@ impl Buses {
 
         let start = self.keys.len() as u32;
         for key in keys {
-            self.keys.push(key?);
+            let (low, high) = key?;
+
+            self.keys.push(low);
+            self.keys.extend(high);
         }
 
         self.endpoints.push(Endpoint {
@@ -205,18 +210,24 @@ fn service(table: &str, name: &str) -> &'static str {
     intern(format!("{table}::{name}"))
 }
 
-fn key(layout: &Layout, placed: &Placed, arg: Arg) -> Result<Key> {
+fn key(layout: &Layout, placed: &Placed, arg: Arg) -> Result<(Key, Option<Key>)> {
     match arg {
         Arg::Term(term) => column(layout, placed, term.index() as u32),
         Arg::Const(at) => {
             let constant = layout.schedule().staged().consts()[at as usize];
+            let [low, high] = constant.coordinates();
 
-            Ok(Key::Constant(constant.coordinates()))
+            Ok(match constant {
+                Constant::Field(field) if field.tower() == Tower::B256 => {
+                    (Key::Constant(low), Some(Key::Constant(high)))
+                }
+                _ => (Key::Constant(low), None),
+            })
         }
     }
 }
 
-fn column(layout: &Layout, placed: &Placed, node: u32) -> Result<Key> {
+fn column(layout: &Layout, placed: &Placed, node: u32) -> Result<(Key, Option<Key>)> {
     let data = &layout.schedule().staged().nodes()[node as usize];
 
     let column = match data.op {
@@ -224,7 +235,10 @@ fn column(layout: &Layout, placed: &Placed, node: u32) -> Result<Key> {
         _ => super::column(layout, placed, node),
     };
 
-    column
-        .map(Key::Column)
-        .ok_or_else(|| Error::from(Fault::Unplaced("bus")).at(data.span))
+    let column = column.ok_or_else(|| Error::from(Fault::Unplaced("bus")).at(data.span))?;
+
+    Ok(match data.ty {
+        Scalar::Field(Tower::B256) => (Key::Column(column), Some(Key::Column(column + 1))),
+        _ => (Key::Column(column), None),
+    })
 }

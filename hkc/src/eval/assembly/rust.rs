@@ -17,7 +17,7 @@ use crate::eval::types::{self, StructType, Type};
 use crate::eval::value::{Repr, Value};
 use crate::project::KEYWORDS;
 use crate::rt::ast;
-use crate::rt::field::Tower;
+use crate::rt::field::{Limbs, Tower};
 use crate::rt::kernel::{Gate, Index, Kernel, Lowering};
 use crate::rt::plan::{self, Plan};
 use crate::rt::shape::{Pack, Settled, Shape, range};
@@ -27,7 +27,14 @@ use super::{Assembly, Pin, column_type};
 
 /// Fields of the binary tower in degree order, the
 /// order signatures import hekate-math's blocks in.
-const TOWERS: [Tower; 5] = [Tower::B8, Tower::B16, Tower::B32, Tower::B64, Tower::B128];
+const TOWERS: [Tower; 6] = [
+    Tower::B8,
+    Tower::B16,
+    Tower::B32,
+    Tower::B64,
+    Tower::B128,
+    Tower::B256,
+];
 
 /// Most arguments clippy's `too_many_arguments` takes by default, past
 /// which `witness()` and `instance()` carry its `allow`: their arguments
@@ -246,7 +253,7 @@ impl<'a> Rust<'a> {
         list(w, "consts", &plan.consts, |w, constant| {
             write!(
                 w,
-                "plan::Const {{ value: {}, width: {}, field: ",
+                "plan::Const {{ value: {:?}, width: {}, field: ",
                 constant.value, constant.width
             )?;
             tower_literal(w, uses, constant.field)?;
@@ -371,7 +378,7 @@ impl<'a> Rust<'a> {
             "/// Builds the circuit program whose id `heka.lock` pins for this instance.\n\
              pub fn program<F>() -> errors::Result<CircuitProgram<F>>\n\
              where\n\
-             F: TowerField + HardwareField + TraceCompatibleField + PackableField + 'static,\n\
+             F: TowerField + HardwareField + TraceCompatibleField + PackableField + From<Block256> + 'static,\n\
              <F as PackableField>::Packed: Copy + Send + Sync,\n\
              {\n",
         )?;
@@ -525,13 +532,13 @@ impl<'a> Rust<'a> {
                 w,
                 "fn table_{table}<F>() -> errors::Result<Circuit<F>>\n\
                  where\n\
-                 F: TowerField + HardwareField + TraceCompatibleField + PackableField + 'static,\n\
+                 F: TowerField + HardwareField + TraceCompatibleField + PackableField + From<Block256> + 'static,\n\
                  <F as PackableField>::Packed: Copy + Send + Sync,\n\
                  {{"
             )?,
             false => writeln!(
                 w,
-                "fn table_{table}<F: TowerField + HardwareField>() -> errors::Result<Circuit<F>> {{"
+                "fn table_{table}<F: TowerField + HardwareField + From<Block256>>() -> errors::Result<Circuit<F>> {{"
             )?,
         }
 
@@ -655,11 +662,12 @@ impl<'a> Rust<'a> {
         let get = |at: u32| values.store.get(pin.ty.pack(), at);
 
         match pin.shape {
-            Settled::Constant(0) => w.write_str("FixedShape::Sparse(Vec::new())"),
-            Settled::Constant(value) => write!(
-                w,
-                "FixedShape::Periodic {{ period: 1, values: vec![F::from({value}u128)] }}"
-            ),
+            Settled::Constant([0, 0]) => w.write_str("FixedShape::Sparse(Vec::new())"),
+            Settled::Constant(value) => {
+                w.write_str("FixedShape::Periodic { period: 1, values: vec![")?;
+                element(w, value)?;
+                w.write_str("] }")
+            }
             Settled::Shaped(Shape::Cadence {
                 stride,
                 count,
@@ -673,7 +681,8 @@ impl<'a> Rust<'a> {
                 )?;
 
                 for value in at.0..at.0 + at.1 {
-                    write!(w, "F::from({}u128), ", get(value))?;
+                    element(w, get(value))?;
+                    w.write_str(", ")?;
                 }
 
                 w.write_str("] }")
@@ -687,9 +696,10 @@ impl<'a> Rust<'a> {
                     write!(
                         w,
                         "CadenceSegment {{ stride: 1, count: {count}, origin: {origin}, \
-                         values: vec![F::from({}u128)] }}, ",
-                        get(value)
+                         values: vec!["
                     )?;
+                    element(w, get(value))?;
+                    w.write_str("] }, ")?;
                 }
 
                 w.write_str("])")
@@ -698,7 +708,9 @@ impl<'a> Rust<'a> {
                 w.write_str("FixedShape::Sparse(vec![")?;
 
                 for (&row, value) in values.rows[range(rows)].iter().zip(at.0..) {
-                    write!(w, "({row}, F::from({}u128)), ", get(value))?;
+                    write!(w, "({row}, ")?;
+                    element(w, get(value))?;
+                    w.write_str("), ")?;
                 }
 
                 w.write_str("])")
@@ -707,7 +719,8 @@ impl<'a> Rust<'a> {
                 w.write_str("FixedShape::Dense(vec![")?;
 
                 for value in at.0..at.0 + at.1 {
-                    write!(w, "F::from({}u128), ", get(value))?;
+                    element(w, get(value))?;
+                    w.write_str(", ")?;
                 }
 
                 w.write_str("])")
@@ -756,11 +769,19 @@ impl<'a> Rust<'a> {
                 }
             }
             (Repr::Type(Type::Field(tower)), Repr::Field(field)) if field.tower() == *tower => {
-                if !blocks.contains(tower) {
-                    blocks.push(*tower);
+                let halves = (*tower == Tower::B256).then_some(Tower::B128);
+                for used in [Some(*tower), halves].into_iter().flatten() {
+                    if !blocks.contains(&used) {
+                        blocks.push(used);
+                    }
                 }
 
-                write!(w, "{}({})", block(*tower), field.coordinates()).ok()
+                match field.coordinates() {
+                    [low, high] if *tower == Tower::B256 => {
+                        write!(w, "Block256::new(Block128({low}), Block128({high}))").ok()
+                    }
+                    [low, _] => write!(w, "{}({low})", block(*tower)).ok(),
+                }
             }
             (Repr::Type(Type::Struct(data)), Repr::Record(record))
                 if Rc::ptr_eq(record.ty(), data) =>
@@ -866,12 +887,12 @@ impl<'a> Rust<'a> {
         f.write_str("use hekate_math::{")?;
 
         for (&tower, &used) in TOWERS.iter().zip(&uses.blocks) {
-            if used {
+            if used && tower != Tower::B256 {
                 write!(f, "{}, ", block(tower))?;
             }
         }
 
-        f.write_str("HardwareField, PackableField, TowerField};\n")?;
+        f.write_str("Block256, HardwareField, PackableField, TowerField};\n")?;
 
         if uses.chiplets {
             f.write_str("use hekate_program::chiplet::ChipletDef;\n")?;
@@ -987,7 +1008,7 @@ struct Struct<'a> {
 /// Imports the printed body needs beyond those every file takes.
 #[derive(Default)]
 struct Uses {
-    blocks: [bool; 5],
+    blocks: [bool; 6],
     chiplets: bool,
     buses: bool,
     fixed: bool,
@@ -1245,7 +1266,7 @@ fn constraints(w: &mut String, table: usize, constraints: &ast::Constraints<'_>)
         write!(w, "{term}")
     })?;
     list(w, "values", &constraints.values, |w, value| {
-        write!(w, "{value}")
+        write!(w, "{value:?}")
     })?;
     list(w, "roots", &constraints.roots, |w, root| {
         write!(w, "{root:?}")
@@ -1270,9 +1291,16 @@ fn leaf_value(w: &mut String, leaf: Leaf, place: &str, sink: Sink) -> fmt::Resul
     let value = match leaf {
         Leaf::Bit | Leaf::Word(8 | 16 | 32 | 64) => format!("u128::from({place})"),
         Leaf::Word(width) => format!("fill::word(u128::from({place}), {width})?"),
+        Leaf::Field(Tower::B256) => {
+            let receiver = place.strip_prefix('*').unwrap_or(place);
+            return match sink {
+                Sink::Tape => writeln!(w, "leaves.extend({receiver}.to_hardware().into_raw().0);"),
+                Sink::Pushed => writeln!(w, "publics.extend({receiver}.0.map(F::from));"),
+                Sink::Listed => write!(w, "F::from({receiver}.0[0]), F::from({receiver}.0[1]), "),
+            };
+        }
         Leaf::Field(tower) => {
             let receiver = place.strip_prefix('*').unwrap_or(place);
-
             let coordinates = match sink {
                 Sink::Tape => format!("{receiver}.to_hardware().into_raw().0"),
                 Sink::Pushed | Sink::Listed => format!("{receiver}.0"),
@@ -1338,7 +1366,7 @@ fn values_literal(w: &mut String, name: &str, values: &plan::Values<'_>) -> fmt:
 
     let mut word = 0u64;
     for at in 0..bits {
-        word |= (store.get(Pack::Bit, at) as u64) << (at % 64);
+        word |= (store.get(Pack::Bit, at)[0] as u64) << (at % 64);
 
         if at % 64 == 63 || at + 1 == bits {
             write!(w, "{word}, ")?;
@@ -1350,13 +1378,19 @@ fn values_literal(w: &mut String, name: &str, values: &plan::Values<'_>) -> fmt:
     write!(w, "], {bits}, &[")?;
 
     for at in 0..store.len(Pack::Word) {
-        write!(w, "{}, ", store.get(Pack::Word, at))?;
+        write!(w, "{}, ", store.get(Pack::Word, at)[0])?;
     }
 
     w.write_str("], &[")?;
 
     for at in 0..store.len(Pack::Field(Tower::B8)) {
-        write!(w, "{}, ", store.get(Pack::Field(Tower::B8), at))?;
+        write!(w, "{}, ", store.get(Pack::Field(Tower::B8), at)[0])?;
+    }
+
+    w.write_str("], &[")?;
+
+    for at in 0..store.len(Pack::Field(Tower::B256)) {
+        write!(w, "{:?}, ", store.get(Pack::Field(Tower::B256), at))?;
     }
 
     w.write_str("]), runs: Cow::Borrowed(&[")?;
@@ -1456,7 +1490,11 @@ fn kernel_literal(w: &mut String, uses: &mut Uses, kernel: Kernel) -> fmt::Resul
             index_literal(w, uses, index)?;
             w.write_str(")")?
         }
-        Lowering::Widen { to } => write!(w, "kernel::Lowering::Widen {{ to: {to} }}")?,
+        Lowering::Widen { to, into } => {
+            write!(w, "kernel::Lowering::Widen {{ to: {to}, into: ")?;
+            tower_literal(w, uses, into)?;
+            w.write_str(" }")?
+        }
         Lowering::Select => w.write_str("kernel::Lowering::Select")?,
         Lowering::FieldAdd => w.write_str("kernel::Lowering::FieldAdd")?,
         Lowering::FieldMul => w.write_str("kernel::Lowering::FieldMul")?,
@@ -1500,6 +1538,13 @@ fn tower_literal(w: &mut String, uses: &mut Uses, tower: Option<Tower>) -> fmt::
     write!(w, "Some(field::Tower::{})", variant(tower))
 }
 
+fn element(w: &mut String, [low, high]: Limbs) -> fmt::Result {
+    match high {
+        0 => write!(w, "F::from({low}u128)"),
+        _ => write!(w, "F::from(Block256([{low}, {high}]))"),
+    }
+}
+
 fn pack_literal(w: &mut String, uses: &mut Uses, pack: Pack) -> fmt::Result {
     match pack {
         Pack::Bit => w.write_str("shape::Pack::Bit"),
@@ -1514,7 +1559,7 @@ fn pack_literal(w: &mut String, uses: &mut Uses, pack: Pack) -> fmt::Result {
 
 fn settled_literal(w: &mut String, settled: Settled) -> fmt::Result {
     match settled {
-        Settled::Constant(value) => write!(w, "shape::Settled::Constant({value})"),
+        Settled::Constant(value) => write!(w, "shape::Settled::Constant({value:?})"),
         Settled::Shaped(shape) => {
             w.write_str("shape::Settled::Shaped(")?;
             shape_literal(w, shape)?;
@@ -1596,6 +1641,7 @@ fn variant(tower: Tower) -> &'static str {
         Tower::B32 => "B32",
         Tower::B64 => "B64",
         Tower::B128 => "B128",
+        Tower::B256 => "B256",
     }
 }
 
@@ -1606,6 +1652,7 @@ fn block(tower: Tower) -> &'static str {
         Tower::B32 => "Block32",
         Tower::B64 => "Block64",
         Tower::B128 => "Block128",
+        Tower::B256 => "Block256",
     }
 }
 

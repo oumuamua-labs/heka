@@ -23,7 +23,7 @@ use std::{iter, slice};
 
 use hekate_core::errors;
 use hekate_core::trace::{ColumnType, TraceCompatibleField};
-use hekate_math::{Block128, HardwareField, PackableField, TowerField};
+use hekate_math::{Block256, HardwareField, PackableField, TowerField};
 use hekate_program::chiplet::ChipletDef;
 use hekate_program::circuit::{Circuit, CircuitProgram, Col, Packed, PhysRange};
 use hekate_program::constraint::builder::ConstraintSystem;
@@ -44,6 +44,7 @@ use super::term::{Arg, Op, Scalar, Seed, SeedKind, TermId};
 use super::value::{Field, Value};
 use crate::diag::Diagnostic;
 use crate::rt::ast;
+use crate::rt::field::{self, Limbs, Tower};
 use crate::rt::plan::{Cells, Columns, Place};
 use crate::rt::shape::{Settled, Shape, Store, range};
 use crate::source::{SourceMap, Span};
@@ -105,7 +106,12 @@ impl Assembly {
         interp: &Interpreter,
     ) -> core::result::Result<CircuitProgram<F>, Diagnostic>
     where
-        F: TowerField + HardwareField + TraceCompatibleField + PackableField + 'static,
+        F: TowerField
+            + HardwareField
+            + TraceCompatibleField
+            + PackableField
+            + From<Block256>
+            + 'static,
         <F as PackableField>::Packed: Copy + Send + Sync,
     {
         let refused = |table, error| fault::diagnostic(interp, self.refused(table, None, error));
@@ -171,7 +177,12 @@ impl Assembly {
     /// mounted in table order, each refusal beside its own table.
     fn hosting<F>(&self, table: usize) -> core::result::Result<Circuit<F>, (usize, errors::Error)>
     where
-        F: TowerField + HardwareField + TraceCompatibleField + PackableField + 'static,
+        F: TowerField
+            + HardwareField
+            + TraceCompatibleField
+            + PackableField
+            + From<Block256>
+            + 'static,
         <F as PackableField>::Packed: Copy + Send + Sync,
     {
         let mut circuit = self.circuit::<F>(table).map_err(|error| (table, error))?;
@@ -266,7 +277,7 @@ impl Assembly {
     }
 
     fn check(&mut self, table: usize) -> Result<()> {
-        let cs = ConstraintSystem::<Block128>::new();
+        let cs = ConstraintSystem::<Block256>::new();
 
         let mut written = Vec::new();
         roots::write(self, table, &mut Build::new(&cs), &mut written)?;
@@ -356,7 +367,10 @@ impl Assembly {
         Ok((circuit, cols))
     }
 
-    fn circuit<F: TowerField + HardwareField>(&self, table: usize) -> errors::Result<Circuit<F>> {
+    fn circuit<F: TowerField + HardwareField + From<Block256>>(
+        &self,
+        table: usize,
+    ) -> errors::Result<Circuit<F>> {
         let sheet = &self.sheets[table];
 
         let (mut circuit, cols) = self.columns::<F>(table)?;
@@ -397,7 +411,7 @@ impl Assembly {
         let refused = |span, error| self.refused(table, span, error);
 
         let (circuit, cols) = self
-            .columns::<Block128>(table)
+            .columns::<Block256>(table)
             .map_err(|error| refused(None, error))?;
 
         let program = circuit.compile().map_err(|error| refused(None, error))?;
@@ -408,7 +422,7 @@ impl Assembly {
         let vars = Some(rows.trailing_zeros() as usize);
 
         let pins = &self.pins.shapes[range(sheet.pins)];
-        let fixed: Vec<FixedColumn<Block128>> = pins
+        let fixed: Vec<FixedColumn<Block256>> = pins
             .iter()
             .map(|&pin| FixedColumn {
                 col_idx: cols[pin.column as usize].index(),
@@ -481,17 +495,17 @@ impl Assembly {
         }
     }
 
-    fn shape<F: TowerField>(&self, pin: Pin) -> FixedShape<F> {
+    fn shape<F: TowerField + From<Block256>>(&self, pin: Pin) -> FixedShape<F> {
         let Values { store, runs, rows } = &self.pins.values;
 
-        let get = |at: u32| F::from(store.get(pin.ty.pack(), at));
+        let get = |at: u32| F::from(Block256(store.get(pin.ty.pack(), at)));
         let many = |(start, count): (u32, u32)| (start..start + count).map(get).collect();
 
         match pin.shape {
-            Settled::Constant(0) => FixedShape::Sparse(Vec::new()),
+            Settled::Constant([0, 0]) => FixedShape::Sparse(Vec::new()),
             Settled::Constant(value) => FixedShape::Periodic {
                 period: 1,
-                values: vec![F::from(value)],
+                values: vec![F::from(Block256(value))],
             },
             Settled::Shaped(Shape::Cadence {
                 stride,
@@ -804,17 +818,21 @@ fn replay(layout: &Layout, table: usize, placed: &mut Placed) -> Result<()> {
     for (expansion, holders) in layout.entries(table) {
         match expansion {
             Expansion::PassThrough { count, storage } => {
-                for (offset, &holder) in holders.iter().enumerate() {
-                    placed.whole(holder, virtuals + offset as u32);
-                }
+                let mut offset = 0;
+                for &holder in holders {
+                    let columns = holder.columns(staged);
 
-                placed.places.extend((0..count).map(|offset| {
-                    let column = physical + offset;
-                    match holders.get(offset as usize) {
-                        Some(&holder) if flat(staged, holder) => Place::Flat(column),
-                        _ => Place::Whole(column),
-                    }
-                }));
+                    placed.whole(holder, virtuals + offset);
+                    placed.places.extend((0..columns).map(|k| {
+                        let column = physical + offset + k;
+                        match flat(staged, holder) {
+                            true => Place::Flat(column),
+                            false => Place::Whole(column),
+                        }
+                    }));
+
+                    offset += columns;
+                }
 
                 placed
                     .types
@@ -933,21 +951,24 @@ fn fix(
         let span = Some(staged.loops()[column.owner as usize].span);
 
         if let Some(word) = fixed.word {
-            let value = |iteration| tower(ty, raw(iteration));
+            let half = whole_type(ty);
+            for limb in 0..ty.limbs() {
+                let value = |iteration| [tower(ty, raw(iteration))[limb as usize], 0];
 
-            let shape = grid.fixed(owner, ty, value, &mut pins.values)?;
-            pins.shapes.push(Pin {
-                column: word,
-                ty,
-                shape,
-                span,
-            });
+                let shape = grid.fixed(owner, half, value, &mut pins.values)?;
+                pins.shapes.push(Pin {
+                    column: word + limb,
+                    ty: half,
+                    shape,
+                    span,
+                });
+            }
         }
 
         if fixed.word.is_none() || placed.apart[at] {
             let (first, count) = fixed.bits;
             for k in 0..count {
-                let bit = |iteration| (tower(ty, raw(iteration)) >> k) & 1;
+                let bit = |iteration| [field::bits(tower(ty, raw(iteration)), k, 1), 0];
 
                 let shape = grid.fixed(owner, Scalar::Word(1), bit, &mut pins.values)?;
                 pins.shapes.push(Pin {
@@ -966,7 +987,7 @@ fn fix(
         }
 
         for (k, &value) in layout.one_hot(at as u32).iter().enumerate() {
-            let marks = |iteration| u128::from(raw(iteration) == value);
+            let marks = |iteration| [u128::from(raw(iteration) == value), 0];
 
             let shape = grid.fixed(owner, Scalar::Word(1), marks, &mut pins.values)?;
             pins.shapes.push(Pin {
@@ -984,7 +1005,7 @@ fn fix(
         let (first, period) = (placed.clocks[owner].0, looped.trip + 1);
 
         for (k, &offset) in offsets[range(spans[owner])].iter().enumerate() {
-            let marks = |iteration: u32| u128::from(iteration % period == offset);
+            let marks = |iteration: u32| [u128::from(iteration % period == offset), 0];
 
             let shape = grid.fixed(owner as u32, Scalar::Word(1), marks, &mut pins.values)?;
             pins.shapes.push(Pin {
@@ -1000,7 +1021,7 @@ fn fix(
         pins.shapes.extend((first..first + count).map(|column| Pin {
             column,
             ty: Scalar::Word(1),
-            shape: Settled::Constant(0),
+            shape: Settled::Constant([0, 0]),
             span: None,
         }));
     }
@@ -1028,21 +1049,22 @@ fn bound(layout: &Layout, table: usize, grid: &Grid, placed: &Placed, pins: &mut
 
             let value = staged.consts()[start as usize].coordinates();
             let columns = placed.values[state.node as usize];
-            let span = staged.nodes()[state.node as usize].span;
+            let node = &staged.nodes()[state.node as usize];
+            let span = node.span;
 
             match columns.word {
-                Some(column) => pins.bounds.push(Bound {
-                    column,
+                Some(column) => pins.bounds.extend((0..node.ty.limbs()).map(|limb| Bound {
+                    column: column + limb,
                     row,
-                    value,
+                    value: value[limb as usize],
                     span,
-                }),
+                })),
                 None => {
                     let (first, count) = columns.bits;
                     pins.bounds.extend((0..count).map(|k| Bound {
                         column: first + k,
                         row,
-                        value: (value >> k) & 1,
+                        value: field::bits(value, k, 1),
                         span,
                     }));
                 }
@@ -1073,8 +1095,11 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
 
         let unplaced = || Error::from(Fault::Unplaced("^:public")).at(node.span);
 
-        pins.slots.push(slot.ok_or_else(unplaced)?);
-        pins.sites.push(node.seed.span);
+        let (column, row) = slot.ok_or_else(unplaced)?;
+        for limb in 0..node.ty.limbs() {
+            pins.slots.push((column + limb, row));
+            pins.sites.push(node.seed.span);
+        }
     }
 
     let mut refused = None;
@@ -1101,8 +1126,10 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
 
             match (column(layout, placed, leaf), ready) {
                 (Some(column), Some(ready)) => {
-                    pins.slots.push((column, base + ready));
-                    pins.sites.push(effect.span);
+                    for limb in 0..staged.nodes()[leaf as usize].ty.limbs() {
+                        pins.slots.push((column + limb, base + ready));
+                        pins.sites.push(effect.span);
+                    }
                 }
                 (None, _) => refused = refused.or(Some((Fault::Unplaced("publish"), effect.span))),
                 (_, None) => refused = refused.or(Some((Fault::Unready("publish"), effect.span))),
@@ -1239,10 +1266,18 @@ fn intern(text: String) -> &'static str {
 
 /// Converts fixed value `raw` of type `ty`, which the staged
 /// store keeps flat for field elements, to tower coordinates.
-fn tower(ty: Scalar, raw: u128) -> u128 {
+fn tower(ty: Scalar, raw: Limbs) -> Limbs {
     match ty {
         Scalar::Field(tower) => Field::from_flat(tower, raw).coordinates(),
         _ => raw,
+    }
+}
+
+/// Gives the type each whole column of `ty` holds, `gf128` for each half of `gf256`.
+fn whole_type(ty: Scalar) -> Scalar {
+    match ty {
+        Scalar::Field(Tower::B256) => Scalar::Field(Tower::B128),
+        _ => ty,
     }
 }
 

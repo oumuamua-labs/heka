@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use crate::eval::Interpreter;
 use crate::eval::types::{self, Type};
 use crate::eval::value::{Repr, Value};
+use crate::rt::field::Tower;
 
 use super::Assembly;
 
@@ -70,6 +71,11 @@ fn source(
 ) -> Option<()> {
     match &ty.0 {
         Repr::Type(Type::Uint(width)) => write!(w, "{}", leaf(u32::from(*width), fill, state)).ok(),
+        Repr::Type(Type::Field(Tower::B256)) => {
+            let (low, high) = (leaf(128, fill, state), leaf(128, fill, state));
+
+            write!(w, "(as gf256 [(as gf128 {low}) (as gf128 {high})])").ok()
+        }
         Repr::Type(Type::Field(tower)) => write!(w, "{}", leaf(tower.bits(), fill, state)).ok(),
         Repr::Type(Type::Struct(data)) => {
             w.push('{');

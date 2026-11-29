@@ -7,6 +7,7 @@ use std::fmt;
 use crate::eval::Interpreter;
 use crate::eval::layout::{Expansion, Holder};
 use crate::eval::term::{Op, Scalar};
+use crate::rt::field::Tower;
 use crate::rt::shape::range;
 
 use super::Assembly;
@@ -57,20 +58,37 @@ impl Report<'_> {
         }
     }
 
-    fn column(&self, f: &mut fmt::Formatter<'_>, node: Option<u32>, column: u32) -> fmt::Result {
-        match node {
-            Some(node) => self.value(f, node),
+    fn column(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        held: Option<(u32, bool)>,
+        column: u32,
+    ) -> fmt::Result {
+        match held {
+            Some((node, false)) => self.value(f, node),
+            Some((node, true)) => {
+                self.value(f, node)?;
+                f.write_str(" high")
+            }
             None => write!(f, "column {column}"),
         }
     }
 
-    fn word(&self, table: usize, column: u32) -> Option<u32> {
+    fn word(&self, table: usize, column: u32) -> Option<(u32, bool)> {
         let assembly = self.assembly;
-        let nodes = assembly.layout.schedule().staged().tables()[table].nodes;
+        let staged = assembly.layout.schedule().staged();
+        let nodes = staged.tables()[table].nodes;
 
-        range(nodes)
-            .find(|&node| assembly.placed.values[node].word == Some(column))
-            .map(|node| node as u32)
+        range(nodes).find_map(|node| {
+            let word = assembly.placed.values[node].word?;
+            let wide = staged.nodes()[node].ty == Scalar::Field(Tower::B256);
+
+            match column.checked_sub(word) {
+                Some(0) => Some((node as u32, false)),
+                Some(1) if wide => Some((node as u32, true)),
+                _ => None,
+            }
+        })
     }
 }
 
@@ -143,7 +161,7 @@ impl fmt::Display for Report<'_> {
                 self.column(f, node, bound.column)?;
                 write!(f, "@{} = ", bound.row)?;
 
-                match node.map(|node| staged.nodes()[node as usize].ty) {
+                match node.map(|(node, _)| staged.nodes()[node as usize].ty) {
                     Some(Scalar::Field(_)) => write!(f, "{:#x}", bound.value)?,
                     _ => write!(f, "{}", bound.value)?,
                 }

@@ -9,6 +9,7 @@ use crate::eval::schedule::{Height, Schedule};
 use crate::eval::stage::shape::Encoder;
 use crate::eval::stage::{Rows, Staged, Table};
 use crate::eval::term::Scalar;
+use crate::rt::field::Limbs;
 use crate::rt::shape::{Settled, range};
 
 use super::Values;
@@ -111,7 +112,7 @@ impl Grid {
         let mut fill = Fill::new(Scalar::Word(1), height);
         for at in 0..blocks {
             for &(from, to) in spans {
-                fill.put(at * block + from, at * block + to, 1)?;
+                fill.put(at * block + from, at * block + to, [1, 0])?;
             }
         }
 
@@ -124,7 +125,7 @@ impl Grid {
         &self,
         owner: u32,
         ty: Scalar,
-        map: impl Fn(u32) -> u128,
+        map: impl Fn(u32) -> Limbs,
         values: &mut Values,
     ) -> Result<Settled> {
         let Height {
@@ -269,18 +270,20 @@ impl Fill {
         }
     }
 
-    fn put(&mut self, from: u32, to: u32, value: u128) -> Result<()> {
+    fn put(&mut self, from: u32, to: u32, value: Limbs) -> Result<()> {
         if from < self.row || to >= self.height {
             return Err(Fault::Rows.into());
         }
 
         while self.row < from {
-            self.encoder.push(0);
+            self.encoder.push([0, 0]);
+
             self.row += 1;
         }
 
         while self.row <= to {
             self.encoder.push(value);
+
             self.row += 1;
         }
 
@@ -289,7 +292,8 @@ impl Fill {
 
     fn settle(mut self, counted: bool, values: &mut Values) -> Settled {
         while self.row < self.height {
-            self.encoder.push(0);
+            self.encoder.push([0, 0]);
+
             self.row += 1;
         }
 
@@ -306,7 +310,7 @@ impl Fill {
 pub(in crate::eval) fn marks(staged: &Staged, rows: Rows, row: u32) -> bool {
     match rows {
         Rows::Every => true,
-        Rows::Marked(column) => staged.value(column, row) != 0,
+        Rows::Marked(column) => staged.value(column, row) != [0, 0],
         Rows::Never => false,
     }
 }

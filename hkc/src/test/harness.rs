@@ -189,7 +189,12 @@ pub(super) fn file(hasher: &str, blocks: &[Tower], refused: bool, tests: &str) -
          use hekate_math::{",
     );
 
-    let mut widths: Vec<u32> = blocks.iter().map(|tower| tower.bits()).collect();
+    let mut widths: Vec<u32> = blocks
+        .iter()
+        .filter(|&&tower| tower != Tower::B256)
+        .map(|tower| tower.bits())
+        .collect();
+
     widths.sort_unstable();
 
     for width in widths {
