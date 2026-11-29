@@ -5,7 +5,7 @@
 mod terms;
 
 use hekate_core::trace::ColumnType;
-use hekate_math::Block128;
+use hekate_math::Block256;
 use hekate_program::Air;
 use hekate_program::expander::VirtualExpander;
 use hkc::eval::layout::{Expansion, Storage};
@@ -16,6 +16,7 @@ use terms::measure;
 
 const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
 const FIB: &str = include_str!("programs/app/fib.hk");
+const GF256: &str = include_str!("programs/app/gf256.hk");
 const ITYPE: &str = include_str!("programs/lib/itype.hk");
 const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const MATRIX: &str = include_str!("programs/app/matrix.hk");
@@ -140,7 +141,7 @@ impl Session {
             .assemble(&self.sources, name, &statics)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
-        let program = assembly.build::<Block128>(&self.interp).unwrap();
+        let program = assembly.build::<Block256>(&self.interp).unwrap();
 
         measure(&program.constraint_ast())
             .iter()
@@ -243,13 +244,15 @@ fn every_corpus_layout_builds_in_hekate_expander() {
         ("test.hk", HASH),
     ]);
     let mut fib = Session::new(&[("fib.hk", FIB)]);
+    let mut horner = Session::new(&[("gf256.hk", GF256)]);
 
-    let corpus: [(&mut Session, &str, &[&str], usize); 5] = [
+    let corpus: [(&mut Session, &str, &[&str], usize); 6] = [
         (&mut fib, "app.fib/fib", &["10"], 1),
         (&mut root, "app.root/root", &["2"], 2),
         (&mut compress, "app.b3/compress", &[], 2),
         (&mut permute, "app.keccak/f", &[], 2),
         (&mut hash, "app.sponge/hash", &[], 2),
+        (&mut horner, "app.gf256/horner", &[], 1),
     ];
 
     for (session, name, statics, tables) in corpus {
@@ -303,6 +306,33 @@ fn gf128_read_through_bits_takes_two_b64_words() {
 
     assert!(
         text.contains("[:expand-bits 2 b64 [0 gf128 :bits]]\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn gf256_read_through_bits_takes_four_b64_words() {
+    let text = laid_out(
+        "(defcircuit c [^:secret ^gf256 x] (publish (bit x 200)))",
+        "c",
+    );
+
+    assert!(
+        text.contains("[:expand-bits 4 b64 [0 gf256 :bits]]\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn gf256_read_whole_takes_two_b128_columns() {
+    let text = laid_out(
+        "(defcircuit c [^:secret ^gf256 x ^:secret ^gf256 y] (publish (* x y)))",
+        "c",
+    );
+
+    // Two halves each for `x`, `y` and their published product
+    assert!(
+        text.contains("[:pass-through 6 b128 [0 gf256 :word] [1 gf256 :word] [2 gf256 :word]]\n"),
         "{text}"
     );
 }
