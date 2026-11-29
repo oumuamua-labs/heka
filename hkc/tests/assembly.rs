@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use hekate_math::Block128;
+use hekate_math::{Block128, Block256};
 use hekate_program::Air;
 use hekate_program::constraint::{ConstraintExpr, ExprId};
 use hkc::eval::assembly::Assembly;
@@ -104,7 +104,7 @@ fn fib_builds() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
     let assembly = session.assemble("app.fib/fib", &["10"]).unwrap();
-    let program = assembly.build::<Block128>(&session.interp).unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
 
     assert_eq!(program.num_columns(), 99);
     assert_eq!(program.constraint_ast().roots.len(), 34);
@@ -570,7 +570,7 @@ fn dead_nodes_pruned() {
 
     for (name, statics) in [("app.fib/fib", &["10"][..]), ("twiddle/c", &[])] {
         let assembly = session.assemble(name, statics).unwrap();
-        let program = assembly.build::<Block128>(&session.interp).unwrap();
+        let program = assembly.build::<Block256>(&session.interp).unwrap();
         let ast = program.constraint_ast();
 
         let mut seen = vec![false; ast.arena.len()];
@@ -677,12 +677,12 @@ fn rider_zeros_dropped() {
     )]);
 
     let assembly = session.assemble("c", &[]).unwrap();
-    let program = assembly.build::<Block128>(&session.interp).unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
     let ast = program.constraint_ast();
 
     // The exit arm's constant shares its loop's clock with the middle arm's
     // and holds zero on that arm's rows 1 and 2, which its word leaves out.
-    let zero = Block128::from(0u128);
+    let zero = Block256::from(0u128);
     let zeros = (0..ast.arena.len() as u32)
         .filter(|&at| {
             matches!(ast.arena.get(ExprId(at)), ConstraintExpr::Scale(coeff, _) if *coeff == zero)
@@ -690,4 +690,67 @@ fn rider_zeros_dropped() {
         .count();
 
     assert_eq!(zeros, 0);
+}
+
+#[test]
+fn gf256_constant_whole() {
+    let mut session = Session::new(&[(
+        "wide.hk",
+        "(ns wide)\n\
+         (defcircuit c [^:secret ^gf256 x]\n\
+           (publish (* x (as gf256 [(as gf128 3) (as gf128 5)]))))",
+    )]);
+
+    let assembly = session.assemble("wide/c", &[]).unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+    let ast = program.constraint_ast();
+
+    let constant = Block256::new(Block128(3), Block128(5));
+    let whole = (0..ast.arena.len() as u32).any(|at| match ast.arena.get(ExprId(at)) {
+        ConstraintExpr::Const(value) | ConstraintExpr::Scale(value, _) => *value == constant,
+        _ => false,
+    });
+
+    assert!(whole);
+
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+    let values = rust
+        .lines()
+        .find(|line| line.starts_with("values: Cow::Borrowed(&["))
+        .unwrap();
+
+    assert!(values.contains("[3, 5], "), "{values}");
+}
+
+#[test]
+fn gf256_leaves_print() {
+    let mut session = Session::new(&[(
+        "wide.hk",
+        "(ns wide)\n\
+         (defcircuit c [^:secret ^gf256 x ^:public ^gf256 z] (publish (* x z)))",
+    )]);
+
+    let assembly = session.assemble("wide/c", &[]).unwrap();
+    let rust = assembly.rust(&session.interp).unwrap().to_string();
+
+    let printed = [
+        "(z: Block256, published_0: Block256, )",
+        "vec![F::from(z.0[0]), F::from(z.0[1]), \
+         F::from(published_0.0[0]), F::from(published_0.0[1]), ]",
+        "leaves.extend(x.to_hardware().into_raw().0);",
+        "leaves.extend(z.to_hardware().into_raw().0);",
+    ];
+
+    for line in printed {
+        assert!(rust.contains(line), "{line}\n{rust}");
+    }
+
+    let assembled = session.assembled("wide/c", &[]);
+
+    // Columns 0 and 1 hold `x`, 2 and 3 `z`,
+    // 4 and 5 the product, each low half first.
+    assert!(
+        assembled.contains("[:slot 0 2 0]\n[:slot 1 3 0]\n[:slot 2 4 0]\n[:slot 3 5 0]\n"),
+        "{assembled}"
+    );
 }
