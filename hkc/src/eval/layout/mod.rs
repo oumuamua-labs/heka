@@ -14,6 +14,7 @@ use super::schedule::Schedule;
 use super::stage::{Rows, Staged};
 use super::term::Op;
 use super::{Interpreter, VarId};
+use crate::rt::field::Limbs;
 use crate::rt::shape::range;
 use crate::source::Span;
 
@@ -229,7 +230,7 @@ pub(super) struct Selection {
 /// its one-hot family, and the rows of one run each loop's clock marks.
 #[derive(Debug)]
 struct Families {
-    values: Vec<u128>,
+    values: Vec<Limbs>,
     ranges: Vec<(u32, u32)>,
     rides: Vec<bool>,
     offsets: Vec<u32>,
@@ -266,7 +267,7 @@ impl Families {
         count
     }
 
-    fn of(&self, column: u32) -> &[u128] {
+    fn of(&self, column: u32) -> &[Limbs] {
         &self.values[range(self.ranges[column as usize])]
     }
 }
@@ -317,7 +318,7 @@ pub(super) enum Holder {
     /// fixed column riding the clock holds nonzero value.
     Clock { owner: u32, count: u32 },
 
-    /// Whole column of narrow word `node`, defined as the packing of its bits.
+    /// Whole column of `node`, two for `gf256`, defined as the packing of its bits.
     Packed { node: u32 },
 
     /// Bits of witness arena or column past its values, held at zero by one root.
@@ -325,6 +326,25 @@ pub(super) enum Holder {
 
     /// Bits of fixed arena or fixed word that no value uses, fixed at zero.
     Zero { count: u32 },
+}
+
+impl Holder {
+    /// Counts the columns it takes in pass-through entry,
+    /// low half first for each `gf256` value it holds.
+    pub(super) fn columns(self, staged: &Staged) -> u32 {
+        match self {
+            Self::Value { node, .. } | Self::Packed { node } => {
+                staged.nodes()[node as usize].ty.limbs()
+            }
+            Self::Column { column } => staged.columns()[column as usize].ty.limbs(),
+            Self::Cells { count, .. } => count,
+            Self::Gate { .. }
+            | Self::OneHot { .. }
+            | Self::Clock { .. }
+            | Self::Tail { .. }
+            | Self::Zero { .. } => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -430,7 +450,7 @@ impl Layout {
 
     /// Lists the value each one-hot bit of fixed column `column` stands
     /// for, one per bit only where layout places it one-hot or clocked.
-    pub(super) fn one_hot(&self, column: u32) -> &[u128] {
+    pub(super) fn one_hot(&self, column: u32) -> &[Limbs] {
         self.families.of(column)
     }
 
@@ -509,8 +529,11 @@ pub(super) fn entry_fault(op: &'static str, refusal: Refusal) -> Fault {
 }
 
 /// Lists the sorted distinct nonzero values of fixed column `column`.
-fn distinct(staged: &Staged, column: u32) -> Vec<u128> {
-    let mut values: Vec<u128> = staged.values(column).filter(|&value| value != 0).collect();
+fn distinct(staged: &Staged, column: u32) -> Vec<Limbs> {
+    let mut values: Vec<Limbs> = staged
+        .values(column)
+        .filter(|&value| value != [0, 0])
+        .collect();
 
     values.sort_unstable();
     values.dedup();

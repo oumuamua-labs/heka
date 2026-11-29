@@ -56,7 +56,9 @@ impl Groups {
             match cell {
                 Cell::Bits(width) => bits += u32::from(width),
                 Cell::Field(tower) => {
-                    self.whole[tower_slot(tower)].push(Holder::Cells { node, count: 1 })
+                    let count = tower.limbs();
+
+                    self.whole[tower_slot(tower)].push(Holder::Cells { node, count })
                 }
             }
         }
@@ -93,10 +95,10 @@ impl Groups {
                     }
                 }
             },
-            Scalar::Field(Tower::B128) if need.bits => {
+            Scalar::Field(tower @ (Tower::B128 | Tower::B256)) if need.bits => {
                 self.expanded[3].push(Item {
                     holder,
-                    columns: 2,
+                    columns: tower.bits() / 64,
                     viewed: false,
                     spare: 0,
                     fixed: false,
@@ -160,7 +162,8 @@ impl Groups {
         };
 
         let count = families.record(staged, column);
-        let cheap = count.div_ceil(ARENA) * Storage::B32.bytes() < WHOLE[slot].bytes();
+        let own = WHOLE[slot].bytes() * ty.limbs();
+        let cheap = count.div_ceil(ARENA) * Storage::B32.bytes() < own;
         let hot = count > 0 && (gathered || (cheap && !whole));
 
         if hot {
@@ -177,7 +180,7 @@ impl Groups {
             4 if need.bits => {
                 self.fixed[3].push(Item {
                     holder,
-                    columns: 2,
+                    columns: width / 64,
                     viewed: false,
                     spare: 0,
                     fixed: true,
@@ -207,7 +210,7 @@ struct Placer {
 }
 
 impl Placer {
-    fn emit(&mut self, mut groups: Groups) -> Plan {
+    fn emit(&mut self, staged: &Staged, mut groups: Groups) -> Plan {
         let first = self.expansions.len();
 
         let mut physical = 0;
@@ -226,7 +229,7 @@ impl Placer {
 
         for (slot, holders) in groups.whole.iter().enumerate() {
             if !holders.is_empty() {
-                let count = holders.len() as u32;
+                let count = holders.iter().map(|holder| holder.columns(staged)).sum();
 
                 self.push(
                     Expansion::PassThrough {
@@ -353,7 +356,7 @@ pub(super) fn place(schedule: Schedule, demand: Demand) -> Layout {
     let mut reads = vec![(Need::default(), false); staged.columns().len()];
     for (at, table) in staged.tables().iter().enumerate() {
         let groups = sort(staged, &demand, at, table, &mut reads, &mut families);
-        let plan = placer.emit(groups);
+        let plan = placer.emit(staged, groups);
 
         placer.plans.push(plan);
     }
@@ -497,7 +500,7 @@ fn clock(
         }
 
         let tags = count.div_ceil(ARENA) * Storage::B32.bytes();
-        let own = WHOLE[slot].bytes();
+        let own = WHOLE[slot].bytes() * fixed.ty.limbs();
 
         alone += tags.min(own);
 
@@ -509,7 +512,7 @@ fn clock(
             riders.iter().any(|&column| {
                 let reads = staged.columns()[column as usize].reads();
 
-                staged.marks(reads, row) && staged.value(column, row) != 0
+                staged.marks(reads, row) && staged.value(column, row) != [0, 0]
             })
         })
         .collect();
@@ -559,6 +562,6 @@ fn tower_slot(tower: Tower) -> usize {
         Tower::B16 => 1,
         Tower::B32 => 2,
         Tower::B64 => 3,
-        Tower::B128 => 4,
+        Tower::B128 | Tower::B256 => 4,
     }
 }
