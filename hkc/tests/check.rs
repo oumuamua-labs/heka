@@ -446,6 +446,29 @@ fn every_rule_rejects_its_program() {
             "test.hk:1:114: error: expected u32, got gf128\n",
         ),
         (
+            "(defcircuit c [^:secret ^gf256 y ^:secret ^bit w ^:secret ^u32 z] \
+             (let [s (if w 1 0)] (publish (+ z s)) (publish (+ y s))))",
+            &[],
+            "test.hk:1:114: error: expected u32, got gf256\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^gf256 y ^:secret ^gf128 x] (publish (+ y x)))",
+            &[],
+            "test.hk:1:62: error: expected witness gf256, got witness gf128\n\
+             test.hk:1:32: note: witness: it reads `y`, secret parameter\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^gf256 y] (publish (< y y)))",
+            &[],
+            "test.hk:1:44: error: `<` takes integers or words, got gf256\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^gf256 y] (publish (as gf128 y)))",
+            &[],
+            "test.hk:1:44: error: gf256 does not fit gf128: take its bits with `slice`, \
+             64 at a time, and join them with `as`\n",
+        ),
+        (
             "(defcircuit c [^:secret ^bit w ^:secret ^u32 z] \
              (let [x (if w 3 5)] (publish (+ z x)) (publish (bit x 200))))",
             &[],
@@ -575,6 +598,10 @@ fn lawful_programs_check_clean() {
         "(defcircuit c [^{:secret true} ^u32 x] (publish x))",
         "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (publish (if w (+% x 1) x)))",
         "(defcircuit c [^:secret ^bit w ^:secret ^gf8 y] (publish (if w (+ y y) y)))",
+        "(defcircuit c [^:secret ^gf256 y ^:secret ^bit w] (publish (+ y (if w 1 0))))",
+        "(defcircuit c [^:secret ^gf256 y ^:secret ^gf128 x] (publish (* y (as gf256 x))))",
+        "(defcircuit c [^:secret ^bit w ^:secret ^gf256 y] (publish (if w (+ y y) y)))",
+        "(defcircuit c [^:secret ^gf256 y] (let [q (inv y)] (assert= (* q y) 1) (publish q)))",
     ]);
 }
 
