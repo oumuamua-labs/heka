@@ -6,7 +6,7 @@ use std::iter;
 
 use hekate_core::config::Config;
 use hekate_core::trace::{ColumnTrace, ColumnType, TraceColumn};
-use hekate_math::{Block8, Block16, Block128, Block256};
+use hekate_math::{Block8, Block16, Block128, Block256, HardwareField};
 use hekate_program::{ProgramInstance, ProgramWitness};
 use hekate_scribble::{
     Mutation, ScribbleConfig, Target, Verdict, assert_all_caught_all_targets, check_single_mutation,
@@ -420,7 +420,7 @@ const WORD_STEP: &str = "(bit-xor (bit-xor a f) (bit-and x f))";
 const FIELD_STEP: &str = "(+ (+ a x) (* x f))";
 
 /// Each value type, read whole and through bits, witness and fixed.
-const TYPES: [(&str, &str, &str, &str); 11] = [
+const TYPES: [(&str, &str, &str, &str); 12] = [
     ("bit", WORD_STEP, "1", "b16"),
     ("(u 7)", WORD_STEP, "100", "b16"),
     ("u8", WORD_STEP, "200", "b16"),
@@ -432,6 +432,83 @@ const TYPES: [(&str, &str, &str, &str); 11] = [
     ("gf32", FIELD_STEP, "4000000001", "b64"),
     ("gf64", FIELD_STEP, "16000000000000000001", ""),
     ("gf128", FIELD_STEP, "36893488147419103233", ""),
+    (
+        "gf256",
+        FIELD_STEP,
+        "[(as gf128 36893488147419103233) (as gf128 3)]",
+        "",
+    ),
+];
+
+/// Each gf256 form, fixed, staged from pieces, loop start, `inv`,
+/// `/`, unasserted `=`, slices and calls, on nonzero high halves.
+const WIDES: [(&str, &[&str]); 8] = [
+    (
+        "(def LO [(as gf128 3) (as gf128 7)])\n\
+         (def HI [(as gf128 5) (as gf128 9)])\n\
+         (defcircuit c [^:secret ^gf256 x]\n\
+           (publish x)\n\
+           (loop [i 0, ^gf256 a x]\n\
+             (if (< i 2) (recur (inc i) (+ a (as gf256 [(nth LO i) (nth HI i)]))) (publish a))))",
+        &["(as gf256 [(as gf128 11) (as gf128 13)])"],
+    ),
+    (
+        "(defcircuit c [^:secret ^gf256 x]\n\
+           (publish x)\n\
+           (loop [i 0, ^gf256 a x]\n\
+             (if (< i 2)\n\
+               (recur (inc i)\n\
+                 (* a (nth [(as gf256 [(as gf128 3) (as gf128 5)]) (as gf256 [(as gf128 7) (as gf128 9)])] i)))\n\
+               (publish a))))",
+        &["(as gf256 [(as gf128 11) (as gf128 13)])"],
+    ),
+    (
+        "(defcircuit c [^:secret ^gf256 x]\n\
+           (publish x)\n\
+           (loop [i 0, ^gf256 a (as gf256 [(as gf128 7) (as gf128 11)])]\n\
+             (if (< i 2) (recur (inc i) (+ (* a x) x)) (publish a))))",
+        &["(as gf256 [(as gf128 3) (as gf128 5)])"],
+    ),
+    (
+        "(defcircuit c [^:secret ^gf256 x] (publish x) (publish (inv x)))",
+        &["(as gf256 [(as gf128 3) (as gf128 5)])"],
+    ),
+    (
+        "(defcircuit c [^:secret ^gf256 x ^:secret ^gf256 y]\n\
+           (publish x) (publish y)\n\
+           (loop [i 0, ^gf256 a x] (if (< i 2) (recur (inc i) (/ a y)) (publish a))))",
+        &[
+            "(as gf256 [(as gf128 3) (as gf128 5)])",
+            "(as gf256 [(as gf128 7) (as gf128 9)])",
+        ],
+    ),
+    (
+        "(defcircuit c [^:secret ^gf256 x ^:secret ^gf256 y ^:secret ^gf256 z]\n\
+           (publish x) (publish y) (publish z) (publish (= x y)) (publish (= x z)))",
+        &[
+            "(as gf256 [(as gf128 3) (as gf128 5)])",
+            "(as gf256 [(as gf128 3) (as gf128 9)])",
+            "(as gf256 [(as gf128 3) (as gf128 5)])",
+        ],
+    ),
+    (
+        "(defcircuit c [^:secret ^gf256 x]\n\
+           (publish x) (publish (bit x 200)) (publish (slice x 100 164)))",
+        &[
+            "(as gf256 [(as gf128 36893488147419103233) (as gf128 340282366920938463463374607431768211455)])",
+        ],
+    ),
+    (
+        "(defn ^:table f [^gf256 x] (+ x (as gf256 [(as gf128 29) (as gf128 43)])))\n\
+         (defcircuit c [^:secret ^gf256 x]\n\
+           (publish x) (publish (f x)) (publish (f (as gf256 [(as gf128 7) (as gf128 11)])))\n\
+           (loop [i 0, ^gf256 a x]\n\
+             (if (< i 2)\n\
+               (recur (inc i)\n\
+                 (+ a (f (nth [(as gf256 [(as gf128 3) (as gf128 5)]) (as gf256 [(as gf128 7) (as gf128 9)])] i))))\n\
+               (publish a))))",
+        &["(as gf256 [(as gf128 3) (as gf128 5)])"],
+    ),
 ];
 
 /// Each kind of root against its degree.
@@ -651,7 +728,7 @@ impl Session {
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)))
     }
 
-    fn witnessed(&mut self, name: &str, statics: &[&str], inputs: &[&str]) -> Vec<Block128> {
+    fn witnessed(&mut self, name: &str, statics: &[&str], inputs: &[&str]) -> Vec<Block256> {
         let statics: Vec<Value> = statics
             .iter()
             .map(|text| self.value("static.hk", text))
@@ -666,10 +743,10 @@ impl Session {
             .assemble(&self.sources, name, &statics)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
-        let program = assembly.build::<Block128>(&self.interp).unwrap();
+        let program = assembly.build::<Block256>(&self.interp).unwrap();
 
         let (instance, witness) = assembly
-            .witness::<Block128>(&mut self.interp, &inputs)
+            .witness::<Block256>(&mut self.interp, &inputs)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
         let report = preflight::preflight(&program, &instance, &witness).unwrap();
@@ -709,17 +786,17 @@ impl Session {
         &mut self,
         name: &str,
         inputs: &[&str],
-        tamper: impl FnOnce(&mut ProgramWitness<Block128>),
+        tamper: impl FnOnce(&mut ProgramWitness<Block256>),
     ) -> Vec<(usize, &'static str)> {
         let assembly = self.assembly(name, &[]);
-        let program = assembly.build::<Block128>(&self.interp).unwrap();
+        let program = assembly.build::<Block256>(&self.interp).unwrap();
         let inputs: Vec<Value> = inputs
             .iter()
             .map(|text| self.value("input.hk", text))
             .collect();
 
         let (instance, mut witness) = assembly
-            .witness::<Block128>(&mut self.interp, &inputs)
+            .witness::<Block256>(&mut self.interp, &inputs)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
         tamper(&mut witness);
@@ -748,10 +825,10 @@ impl Session {
             .assemble(&self.sources, name, &statics)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
-        let program = assembly.build::<Block128>(&self.interp).unwrap();
+        let program = assembly.build::<Block256>(&self.interp).unwrap();
 
         let (instance, witness) = assembly
-            .witness::<Block128>(&mut self.interp, &inputs)
+            .witness::<Block256>(&mut self.interp, &inputs)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
         let config = ScribbleConfig::default().cases(128);
@@ -761,14 +838,14 @@ impl Session {
 
     fn swept(&mut self, name: &str, inputs: &[&str]) -> Vec<Mutation> {
         let assembly = self.assembly(name, &[]);
-        let program = assembly.build::<Block128>(&self.interp).unwrap();
+        let program = assembly.build::<Block256>(&self.interp).unwrap();
         let inputs: Vec<Value> = inputs
             .iter()
             .map(|text| self.value("input.hk", text))
             .collect();
 
         let (instance, witness) = assembly
-            .witness::<Block128>(&mut self.interp, &inputs)
+            .witness::<Block256>(&mut self.interp, &inputs)
             .unwrap_or_else(|diagnostic| panic!("{}", diagnostic.display(&self.sources)));
 
         let chiplets = witness.chiplet_traces.iter().enumerate();
@@ -806,7 +883,7 @@ impl Session {
         escaped
     }
 
-    fn published(&mut self, name: &str, statics: &[&str], inputs: &[&str]) -> Vec<Block128> {
+    fn published(&mut self, name: &str, statics: &[&str], inputs: &[&str]) -> Vec<Block256> {
         let statics: Vec<Value> = statics
             .iter()
             .map(|text| self.value("static.hk", text))
@@ -863,10 +940,13 @@ fn physical(expansions: &[Expansion], target: impl Fn(Expansion) -> bool) -> usi
     panic!("no such expansion in {expansions:?}");
 }
 
-fn leaves(value: &Value, out: &mut Vec<Block128>) {
+fn leaves(value: &Value, out: &mut Vec<Block256>) {
     match (value.word(), value.field(), value.items()) {
-        (Some((_, bits)), _, _) => out.push(Block128::from(u128::from(bits))),
-        (_, Some(coordinates), _) => out.push(Block128::from(coordinates)),
+        (Some((_, bits)), _, _) => out.push(Block256::from(u128::from(bits))),
+        (_, Some((tower, coordinates)), _) => {
+            let halves = &coordinates[..tower.bits().div_ceil(128) as usize];
+            out.extend(halves.iter().map(|&half| Block256::from(half)));
+        }
         (_, _, Some(items)) => {
             for item in items {
                 leaves(item, out);
@@ -876,7 +956,7 @@ fn leaves(value: &Value, out: &mut Vec<Block128>) {
     }
 }
 
-fn failures(report: &PreflightReport<Block128>) -> String {
+fn failures(report: &PreflightReport<Block256>) -> String {
     let mut text = String::new();
     for violation in report.constraint_violations.iter().take(8) {
         text.push_str(&format!(
@@ -988,10 +1068,10 @@ fn arena_tail_bit_forgery() {
     let mut session = Session::new(&[("fib.hk", FIB)]);
 
     let assembly = session.assembly("app.fib/fib", &["10"]);
-    let program = assembly.build::<Block128>(&session.interp).unwrap();
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
 
     let (instance, mut witness) = assembly
-        .witness::<Block128>(&mut session.interp, &[])
+        .witness::<Block256>(&mut session.interp, &[])
         .unwrap();
 
     // fib commits its states' words first, then
@@ -1109,7 +1189,7 @@ fn fib_witness() {
     let publics = session.witnessed("app.fib/fib", &["10"], &[]);
 
     assert_eq!(publics, session.published("app.fib/fib", &["10"], &[]));
-    assert_eq!(publics, [Block128::from(89u128)]);
+    assert_eq!(publics, [Block256::from(89u128)]);
 }
 
 #[test]
@@ -1120,7 +1200,7 @@ fn countdown_witness() {
     let mut session = Session::new(&[("test.hk", source)]);
     let publics = session.witnessed("c", &[], &["(as u32 5)"]);
 
-    assert_eq!(publics, [Block128::from(0u128)]);
+    assert_eq!(publics, [Block256::from(0u128)]);
 }
 
 #[test]
@@ -1262,7 +1342,7 @@ fn public_leaf_witness() {
 
     assert_eq!(
         session.witnessed("c", &[], &inputs),
-        [Block128::from(7u128), Block128::from(9u128)]
+        [Block256::from(7u128), Block256::from(9u128)]
     );
     assert_eq!(session.swept("c", &inputs), []);
 }
@@ -1302,7 +1382,7 @@ fn zero_divisor_corpus() {
 
     assert_eq!(
         session.witnessed("c", &[], &inputs),
-        [100, 0, ones, 100, 100, ones].map(Block128::from)
+        [100, 0, ones, 100, 100, ones].map(Block256::from)
     );
 
     let mut session = Session::new(&[("test.hk", checked)]);
@@ -1588,7 +1668,7 @@ fn secret_misfit_withheld() {
     let mut refused = |inputs: [&str; 3]| {
         let inputs = inputs.map(|text| session.value("input.hk", text));
 
-        let Err(diagnostic) = assembly.witness::<Block128>(&mut session.interp, &inputs) else {
+        let Err(diagnostic) = assembly.witness::<Block256>(&mut session.interp, &inputs) else {
             panic!();
         };
 
@@ -1645,7 +1725,7 @@ fn inputs_coerced_as_run() {
             .map(|text| session.value("input.hk", text))
             .collect();
 
-        match assembly.witness::<Block128>(&mut session.interp, &inputs) {
+        match assembly.witness::<Block256>(&mut session.interp, &inputs) {
             Ok((instance, _)) => Ok(instance.public_inputs().to_vec()),
             Err(diagnostic) => Err(diagnostic.display(&session.sources).to_string()),
         }
@@ -1763,7 +1843,7 @@ fn skipped_public_leaf_witness() {
     // The four leaves of p, then a = 5 + 1 + 2 from the two iterations the arm runs
     assert_eq!(
         session.witnessed("c", &[], &inputs),
-        [1u128, 2, 3, 4, 8].map(Block128::from)
+        [1u128, 2, 3, 4, 8].map(Block256::from)
     );
     assert_eq!(session.swept("c", &inputs), []);
 }
@@ -1780,7 +1860,7 @@ fn affine_public_read_witness() {
     // The six leaves of p, then a = 7 + 2 + 4 + 6 from the odd items
     assert_eq!(
         session.witnessed("c", &[], &inputs),
-        [1u128, 2, 3, 4, 5, 6, 19].map(Block128::from)
+        [1u128, 2, 3, 4, 5, 6, 19].map(Block256::from)
     );
     assert_eq!(session.swept("c", &inputs), []);
 }
@@ -1829,7 +1909,7 @@ fn mounted_witness() {
     // `twice` doubles 4 twice, `thrice` adds 4 to it three times
     assert_eq!(
         session.witnessed("c", &[], &["(as u32 4)"]),
-        [16u128, 16].map(Block128::from)
+        [16u128, 16].map(Block256::from)
     );
 
     session.scribbled("c", &[], &["(as u32 4)"]);
@@ -1893,7 +1973,7 @@ fn nested_mount_witness() {
     // `outer` adds 2 to 4, and `inner` 1 more
     assert_eq!(
         session.witnessed("c", &[], &["(as u32 4)"]),
-        [7u128].map(Block128::from)
+        [7u128].map(Block256::from)
     );
 
     session.scribbled("c", &[], &["(as u32 4)"]);
@@ -1910,7 +1990,7 @@ fn pair_override_witness() {
     // `twice` doubles 4 twice
     assert_eq!(
         session.witnessed("c", &[], &["(as u32 4)"]),
-        [16u128].map(Block128::from)
+        [16u128].map(Block256::from)
     );
 
     session.scribbled("c", &[], &["(as u32 4)"]);
@@ -1951,6 +2031,70 @@ fn union_sum_forgery() {
         &program,
         (&honest.0, &honest.1),
         (&instance, &witness),
+        fault,
+        &config(),
+    );
+}
+
+#[test]
+fn wide_corpus() {
+    for (source, inputs) in WIDES {
+        corpus(source, inputs);
+    }
+}
+
+#[test]
+fn wide_call_forgery() {
+    let source = "(defn ^:table f [^gf256 x] (+ x (as gf256 [(as gf128 29) (as gf128 43)])))\n\
+                  (defcircuit c [^:secret ^gf256 x ^:secret ^gf256 y] (publish (f x)) (publish (f y)))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let assembly = session.assembly("c", &[]);
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+
+    let inputs = [
+        "(as gf256 [(as gf128 3) (as gf128 5)])",
+        "(as gf256 [(as gf128 3) (as gf128 9)])",
+    ];
+
+    let honest = session.statement(&assembly, &inputs);
+    let (instance, mut witness) = session.statement(&assembly, &inputs);
+
+    // `(f x)` and `(f y)` share low half 3 + 29 and hold
+    // high halves 5 + 43 and 9 + 43 on row 0 of `c`, in
+    // publish slots 1 and 3; the two calls trade high halves.
+    let high = |half: u128| {
+        let cell = Block128::from(half).to_hardware();
+
+        (0..witness.trace.columns.len())
+            .find(|&column| match &witness.trace.columns[column] {
+                TraceColumn::B128(cells) => cells[0] == cell,
+                _ => false,
+            })
+            .unwrap()
+    };
+
+    for (column, half) in [(high(5 ^ 43), 9u128 ^ 43), (high(9 ^ 43), 5 ^ 43)] {
+        match &mut witness.trace.columns[column] {
+            TraceColumn::B128(cells) => cells[0] = Block128::from(half).to_hardware(),
+            _ => unreachable!(),
+        }
+    }
+
+    let mut publics = instance.public_inputs().to_vec();
+    publics.swap(1, 3);
+
+    let forged = ProgramInstance::new(instance.num_rows(), publics);
+    let fault = Fault {
+        buses: &["user/f::ret"],
+        ..Fault::NONE
+    };
+
+    assert_rejected(
+        &program,
+        (&honest.0, &honest.1),
+        (&forged, &witness),
         fault,
         &config(),
     );
