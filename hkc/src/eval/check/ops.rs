@@ -79,7 +79,7 @@ pub(crate) fn input(interp: &mut Interpreter, ty: &Value, term: Term) -> Result<
 
     let inputs = types::build(interp, ty, &mut |interp, scalar| {
         let check = interp.check.as_deref_mut().ok_or_else(idle)?;
-        let slot = check.slot();
+        let slot = check.slot(scalar.limbs());
         let term = check.graph.add(
             Op::Input(slot),
             scalar,

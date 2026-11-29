@@ -74,6 +74,13 @@ impl Scalar {
             Self::Word(_) | Self::Int(_) => Pack::Word,
         }
     }
+
+    pub(crate) fn limbs(self) -> u32 {
+        match self {
+            Self::Field(tower) => tower.limbs(),
+            Self::Word(_) | Self::Int(_) => 1,
+        }
+    }
 }
 
 /// A scalar the compiler cannot know: its id, type and phase.

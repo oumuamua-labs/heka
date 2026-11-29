@@ -434,6 +434,7 @@ impl From<fill::Error> for Fault {
                 into: Tag::Word(width),
             },
             fill::Error::Mount { table } => Self::MountRows(table),
+            fill::Error::Narrowing => Self::Lowering("as"),
         }
     }
 }
@@ -588,11 +589,20 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::SecretDoesNotFit { into } => {
             format!("secret input does not fit {}", type_word(interp, into))
         }
-        Fault::Narrowing { from, into } => format!(
-            "{} does not fit {}: take its bits with `slice`",
-            type_word(interp, from),
-            type_word(interp, into)
-        ),
+        Fault::Narrowing { from, into } => {
+            let hint = match into {
+                Tag::Field(tower) if tower.bits() > 64 => {
+                    "take its bits with `slice`, 64 at a time, and join them with `as`"
+                }
+                _ => "take its bits with `slice`",
+            };
+
+            format!(
+                "{} does not fit {}: {hint}",
+                type_word(interp, from),
+                type_word(interp, into)
+            )
+        }
         Fault::Width { value, ty } => {
             format!("value has {value} bits and the type has {ty}")
         }

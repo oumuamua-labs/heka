@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use crate::rt::field::Tower;
+use crate::rt::field::{self, Limbs, Tower};
 use crate::source::Span;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 
@@ -23,7 +23,7 @@ pub(crate) enum Type {
     /// `(u n)`: a word of n bits, `bit` for n = 1.
     Uint(u8),
 
-    /// A tower field, `gf8` to `gf128`.
+    /// A tower field, `gf8` to `gf256`.
     Field(Tower),
 
     /// A struct type, declared plain or instantiated from a family.
@@ -210,7 +210,7 @@ impl<'a> Bits<'a> {
         }
     }
 
-    fn leaf(&mut self, leaf: &'a Value, raw: u128, width: u32) {
+    fn leaf(&mut self, leaf: &'a Value, raw: Limbs, width: u32) {
         if let Some(pieces) = &mut self.pieces {
             pieces.push(Piece {
                 start: self.len,
@@ -305,7 +305,14 @@ impl<'a> Bits<'a> {
         Some(sliced)
     }
 
-    fn push(&mut self, mut value: u128, width: u32) {
+    fn push(&mut self, value: Limbs, width: u32) {
+        let low = width.min(128);
+
+        self.push_bits(value[0], low);
+        self.push_bits(value[1], width - low);
+    }
+
+    fn push_bits(&mut self, mut value: u128, width: u32) {
         let mut remaining = width;
         while remaining > 0 {
             let used = (self.len % 64) as u32;
@@ -328,7 +335,16 @@ impl<'a> Bits<'a> {
         }
     }
 
-    fn take(&self, offset: usize, width: u32) -> u128 {
+    fn take(&self, offset: usize, width: u32) -> Limbs {
+        let low = width.min(128);
+
+        [
+            self.take_bits(offset, low),
+            self.take_bits(offset + low as usize, width - low),
+        ]
+    }
+
+    fn take_bits(&self, offset: usize, width: u32) -> u128 {
         let mut value = 0u128;
         let mut got = 0;
 
@@ -535,9 +551,11 @@ pub(crate) fn slice(
         Repr::Word(word) if end <= usize::from(word.width()) => {
             Ok(Value(Repr::Word(Word::new(width, word.bits() >> start))))
         }
-        Repr::Field(field) if end <= field.tower().bits() as usize => Ok(Value(Repr::Word(
-            Word::new(width, (field.coordinates() >> start) as u64),
-        ))),
+        Repr::Field(field) if end <= field.tower().bits() as usize => {
+            let bits = field::bits(field.coordinates(), start as u32, u32::from(width));
+
+            Ok(Value(Repr::Word(Word::new(width, bits as u64))))
+        }
         _ => {
             let mut face_bits = Bits::new(value);
             let mut walk = Walk::new(interp, end);
@@ -568,7 +586,7 @@ pub(crate) fn slice_width(start: usize, end: usize) -> Result<u8> {
     }
 }
 
-/// Reads `width` bits, at most 128, from bit `start` of `leaves` laid
+/// Reads `width` bits, at most 256, from bit `start` of `leaves` laid
 /// end to end, the first lowest, as the bit face of vectors lays them.
 /// Returns `None` at leaves before the end that are not words or fields.
 pub(crate) fn window(
@@ -576,10 +594,10 @@ pub(crate) fn window(
     leaves: &[Value],
     start: usize,
     width: u32,
-) -> Option<Result<u128>> {
+) -> Option<Result<Limbs>> {
     let end = start + width as usize;
 
-    let mut bits = 0u128;
+    let mut bits = [0u128; 2];
     let mut offset = 0;
     let mut visited = 1;
 
@@ -589,16 +607,21 @@ pub(crate) fn window(
         }
 
         let (raw, size) = match &leaf.0 {
-            Repr::Word(word) => (u128::from(word.bits()), usize::from(word.width())),
+            Repr::Word(word) => ([u128::from(word.bits()), 0], usize::from(word.width())),
             Repr::Field(field) => (field.coordinates(), field.tower().bits() as usize),
             _ => return None,
         };
 
         let (from, to) = (offset.max(start), (offset + size).min(end));
 
-        if from < to {
-            let chunk = (raw >> (from - offset)) & low_wide((to - from) as u32);
-            bits |= chunk << (from - start);
+        let mut at = from;
+        while at < to {
+            let chunk = (to - at).min(128);
+            let read = field::bits(raw, (at - offset) as u32, chunk as u32);
+
+            field::place(&mut bits, read, (at - start) as u32, chunk as u32);
+
+            at += chunk;
         }
 
         offset += size;
@@ -621,9 +644,9 @@ pub(crate) fn window(
 
 /// Returns the value of type `ty` whose bit face is `bits`, the
 /// lowest first. Field elements read their bits as tower coordinates.
-pub(crate) fn of_bits(ty: Scalar, bits: u128) -> Result<Value> {
+pub(crate) fn of_bits(ty: Scalar, bits: Limbs) -> Result<Value> {
     match ty {
-        Scalar::Word(width) => Ok(Value(Repr::Word(Word::new(width, bits as u64)))),
+        Scalar::Word(width) => Ok(Value(Repr::Word(Word::new(width, bits[0] as u64)))),
         Scalar::Field(tower) => Ok(Value(Repr::Field(Field::from_coordinates(tower, bits)))),
         Scalar::Int(_) => Err(Fault::NoBits(Tag::Int).into()),
     }
@@ -907,7 +930,7 @@ fn widened(interp: &mut Interpreter, ty: Scalar, value: Value, span: Span) -> Re
         }
         (Repr::Word(bit), Scalar::Field(tower)) => Ok(Value(Repr::Field(Field::from_flat(
             tower,
-            u128::from(bit.bits()),
+            [u128::from(bit.bits()), 0],
         )))),
         (Repr::Field(field), Scalar::Field(tower)) => match field.promote(tower) {
             Some(field) => Ok(Value(Repr::Field(field))),
@@ -979,16 +1002,16 @@ fn face<'a>(value: &'a Value, bits: &mut Bits<'a>, walk: &mut Walk) -> Result<()
     }
 
     match &value.0 {
-        Repr::Word(word) => bits.leaf(value, u128::from(word.bits()), u32::from(word.width())),
+        Repr::Word(word) => bits.leaf(value, [u128::from(word.bits()), 0], u32::from(word.width())),
         Repr::Field(field) => bits.leaf(value, field.coordinates(), field.tower().bits()),
         Repr::Term(Term {
             ty: Scalar::Word(width),
             ..
-        }) => bits.leaf(value, 0, u32::from(*width)),
+        }) => bits.leaf(value, [0, 0], u32::from(*width)),
         Repr::Term(Term {
             ty: Scalar::Field(tower),
             ..
-        }) => bits.leaf(value, 0, tower.bits()),
+        }) => bits.leaf(value, [0, 0], tower.bits()),
         Repr::Record(record) => {
             for field in record.fields() {
                 face(field, bits, walk)?;
@@ -1045,13 +1068,6 @@ fn low(width: u32) -> u64 {
     match width {
         64.. => u64::MAX,
         _ => (1u64 << width) - 1,
-    }
-}
-
-fn low_wide(width: u32) -> u128 {
-    match width {
-        128.. => u128::MAX,
-        _ => (1u128 << width) - 1,
     }
 }
 

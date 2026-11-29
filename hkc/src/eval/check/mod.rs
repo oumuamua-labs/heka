@@ -427,15 +427,15 @@ impl Check {
             .map_or(0, |at| at as u32 + 1)
     }
 
-    fn slot(&mut self) -> u32 {
+    fn slot(&mut self, slots: u32) -> u32 {
         let count = match self.open_table() {
             0 => &mut self.inputs,
             at => &mut self.tabled[at as usize - 1].inputs,
         };
 
-        *count += 1;
+        *count += slots;
 
-        *count - 1
+        *count - slots
     }
 
     fn witness(&self, from: usize) -> Option<Term> {
