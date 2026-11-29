@@ -10,6 +10,7 @@ use crate::eval::check::{Checked, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::term::{Arg, Op, Phase, Scalar, TermId};
 use crate::eval::value::{Field, Repr, Static, Value, Word};
+use crate::rt::field::Limbs;
 use crate::rt::shape::{Settled, range};
 
 use super::shape::{self, Encoder};
@@ -447,7 +448,7 @@ impl Builder<'_> {
                         }
                         Some(arg) => self.operand(arg, at)?,
                         None => Arg::Const(*zero.get_or_insert_with(|| {
-                            self.staged.consts.push(decode(0, ty));
+                            self.staged.consts.push(decode([0, 0], ty));
 
                             self.staged.consts.len() as u32 - 1
                         })),
@@ -562,7 +563,7 @@ impl Builder<'_> {
             let value = self.slice.value(term);
 
             let constant = match value.0 {
-                Repr::Nil => decode(0, self.checked.graph.resolve(data.ty)),
+                Repr::Nil => decode([0, 0], self.checked.graph.resolve(data.ty)),
                 _ => untyped(value).map_err(|error| error.at(data.span))?,
             };
 
@@ -936,11 +937,11 @@ fn untyped(value: &Value) -> Result<Constant> {
     }
 }
 
-fn decode(bits: u128, ty: Scalar) -> Constant {
+fn decode(bits: Limbs, ty: Scalar) -> Constant {
     match ty {
         Scalar::Field(tower) => Constant::Field(Field::from_flat(tower, bits)),
-        Scalar::Word(width) => Constant::Word(Word::new(width, bits as u64)),
-        Scalar::Int(_) => Constant::Int(Static::new(false, bits)),
+        Scalar::Word(width) => Constant::Word(Word::new(width, bits[0] as u64)),
+        Scalar::Int(_) => Constant::Int(Static::new(false, bits[0])),
     }
 }
 

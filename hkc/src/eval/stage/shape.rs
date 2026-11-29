@@ -6,6 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem;
 
 use crate::eval::term::Scalar;
+use crate::rt::field::{Limbs, Tower};
 use crate::rt::shape::{Settled, Shape, Store, range};
 
 /// The dense rows the period search tabulates. Periods up
@@ -13,14 +14,14 @@ use crate::rt::shape::{Settled, Shape, Store, range};
 const PERIOD_ROWS: usize = 1 << 20;
 
 /// The 8-byte words one encoder run takes.
-const RUN_WORDS: i64 = (mem::size_of::<(u128, u32)>() / 8) as i64;
+const RUN_WORDS: i64 = (mem::size_of::<(Limbs, u32)>() / 8) as i64;
 
 /// The values each fixed column takes while the slice runs. It keeps runs of
 /// equal values and switches to one value per row once runs stop saving space.
 pub(in crate::eval) struct Encoder {
     ty: Scalar,
     rows: u32,
-    runs: Vec<(u128, u32)>,
+    runs: Vec<(Limbs, u32)>,
     cells: Option<Cells>,
 }
 
@@ -35,16 +36,16 @@ impl Encoder {
     }
 
     /// The value of the last row pushed, zero before the first.
-    pub(super) fn last(&self) -> u128 {
+    pub(super) fn last(&self) -> Limbs {
         match &self.cells {
             Some(cells) => cells.get(self.rows as usize - 1),
-            None => self.runs.last().map_or(0, |&(value, _)| value),
+            None => self.runs.last().map_or([0, 0], |&(value, _)| value),
         }
     }
 
     /// Adds the value of the next row and returns how many 8-byte words
     /// the column's storage grew by, below zero where cells replace runs.
-    pub(in crate::eval) fn push(&mut self, value: u128) -> i64 {
+    pub(in crate::eval) fn push(&mut self, value: Limbs) -> i64 {
         self.rows += 1;
 
         if let Some(cells) = &mut self.cells {
@@ -63,6 +64,7 @@ impl Encoder {
 
         let dense = match self.ty {
             Scalar::Word(1) => i64::from(self.rows.div_ceil(64)),
+            Scalar::Field(Tower::B256) => 4 * i64::from(self.rows),
             Scalar::Field(_) => 2 * i64::from(self.rows),
             _ => i64::from(self.rows),
         };
@@ -99,7 +101,7 @@ impl Encoder {
         let column = Column::new(&self);
 
         if let Some(value) = column.constant()
-            && (value == 0 || !counted)
+            && (value == [0, 0] || !counted)
         {
             return Settled::Constant(value);
         }
@@ -211,18 +213,22 @@ enum Cells {
 
     /// One flat field element per row.
     Fields(Vec<u128>),
+
+    /// One flat `gf256` element per row.
+    Wides(Vec<Limbs>),
 }
 
 impl Cells {
     fn new(ty: Scalar, rows: usize) -> Self {
         match ty {
             Scalar::Word(1) => Self::Bits(Vec::with_capacity(rows.div_ceil(64)), 0),
+            Scalar::Field(Tower::B256) => Self::Wides(Vec::with_capacity(rows)),
             Scalar::Field(_) => Self::Fields(Vec::with_capacity(rows)),
             _ => Self::Words(Vec::with_capacity(rows)),
         }
     }
 
-    fn push(&mut self, value: u128) -> i64 {
+    fn push(&mut self, value: Limbs) -> i64 {
         match self {
             Self::Bits(bits, count) => {
                 let fresh = *count % 64 == 0;
@@ -231,7 +237,7 @@ impl Cells {
                     bits.push(0);
                 }
 
-                if value != 0 {
+                if value[0] != 0 {
                     bits[*count / 64] |= 1 << (*count % 64);
                 }
 
@@ -240,23 +246,29 @@ impl Cells {
                 i64::from(fresh)
             }
             Self::Words(words) => {
-                words.push(value as u64);
+                words.push(value[0] as u64);
 
                 1
             }
             Self::Fields(fields) => {
-                fields.push(value);
+                fields.push(value[0]);
 
                 2
+            }
+            Self::Wides(wides) => {
+                wides.push(value);
+
+                4
             }
         }
     }
 
-    fn get(&self, row: usize) -> u128 {
+    fn get(&self, row: usize) -> Limbs {
         match self {
-            Self::Bits(bits, _) => u128::from((bits[row / 64] >> (row % 64)) & 1),
-            Self::Words(words) => u128::from(words[row]),
-            Self::Fields(fields) => fields[row],
+            Self::Bits(bits, _) => [u128::from((bits[row / 64] >> (row % 64)) & 1), 0],
+            Self::Words(words) => [u128::from(words[row]), 0],
+            Self::Fields(fields) => [fields[row], 0],
+            Self::Wides(wides) => wides[row],
         }
     }
 }
@@ -299,7 +311,7 @@ impl<'a> Column<'a> {
 
     /// Calls `visit` on the value of each row from
     /// `from` on, in order, until it returns false.
-    fn walk(&self, from: u32, mut visit: impl FnMut(u128) -> bool) {
+    fn walk(&self, from: u32, mut visit: impl FnMut(Limbs) -> bool) {
         match &self.encoder.cells {
             Some(cells) => {
                 for row in from..self.encoder.rows {
@@ -324,7 +336,7 @@ impl<'a> Column<'a> {
         }
     }
 
-    fn constant(&self) -> Option<u128> {
+    fn constant(&self) -> Option<Limbs> {
         let mut first = None;
         let mut equal = true;
 
@@ -339,7 +351,7 @@ impl<'a> Column<'a> {
     }
 
     /// Calls `visit` on each maximal run of one nonzero value.
-    fn each_run(&self, mut visit: impl FnMut(u32, u32, u128)) {
+    fn each_run(&self, mut visit: impl FnMut(u32, u32, Limbs)) {
         match &self.encoder.cells {
             Some(cells) => {
                 let mut row = 0;
@@ -351,7 +363,7 @@ impl<'a> Column<'a> {
                         row += 1;
                     }
 
-                    if value != 0 {
+                    if value != [0, 0] {
                         visit(start, row - start, value);
                     }
                 }
@@ -359,7 +371,7 @@ impl<'a> Column<'a> {
             None => {
                 let mut start = 0;
                 for &(value, count) in &self.encoder.runs {
-                    if value != 0 {
+                    if value != [0, 0] {
                         visit(start, count, value);
                     }
 
@@ -401,7 +413,7 @@ impl<'a> Column<'a> {
 
         if left > 0 {
             self.walk(self.first + tail as u32, |value| {
-                padded &= value == 0;
+                padded &= value == [0, 0];
                 left -= 1;
 
                 padded && left > 0
@@ -450,8 +462,8 @@ impl<'a> Column<'a> {
         let runs = &self.encoder.runs;
 
         let (Some(first), Some(last)) = (
-            runs.iter().position(|&(value, _)| value != 0),
-            runs.iter().rposition(|&(value, _)| value != 0),
+            runs.iter().position(|&(value, _)| value != [0, 0]),
+            runs.iter().rposition(|&(value, _)| value != [0, 0]),
         ) else {
             return length;
         };

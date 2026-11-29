@@ -13,6 +13,7 @@ use std::fmt;
 use std::mem;
 
 use crate::diag::Diagnostic;
+use crate::rt::field::Limbs;
 use crate::rt::shape::{Shape, Store, range};
 use crate::source::{SourceMap, Span};
 
@@ -127,7 +128,7 @@ impl Staged {
     pub(super) fn marks(&self, rows: Rows, iteration: u32) -> bool {
         match rows {
             Rows::Every => true,
-            Rows::Marked(column) => self.value(column, iteration) != 0,
+            Rows::Marked(column) => self.value(column, iteration) != [0, 0],
             Rows::Never => false,
         }
     }
@@ -145,7 +146,7 @@ impl Staged {
 
     /// Values fixed column `column` stores for the rows its shape
     /// names, which every other row of its loop holds at zero.
-    pub(super) fn values(&self, column: u32) -> impl Iterator<Item = u128> + '_ {
+    pub(super) fn values(&self, column: u32) -> impl Iterator<Item = Limbs> + '_ {
         let column = &self.columns[column as usize];
 
         let (Shape::Cadence { values, .. }
@@ -158,7 +159,7 @@ impl Staged {
 
     /// Reads the value fixed column `column` holds on row
     /// `row` of its loop, counted from the loop's first row.
-    pub(super) fn value(&self, column: u32, row: u32) -> u128 {
+    pub(super) fn value(&self, column: u32, row: u32) -> Limbs {
         let column = &self.columns[column as usize];
         let stores = (&self.store, self.runs.as_slice(), self.rows.as_slice());
 
@@ -224,10 +225,10 @@ pub(super) enum Constant {
 impl Constant {
     /// Gives the tower coordinates of the constant, a word's bits,
     /// a field element's coordinates and a static integer's magnitude.
-    pub(super) fn coordinates(self) -> u128 {
+    pub(super) fn coordinates(self) -> Limbs {
         match self {
-            Self::Int(value) => value.magnitude(),
-            Self::Word(word) => u128::from(word.bits()),
+            Self::Int(value) => [value.magnitude(), 0],
+            Self::Word(word) => [u128::from(word.bits()), 0],
             Self::Field(field) => field.coordinates(),
         }
     }

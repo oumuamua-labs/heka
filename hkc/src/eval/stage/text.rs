@@ -49,7 +49,14 @@ const SEEDS: [SeedKind; 7] = [
 const EFFECTS: [EffectKind; 2] = [EffectKind::Assert, EffectKind::Publish];
 const PROTOCOLS: [Protocol; 2] = [Protocol::Args, Protocol::Pair];
 const PHASES: [Phase; 3] = [Phase::Static, Phase::Fixed, Phase::Witness];
-const TOWERS: [Tower; 5] = [Tower::B8, Tower::B16, Tower::B32, Tower::B64, Tower::B128];
+const TOWERS: [Tower; 6] = [
+    Tower::B8,
+    Tower::B16,
+    Tower::B32,
+    Tower::B64,
+    Tower::B128,
+    Tower::B256,
+];
 
 const WIDTHS: [u8; 5] = [1, 8, 16, 32, 64];
 
@@ -755,8 +762,15 @@ impl<'a> Reading<'a> {
     fn values(&mut self, datum: Datum, ty: Scalar, bits: u32) -> Result<(u32, u32), Diagnostic> {
         let start = self.staged.store.len(ty.pack());
         for &item in self.vector(datum)? {
-            let value = self.int(item)?;
-            if bits < 128 && value >> bits != 0 {
+            let value = match ty {
+                Scalar::Field(Tower::B256) => match self.vector(item)? {
+                    &[low, high] => [self.int(low)?, self.int(high)?],
+                    _ => return Err(self.expected(item, "`[low high]` pair of limbs")),
+                },
+                _ => [self.int(item)?, 0],
+            };
+
+            if bits < 128 && value[0] >> bits != 0 {
                 return Err(self.expected(item, "value its type holds"));
             }
 
@@ -776,18 +790,49 @@ impl<'a> Reading<'a> {
                     return Err(self.expected(datum, "constant"));
                 };
 
-                let bits = Static::new(false, self.int(bits)?);
+                let constant = match (self.scalar(ty)?, self.forest.kind(bits)) {
+                    (Scalar::Field(Tower::B256), Kind::Vector(_)) => {
+                        let coordinates = self.halves(bits)?;
 
-                let constant = match self.scalar(ty)? {
-                    Scalar::Word(width) => Word::from_static(width, bits).map(Constant::Word),
-                    Scalar::Field(tower) => Field::from_static(tower, bits).map(Constant::Field),
-                    Scalar::Int(_) => None,
+                        Some(Constant::Field(Field::from_coordinates(
+                            Tower::B256,
+                            coordinates,
+                        )))
+                    }
+                    (scalar, _) => {
+                        let bits = Static::new(false, self.int(bits)?);
+                        match scalar {
+                            Scalar::Word(width) => {
+                                Word::from_static(width, bits).map(Constant::Word)
+                            }
+                            Scalar::Field(tower) => {
+                                Field::from_static(tower, bits).map(Constant::Field)
+                            }
+                            Scalar::Int(_) => None,
+                        }
+                    }
                 };
 
                 constant.ok_or_else(|| self.expected(datum, "constant its type holds"))
             }
             _ => Err(self.expected(datum, "constant")),
         }
+    }
+
+    fn halves(&self, datum: Datum) -> Result<[u128; 2], Diagnostic> {
+        let &[low, high] = self.vector(datum)? else {
+            return Err(self.expected(datum, "`[low high]` pair of gf128 halves"));
+        };
+
+        let mut halves = [0; 2];
+        for (half, datum) in halves.iter_mut().zip([low, high]) {
+            *half = match self.constant(datum)? {
+                Constant::Field(field) if field.tower() == Tower::B128 => field.coordinates()[0],
+                _ => return Err(self.expected(datum, "gf128 half")),
+            };
+        }
+
+        Ok(halves)
     }
 
     fn op(&mut self, datum: Datum) -> Result<Op, Diagnostic> {
@@ -1244,7 +1289,20 @@ fn stored(
     ty: Scalar,
     (start, len): (u32, u32),
 ) -> fmt::Result {
-    numbers(f, (start..start + len).map(|at| store.get(ty.pack(), at)))
+    f.write_char('[')?;
+
+    for at in start..start + len {
+        if at > start {
+            f.write_char(' ')?;
+        }
+
+        match (ty, store.get(ty.pack(), at)) {
+            (Scalar::Field(Tower::B256), [low, high]) => write!(f, "[{low} {high}]")?,
+            (_, [value, _]) => write!(f, "{value}")?,
+        }
+    }
+
+    f.write_char(']')
 }
 
 fn numbers(f: &mut fmt::Formatter<'_>, values: impl Iterator<Item = u128>) -> fmt::Result {

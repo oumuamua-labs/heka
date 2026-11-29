@@ -14,6 +14,7 @@ use crate::eval::prim::Entry;
 use crate::eval::term::{Arg, Graph, Op, Phase, Scalar, SeedKind, TermId};
 use crate::eval::types;
 use crate::eval::value::{Field, Repr, Value, Word};
+use crate::rt::field::Limbs;
 use crate::rt::shape::range;
 use crate::source::Span;
 
@@ -59,14 +60,19 @@ pub(super) enum Items {
 }
 
 impl Items {
-    fn take(&mut self, row: u32, value: u128) -> i64 {
+    fn take(&mut self, row: u32, value: Limbs) -> i64 {
         let Self::Named(table) = self else {
             return 0;
         };
 
         let (at, held) = (row as usize, table.len() as i64);
 
-        let named = u32::try_from(value).ok().filter(|&item| {
+        let item = match value {
+            [low, 0] => u32::try_from(low).ok(),
+            _ => None,
+        };
+
+        let named = item.filter(|&item| {
             table
                 .get(at)
                 .copied()
@@ -954,14 +960,19 @@ impl<'a> Slice<'a> {
                     (value, true)
                 }
                 Source::Term(_) => (self.requests[index].encoder.last(), false),
-                Source::Path(taken) => (u128::from(path == Some(taken as usize)), false),
+                Source::Path(taken) => ([u128::from(path == Some(taken as usize)), 0], false),
                 Source::Guards(guards) => (
-                    u128::from(self.holds(&checked.guards[range(guards)])?),
+                    [u128::from(self.holds(&checked.guards[range(guards)])?), 0],
                     false,
                 ),
-                Source::Arms(arms) => (u128::from(self.holds(&self.arms[range(arms)])?), false),
+                Source::Arms(arms) => {
+                    ([u128::from(self.holds(&self.arms[range(arms)])?), 0], false)
+                }
                 Source::Ran(child) => (
-                    u128::from(self.epochs[child as usize] > self.epochs[at as usize]),
+                    [
+                        u128::from(self.epochs[child as usize] > self.epochs[at as usize]),
+                        0,
+                    ],
                     false,
                 ),
                 Source::Picks { .. } => continue,
@@ -1010,7 +1021,7 @@ impl<'a> Slice<'a> {
             let mut grown = 0;
             for _ in 0..self.runs[owner] {
                 for &mark in &marks {
-                    grown += encoder.push(u128::from(mark));
+                    grown += encoder.push([u128::from(mark), 0]);
                 }
             }
 
@@ -1467,12 +1478,13 @@ fn cast(value: Value, ty: Scalar) -> Result<Value> {
     }
 }
 
-fn number(value: &Value) -> Result<u128> {
+fn number(value: &Value) -> Result<Limbs> {
     match &value.0 {
-        Repr::Word(word) => Ok(u128::from(word.bits())),
+        Repr::Word(word) => Ok([u128::from(word.bits()), 0]),
         Repr::Field(field) => Ok(field.flat()),
         Repr::Int(int) => int
             .unsigned()
+            .map(|int| [int, 0])
             .ok_or_else(|| Fault::Form("stage", "natural number in every index column").into()),
         _ => Err(Fault::Form("stage", "word or field in every fixed column").into()),
     }
