@@ -10,6 +10,7 @@ use hkc::source::SourceMap;
 
 const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
 const FIB: &str = include_str!("programs/app/fib.hk");
+const GF256: &str = include_str!("programs/app/gf256.hk");
 const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const MERKLE: &str = include_str!("programs/lib/merkle.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
@@ -29,6 +30,13 @@ const PERMUTE: &str = "(ns app.keccak (:require [lib.keccak :as k]))\n\
 const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [lib.keccak :as k]))\n\
                     (defcircuit hash [^:secret ^[[u64 17] 2] blocks]\n\
                       (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))";
+
+const PIECES: &str = "(ns app.pieces)\n\
+                      (def LO [(as gf128 3) (as gf128 7)])\n\
+                      (def HI [(as gf128 5) (as gf128 9)])\n\
+                      (defcircuit c [^:secret ^gf256 x]\n\
+                        (loop [i 0, ^gf256 a x]\n\
+                          (if (< i 2) (recur (inc i) (+ a (as gf256 [(nth LO i) (nth HI i)]))) (publish a))))";
 
 const FIB_STAGED: &str = "[:files [\"fib.hk\"]]\n\
                           [:consts [(as u32 0) (as u32 1)]]\n\
@@ -134,6 +142,12 @@ fn corpus() -> Vec<(Session, &'static str, &'static [&'static str])> {
         (compress, "app.b3/compress", &[]),
         (permute, "app.keccak/f", &[]),
         (hash, "app.sponge/hash", &[]),
+        (
+            Session::new(&[("gf256.hk", GF256)]),
+            "app.gf256/horner",
+            &[],
+        ),
+        (Session::new(&[("pieces.hk", PIECES)]), "app.pieces/c", &[]),
     ]
 }
 
