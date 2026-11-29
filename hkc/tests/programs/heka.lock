@@ -73,3 +73,9 @@ name = "chain"
 circuit = "app.matrix/chain"
 statics = ["7", "3"]
 program-id = "53b6f939cd3e086882afe6d583c57b5645e17a65d112de093972a954f16aa06a"
+
+[[instance]]
+name = "horner"
+circuit = "app.gf256/horner"
+statics = []
+program-id = "2770c76e5e399470da96434549fa5812a65c41415e826c6b853e07332fe325ad"

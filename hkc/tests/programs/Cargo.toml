@@ -76,4 +76,8 @@ name = "chain"
 circuit = "app.matrix/chain"
 statics = ["7", "3"]
 
+[[package.metadata.heka.instance]]
+name = "horner"
+circuit = "app.gf256/horner"
+
 [workspace]
