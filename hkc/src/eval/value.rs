@@ -8,9 +8,9 @@ use core::ops::Deref;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use hekate_math::{Block8, Block16, Block32, Block64, Block128, Flat, PackableField};
+use hekate_math::{Block8, Block16, Block32, Block64, Block128, Block256, Flat, PackableField};
 
-use crate::rt::field::{self, Raw, Tower};
+use crate::rt::field::{self, Limbs, Raw, Tower};
 use crate::source::Span;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 
@@ -43,10 +43,11 @@ impl Value {
         }
     }
 
-    /// Returns the tower coordinates of a field element.
-    pub fn field(&self) -> Option<u128> {
+    /// Returns the tower and the tower coordinates
+    /// of a field element, low 128 first.
+    pub fn field(&self) -> Option<(Tower, [u128; 2])> {
         match &self.0 {
-            Repr::Field(field) => Some(field.coordinates()),
+            Repr::Field(field) => Some((field.tower(), field.coordinates())),
             _ => None,
         }
     }
@@ -357,25 +358,29 @@ impl Word {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     tower: Tower,
-    lo: u64,
-    hi: u64,
+
+    /// Flat bits, low word first, in `u64` words
+    /// that keep `Field` 8-aligned and `Value` small.
+    words: [u64; 4],
 }
 
 impl Field {
-    pub(crate) fn from_flat(tower: Tower, flat: u128) -> Self {
-        let flat = match tower {
-            Tower::B128 => flat,
-            _ => flat & ((1u128 << tower.bits()) - 1),
+    pub(crate) fn from_flat(tower: Tower, flat: Limbs) -> Self {
+        let [lo, hi] = match tower {
+            Tower::B256 => flat,
+            Tower::B128 => [flat[0], 0],
+            Tower::B8 | Tower::B16 | Tower::B32 | Tower::B64 => {
+                [flat[0] & ((1u128 << tower.bits()) - 1), 0]
+            }
         };
 
         Self {
             tower,
-            lo: flat as u64,
-            hi: (flat >> 64) as u64,
+            words: [lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64],
         }
     }
 
-    pub(crate) fn from_coordinates(tower: Tower, coordinates: u128) -> Self {
+    pub(crate) fn from_coordinates(tower: Tower, coordinates: Limbs) -> Self {
         let flat = field::flat(tower, coordinates);
 
         Self::from_flat(tower, flat)
@@ -385,9 +390,9 @@ impl Field {
     /// a static integer, or `None` if it does not fit.
     pub(crate) fn from_static(tower: Tower, value: Static) -> Option<Self> {
         match value.unsigned() {
-            Some(bits @ (0 | 1)) => Some(Self::from_flat(tower, bits)),
-            Some(bits) if tower == Tower::B128 || bits >> tower.bits() == 0 => {
-                Some(Self::from_coordinates(tower, bits))
+            Some(bits @ (0 | 1)) => Some(Self::from_flat(tower, [bits, 0])),
+            Some(bits) if tower.bits() >= 128 || bits >> tower.bits() == 0 => {
+                Some(Self::from_coordinates(tower, [bits, 0]))
             }
             _ => None,
         }
@@ -397,11 +402,13 @@ impl Field {
         self.tower
     }
 
-    pub(crate) fn flat(self) -> u128 {
-        (u128::from(self.hi) << 64) | u128::from(self.lo)
+    pub(crate) fn flat(self) -> Limbs {
+        let [a, b, c, d] = self.words.map(u128::from);
+
+        [a | (b << 64), c | (d << 64)]
     }
 
-    pub(crate) fn coordinates(self) -> u128 {
+    pub(crate) fn coordinates(self) -> Limbs {
         field::coordinates(self.tower, self.flat())
     }
 
@@ -414,11 +421,14 @@ impl Field {
     }
 
     pub(crate) fn is_zero(self) -> bool {
-        self.flat() == 0
+        self.words == [0; 4]
     }
 
     pub(crate) fn add(self, other: Self) -> Self {
-        Self::from_flat(self.tower, self.flat() ^ other.flat())
+        let [lo, hi] = self.flat();
+        let [other_lo, other_hi] = other.flat();
+
+        Self::from_flat(self.tower, [lo ^ other_lo, hi ^ other_hi])
     }
 
     pub(crate) fn mul(self, other: Self) -> Self {
@@ -434,8 +444,7 @@ impl Field {
     }
 
     pub(crate) fn promote(self, to: Tower) -> Option<Self> {
-        (to.bits() >= self.tower.bits())
-            .then(|| Self::from_flat(to, field::promote(self.tower, to, self.flat())))
+        field::promote(self.tower, to, self.flat()).map(|flat| Self::from_flat(to, flat))
     }
 }
 
@@ -955,6 +964,7 @@ pub(crate) fn combine(tower: Tower, op: Lanes, a: &[Field], b: &[Field]) -> Vec<
         Tower::B32 => combine_in::<Block32>(tower, op, a, b),
         Tower::B64 => combine_in::<Block64>(tower, op, a, b),
         Tower::B128 => combine_in::<Block128>(tower, op, a, b),
+        Tower::B256 => combine_in::<Block256>(tower, op, a, b),
     }
 }
 
@@ -967,6 +977,7 @@ pub(crate) fn invert_all(tower: Tower, values: &[Field]) -> Option<Vec<Field>> {
         Tower::B32 => invert_in::<Block32>(tower, values),
         Tower::B64 => invert_in::<Block64>(tower, values),
         Tower::B128 => invert_in::<Block128>(tower, values),
+        Tower::B256 => invert_in::<Block256>(tower, values),
     }
 }
 
@@ -1054,7 +1065,7 @@ fn invert_in<F: Raw>(tower: Tower, values: &[Field]) -> Option<Vec<Field>> {
     }
 
     let mut inverse = running.to_tower().invert().to_hardware();
-    let mut out = vec![Field::from_flat(tower, 0); values.len()];
+    let mut out = vec![Field::from_flat(tower, [0, 0]); values.len()];
 
     for index in (1..values.len()).rev() {
         let element = inverse * prefix[index - 1];
@@ -1069,7 +1080,7 @@ fn invert_in<F: Raw>(tower: Tower, values: &[Field]) -> Option<Vec<Field>> {
 }
 
 fn lift<F: Raw>(field: Field) -> Flat<F> {
-    Flat::from_raw(F::from(field.flat()))
+    Flat::from_raw(F::of(field.flat()))
 }
 
 fn maps_eq(x: &Map, y: &Map, meter: &mut Meter) -> Result<bool> {
@@ -1149,7 +1160,7 @@ fn bits_of(op: &'static str, value: &Value, width: u8) -> Result<u64> {
 fn element_of(op: &'static str, value: &Value, tower: Tower) -> Result<Field> {
     match &value.0 {
         Repr::Field(field) => Ok(*field),
-        Repr::Word(bit) => Ok(Field::from_flat(tower, u128::from(bit.bits()))),
+        Repr::Word(bit) => Ok(Field::from_flat(tower, [u128::from(bit.bits()), 0])),
         Repr::Int(int) => match Field::from_static(tower, *int) {
             Some(field) => Ok(field),
             None => Err(Fault::DoesNotFit {

@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use crate::rt::field::Tower;
 use crate::source::{SourceMap, Span};
 use crate::syntax::SyntaxError;
 use crate::syntax::forest::{Datum, Forest, Int, Items, Kind, Quote, Radix, Sym};
@@ -396,12 +397,26 @@ fn build_word(forest: &mut Forest, out: Output<'_>, word: Word, span: Span) -> R
 
 fn build_field(forest: &mut Forest, out: Output<'_>, field: Field, span: Span) -> Result<Datum> {
     let ty = type_form(forest, out, &Type::Field(field.tower()), span)?;
-    let bits = Int::new(false, field.coordinates(), Radix::Hex);
-    let bits = forest
-        .int(bits, span)
-        .map_err(|error| syntax(error, span))?;
 
-    cast_form(forest, ty, bits, span)
+    let value = match field.coordinates() {
+        [low, 0] => forest
+            .int(Int::new(false, low, Radix::Hex), span)
+            .map_err(|error| syntax(error, span))?,
+        [low, high] => {
+            let half = |coordinates| Field::from_coordinates(Tower::B128, [coordinates, 0]);
+
+            let halves = [
+                build_field(forest, out, half(low), span)?,
+                build_field(forest, out, half(high), span)?,
+            ];
+
+            forest
+                .vector(&halves, span)
+                .map_err(|error| syntax(error, span))?
+        }
+    };
+
+    cast_form(forest, ty, value, span)
 }
 
 fn build_keyword(forest: &mut Forest, out: Output<'_>, name: Sym, span: Span) -> Result<Datum> {

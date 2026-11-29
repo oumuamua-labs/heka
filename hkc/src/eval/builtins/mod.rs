@@ -20,7 +20,7 @@ use super::term::{self, Scalar, Term};
 use super::types::Type;
 use super::value::{Function, Kind, Map, Repr, Value, key_eq};
 
-const TYPES: [(&str, Type); 10] = [
+const TYPES: [(&str, Type); 11] = [
     ("bit", Type::Uint(1)),
     ("u8", Type::Uint(8)),
     ("u16", Type::Uint(16)),
@@ -31,6 +31,7 @@ const TYPES: [(&str, Type); 10] = [
     ("gf32", Type::Field(Tower::B32)),
     ("gf64", Type::Field(Tower::B64)),
     ("gf128", Type::Field(Tower::B128)),
+    ("gf256", Type::Field(Tower::B256)),
 ];
 
 type Run = fn(&mut Interpreter, &[Value], Span) -> Result<Value>;
@@ -433,7 +434,7 @@ fn items_of(coll: &Value) -> &[Value] {
 mod tests {
     use super::*;
 
-    const PRELUDE: [&str; 147] = [
+    const PRELUDE: [&str; 148] = [
         "*",
         "*%",
         "+",
@@ -494,6 +495,7 @@ mod tests {
         "get-in",
         "gf128",
         "gf16",
+        "gf256",
         "gf32",
         "gf64",
         "gf8",
