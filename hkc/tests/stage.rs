@@ -14,6 +14,7 @@ const GF256: &str = include_str!("programs/app/gf256.hk");
 const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const MERKLE: &str = include_str!("programs/lib/merkle.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
+const BINDING: &str = include_str!("../../heka-std/hk/hekate/keccak.hk");
 
 const COMPRESS: &str = "(ns app.b3 (:require [lib.blake3 :as b3]))\n\
                         (defcircuit compress [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t\n\
@@ -30,6 +31,9 @@ const PERMUTE: &str = "(ns app.keccak (:require [lib.keccak :as k]))\n\
 const HASH: &str = "(ns app.sponge (:require [hekate.sponge :as sponge] [lib.keccak :as k]))\n\
                     (defcircuit hash [^:secret ^[[u64 17] 2] blocks]\n\
                       (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))";
+
+const NATIVE: &str = "(ns app.native (:require [hekate.keccak :as keccak]))\n\
+                      (defcircuit f [^:secret ^[u64 25] a] (publish (keccak/f1600 a)))";
 
 const PIECES: &str = "(ns app.pieces)\n\
                       (def LO [(as gf128 3) (as gf128 7)])\n\
@@ -130,11 +134,13 @@ fn corpus() -> Vec<(Session, &'static str, &'static [&'static str])> {
     let mut compress = Session::new(&[("blake3.hk", BLAKE3)]);
     let mut permute = Session::new(&[("keccak.hk", KECCAK)]);
     let mut hash = Session::new(&[("keccak.hk", KECCAK), ("sponge.hk", SPONGE)]);
+    let mut native = Session::new(&[("hekate/keccak.hk", BINDING)]);
 
     root.load("test.hk", ROOT);
     compress.load("test.hk", COMPRESS);
     permute.load("test.hk", PERMUTE);
     hash.load("test.hk", HASH);
+    native.load("test.hk", NATIVE);
 
     vec![
         (Session::new(&[("fib.hk", FIB)]), "app.fib/fib", &["10"]),
@@ -142,6 +148,7 @@ fn corpus() -> Vec<(Session, &'static str, &'static [&'static str])> {
         (compress, "app.b3/compress", &[]),
         (permute, "app.keccak/f", &[]),
         (hash, "app.sponge/hash", &[]),
+        (native, "app.native/f", &[]),
         (
             Session::new(&[("gf256.hk", GF256)]),
             "app.gf256/horner",
