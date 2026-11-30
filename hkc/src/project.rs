@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::iter;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -40,6 +41,42 @@ pub(crate) const KEYWORDS: [&str; 51] = [
     "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
     "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
 ];
+
+/// Static argument of instance, Heka source written in
+/// the manifest or held in `.hkd` file of the package.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "expected Heka source or `{ file = \"<path>.hkd\" }` with no other key"
+)]
+pub enum Static {
+    /// Heka source written in the manifest.
+    Source(String),
+
+    /// Path of `.hkd` file of Heka source, relative to the package.
+    File { file: String },
+}
+
+impl fmt::Display for Static {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(text) => f.write_str(text),
+            Self::File { file } => write!(f, "{{ file = {} }}", crate::emit::quoted(file)),
+        }
+    }
+}
+
+/// Static argument as evaluated, beside the path of its file
+/// and the blake3 digest of the bytes it was evaluated from.
+#[derive(Debug)]
+pub struct Loaded {
+    /// Value the static evaluates to.
+    pub value: Value,
+
+    /// Path and digest of its file, none for source in the manifest.
+    pub file: Option<(String, blake3::Hash)>,
+}
 
 /// The Heka roots a project's namespaces resolve under,
 /// with the package that owns each root.
@@ -236,15 +273,15 @@ impl Project {
         self.load(interp, sources, file)
     }
 
-    /// Loads the namespace of `circuit`, written `namespace/name`,
-    /// then evaluates `statics` in order, each one Heka source.
+    /// Loads the namespace of `circuit`, written `namespace/name`, then
+    /// evaluates `statics` in order, each file read once and hashed.
     pub fn load_circuit(
         &self,
         interp: &mut Interpreter,
         sources: &mut SourceMap,
         circuit: &str,
-        statics: &[String],
-    ) -> Result<Vec<Value>, Diagnostic> {
+        statics: &[Static],
+    ) -> Result<Vec<Loaded>, Diagnostic> {
         let Some((namespace, _)) = circuit.split_once('/') else {
             return Err(Diagnostic::error(
                 None,
@@ -254,13 +291,73 @@ impl Project {
 
         self.load_namespace(interp, sources, namespace)?;
 
-        let mut values = Vec::with_capacity(statics.len());
-        for (at, text) in statics.iter().enumerate() {
-            let file = sources.load(&format!("static {}", at + 1), text.as_bytes().to_vec())?;
-            values.push(interp.load(sources, file)?);
+        let mut loaded = Vec::with_capacity(statics.len());
+        for (at, entry) in statics.iter().enumerate() {
+            let (id, file) = match entry {
+                Static::Source(text) => {
+                    let name = format!("static {}", at + 1);
+
+                    (sources.load(&name, text.as_bytes().to_vec())?, None)
+                }
+                Static::File { file } => {
+                    let (id, digest) = self.load_static(sources, file)?;
+
+                    (id, Some((file.clone(), digest)))
+                }
+            };
+
+            loaded.push(Loaded {
+                value: interp.load(sources, id)?,
+                file,
+            });
         }
 
-        Ok(values)
+        Ok(loaded)
+    }
+
+    fn load_static(
+        &self,
+        sources: &mut SourceMap,
+        file: &str,
+    ) -> Result<(FileId, blake3::Hash), Diagnostic> {
+        let fail = |message: String| Diagnostic::error(None, message);
+
+        let Some(target) = &self.target else {
+            return Err(fail(format!(
+                "static file {file} names no file of a package"
+            )));
+        };
+
+        if !inside(Path::new(file)) {
+            return Err(fail(format!(
+                "static file {file} names no file inside the package"
+            )));
+        }
+
+        let unreadable =
+            |error: io::Error| fail(format!("cannot read static file {file}: {error}"));
+
+        let dir = fs::canonicalize(&target.dir).map_err(unreadable)?;
+        let path = fs::canonicalize(target.dir.join(file)).map_err(unreadable)?;
+
+        if !path.starts_with(&dir) {
+            return Err(fail(format!(
+                "static file {file} leaves the package at {}",
+                target.dir.display()
+            )));
+        }
+
+        if path.extension().is_none_or(|ext| ext != "hkd") {
+            return Err(fail(format!(
+                "static file {file} resolves to {}, which is no `.hkd` file",
+                path.display()
+            )));
+        }
+
+        let text = fs::read(&path).map_err(unreadable)?;
+        let digest = blake3::hash(&text);
+
+        Ok((sources.load_module(&dir, file, text)?, digest))
     }
 
     fn order(
@@ -447,9 +544,10 @@ pub struct Instance {
     /// Circuit it compiles, as `namespace/name`.
     pub circuit: String,
 
-    /// Static arguments in parameter order, each Heka source.
+    /// Static arguments in parameter order, each Heka source
+    /// written inline or held in `.hkd` file of the package.
     #[serde(default)]
-    pub statics: Vec<String>,
+    pub statics: Vec<Static>,
 
     /// Inputs `hkc test` runs beside those it draws, per vector one
     /// Heka source per non-static parameter, in parameter order.
@@ -830,19 +928,26 @@ fn target(package: &Package) -> Result<Target, Diagnostic> {
                 instance.name
             )));
         }
+
+        for entry in &instance.statics {
+            let Static::File { file } = entry else {
+                continue;
+            };
+
+            let path = Path::new(file);
+
+            if !inside(path) || path.extension().is_none_or(|ext| ext != "hkd") {
+                return Err(fail(format!(
+                    "instance `{}`: static file {file} names no `.hkd` file inside the package",
+                    instance.name
+                )));
+            }
+        }
     }
 
     let out = out.as_deref().unwrap_or(DEFAULT_OUT);
 
-    let named = Path::new(out)
-        .components()
-        .try_fold(false, |named, part| match part {
-            Component::Normal(_) => Some(true),
-            Component::CurDir => Some(named),
-            _ => None,
-        });
-
-    if named != Some(true) {
+    if !inside(Path::new(out)) {
         return Err(fail(format!(
             "`out` {out} names no directory inside the package"
         )));
@@ -929,4 +1034,14 @@ fn identifier(name: &str) -> bool {
     let rest = chars.all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit());
 
     starts && rest && name != "_" && name != RUNTIME && !KEYWORDS.contains(&name)
+}
+
+fn inside(path: &Path) -> bool {
+    let named = path.components().try_fold(false, |named, part| match part {
+        Component::Normal(_) => Some(true),
+        Component::CurDir => Some(named),
+        _ => None,
+    });
+
+    named == Some(true)
 }

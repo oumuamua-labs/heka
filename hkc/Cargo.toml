@@ -28,6 +28,7 @@ hekate-core.workspace = true
 hekate-crypto.workspace = true
 hekate-gadgets.workspace = true
 hekate-program.workspace = true
+blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
@@ -40,7 +41,6 @@ hekate-keccak.workspace = true
 hekate-scribble.workspace = true
 hekate-sdk = { workspace = true, features = ["std"] }
 hekate-testkit = { workspace = true, features = ["blake3", "public"] }
-blake3.workspace = true
 keccak.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
