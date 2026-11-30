@@ -11,10 +11,10 @@ use super::field::{self, Limbs, Tower};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Kernel {
     /// Op of the entry, the case `fill` dispatches on.
-    pub(crate) lowering: Lowering,
+    pub lowering: Lowering,
 
     /// Bits each operand holds, the degree for field operands.
-    pub(crate) width: u16,
+    pub width: u16,
 }
 
 impl Kernel {
@@ -139,7 +139,7 @@ pub enum Cell {
 
 /// How one op becomes constraints, the case `constrain` and `fill` dispatch on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Lowering {
+pub enum Lowering {
     /// `x + y`, its top carry held at zero when `checked`.
     Add { checked: bool },
 
@@ -191,7 +191,7 @@ pub(crate) enum Lowering {
 
 /// Boolean gate, applied to each pair of bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Gate {
+pub enum Gate {
     /// `x · y`.
     And,
 
@@ -205,7 +205,7 @@ pub(crate) enum Gate {
 /// Where each result bit comes from among the operand bits. Amounts
 /// arrive reduced to the width at most, which `fill` relies on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Index {
+pub enum Index {
     /// Bits moved toward the top by this many places, zeros below.
     Shl(u8),
 
@@ -234,7 +234,7 @@ pub(crate) enum Index {
 
 /// Mask of the low `width` bits. Widths of 128 and more
 /// give all ones, where the plain shift would overflow.
-pub(crate) fn mask(width: u32) -> u128 {
+pub fn mask(width: u32) -> u128 {
     match width {
         128.. => u128::MAX,
         _ => (1 << width) - 1,

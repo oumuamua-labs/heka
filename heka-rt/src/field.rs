@@ -7,13 +7,13 @@ use hekate_math::{
 };
 
 /// Reads and writes the bits a hekate-math field type holds.
-pub(crate) trait Raw: HardwareField {
+pub trait Raw: HardwareField {
     fn of(limbs: Limbs) -> Self;
     fn raw(self) -> Limbs;
 }
 
 /// Bits of one field element, low 128 first, the high limb zero below `gf256`.
-pub(crate) type Limbs = [u128; 2];
+pub type Limbs = [u128; 2];
 
 macro_rules! impl_raw {
     ($($block:ty),*) => {
@@ -77,14 +77,14 @@ impl Tower {
         }
     }
 
-    pub(crate) fn limbs(self) -> u32 {
+    pub fn limbs(self) -> u32 {
         match self {
             Self::B8 | Self::B16 | Self::B32 | Self::B64 | Self::B128 => 1,
             Self::B256 => 2,
         }
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::B8 => "gf8",
             Self::B16 => "gf16",
@@ -96,7 +96,7 @@ impl Tower {
     }
 }
 
-pub(crate) fn flat(tower: Tower, coordinates: Limbs) -> Limbs {
+pub fn flat(tower: Tower, coordinates: Limbs) -> Limbs {
     match tower {
         Tower::B8 => to_flat::<Block8>(coordinates),
         Tower::B16 => to_flat::<Block16>(coordinates),
@@ -107,7 +107,7 @@ pub(crate) fn flat(tower: Tower, coordinates: Limbs) -> Limbs {
     }
 }
 
-pub(crate) fn coordinates(tower: Tower, flat: Limbs) -> Limbs {
+pub fn coordinates(tower: Tower, flat: Limbs) -> Limbs {
     match tower {
         Tower::B8 => to_tower::<Block8>(flat),
         Tower::B16 => to_tower::<Block16>(flat),
@@ -118,7 +118,7 @@ pub(crate) fn coordinates(tower: Tower, flat: Limbs) -> Limbs {
     }
 }
 
-pub(crate) fn mul(tower: Tower, a: Limbs, b: Limbs) -> Limbs {
+pub fn mul(tower: Tower, a: Limbs, b: Limbs) -> Limbs {
     match tower {
         Tower::B8 => flat_mul::<Block8>(a, b),
         Tower::B16 => flat_mul::<Block16>(a, b),
@@ -129,7 +129,7 @@ pub(crate) fn mul(tower: Tower, a: Limbs, b: Limbs) -> Limbs {
     }
 }
 
-pub(crate) fn invert(tower: Tower, flat: Limbs) -> Limbs {
+pub fn invert(tower: Tower, flat: Limbs) -> Limbs {
     match tower {
         Tower::B8 => flat_invert::<Block8>(flat),
         Tower::B16 => flat_invert::<Block16>(flat),
@@ -142,7 +142,7 @@ pub(crate) fn invert(tower: Tower, flat: Limbs) -> Limbs {
 
 /// Embeds flat element `flat` of `from` into the flat basis
 /// of `to`, none where `to` is narrower than `from`.
-pub(crate) fn promote(from: Tower, to: Tower, flat: Limbs) -> Option<Limbs> {
+pub fn promote(from: Tower, to: Tower, flat: Limbs) -> Option<Limbs> {
     let promoted = match (from, to) {
         (Tower::B8, Tower::B8)
         | (Tower::B16, Tower::B16)
@@ -177,16 +177,22 @@ pub(crate) fn promote(from: Tower, to: Tower, flat: Limbs) -> Option<Limbs> {
     Some(promoted)
 }
 
-/// Gives coordinates whose bit `place` alone is set, panicking past bit 255.
-pub(crate) fn bit(place: usize) -> Limbs {
+/// Gives coordinates whose bit `place` alone is set.
+///
+/// # Panics
+/// Place past bit 255.
+pub fn bit(place: usize) -> Limbs {
     let mut limbs = [0; 2];
     limbs[place / 128] = 1 << (place % 128);
 
     limbs
 }
 
-/// Reads `width` bits, at most 128, of `limbs` from bit `at` on, panicking past bit 255.
-pub(crate) fn bits(limbs: Limbs, at: u32, width: u32) -> u128 {
+/// Reads `width` bits, at most 128, of `limbs` from bit `at` on.
+///
+/// # Panics
+/// Bits past 255.
+pub fn bits(limbs: Limbs, at: u32, width: u32) -> u128 {
     let (limb, shift) = ((at / 128) as usize, at % 128);
 
     let shifted = match shift + width > 128 {
@@ -201,8 +207,11 @@ pub(crate) fn bits(limbs: Limbs, at: u32, width: u32) -> u128 {
     }
 }
 
-/// ORs `width` bits of `chunk`, at most 128, into `limbs` from bit `at` on, panicking past bit 255.
-pub(crate) fn place(limbs: &mut Limbs, chunk: u128, at: u32, width: u32) {
+/// ORs `width` bits of `chunk`, at most 128, into `limbs` from bit `at` on.
+///
+/// # Panics
+/// Bits past 255.
+pub fn place(limbs: &mut Limbs, chunk: u128, at: u32, width: u32) {
     let (limb, shift) = ((at / 128) as usize, at % 128);
 
     limbs[limb] |= chunk << shift;
@@ -213,7 +222,7 @@ pub(crate) fn place(limbs: &mut Limbs, chunk: u128, at: u32, width: u32) {
 }
 
 /// Reads bit `at` of the tower coordinates of flat element `flat`.
-pub(crate) fn tower_bit(tower: Tower, flat: Limbs, at: u32) -> u128 {
+pub fn tower_bit(tower: Tower, flat: Limbs, at: u32) -> u128 {
     match tower {
         Tower::B8 => flat_tower_bit::<Block8>(flat, at),
         Tower::B16 => flat_tower_bit::<Block16>(flat, at),

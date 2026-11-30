@@ -14,23 +14,23 @@ const UNREAD: errors::Error = errors::Error::InvariantViolation {
 
 /// Constraints of one table as the arena hekate's builder
 /// allocates them, each range a start and length into an array.
-pub(crate) struct Constraints<'c> {
+pub struct Constraints<'c> {
     /// Nodes in arena order, each operand an earlier node.
-    pub(crate) nodes: Cow<'c, [Node]>,
+    pub nodes: Cow<'c, [Node]>,
 
     /// Operands of every sum, each sum holding one range of them.
-    pub(crate) terms: Cow<'c, [u32]>,
+    pub terms: Cow<'c, [u32]>,
 
     /// Tower coordinates of every constant and scale factor.
-    pub(crate) values: Cow<'c, [[u128; 2]]>,
+    pub values: Cow<'c, [[u128; 2]]>,
 
     /// Root nodes in constraint order, each with its label.
-    pub(crate) roots: Cow<'c, [(u32, Option<&'static str>)]>,
+    pub roots: Cow<'c, [(u32, Option<&'static str>)]>,
 }
 
 /// Node of the arena, one call of hekate's builder each.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Node {
+pub enum Node {
     /// Cell of this row in the virtual column.
     Col(u32),
 
@@ -58,7 +58,7 @@ pub(crate) enum Node {
 ///
 /// # Errors
 /// Node reading a node, term or value past those before it.
-pub(crate) fn replay<F: TowerField + From<Block256>>(
+pub fn replay<F: TowerField + From<Block256>>(
     cs: &ConstraintSystem<F>,
     constraints: &Constraints<'_>,
 ) -> errors::Result<()> {
