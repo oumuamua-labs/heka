@@ -9,7 +9,8 @@ mod seq;
 
 use std::borrow::Cow;
 
-use crate::rt::field::Tower;
+use heka_rt::field::Tower;
+
 use crate::source::Span;
 use crate::syntax::forest::Datum;
 
@@ -434,7 +435,7 @@ fn items_of(coll: &Value) -> &[Value] {
 mod tests {
     use super::*;
 
-    const PRELUDE: [&str; 148] = [
+    const PRELUDE: [&str; 150] = [
         "*",
         "*%",
         "+",
@@ -479,6 +480,7 @@ mod tests {
         "dec",
         "defn",
         "defn-",
+        "defnative",
         "dissoc",
         "drop",
         "drop-while",
@@ -527,6 +529,7 @@ mod tests {
         "min",
         "mod",
         "name",
+        "native",
         "next",
         "nil?",
         "not",

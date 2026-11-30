@@ -6,6 +6,8 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use heka_rt::field::Tower;
+
 use crate::eval::Interpreter;
 use crate::eval::check;
 use crate::eval::fault::{Fault, Result};
@@ -14,7 +16,6 @@ use crate::eval::value::{
     Field, Function, Lanes, Map, Meta, Repr, Seq, Set, Static, Value, Word, combine, depth_over,
     invert_all, key_eq,
 };
-use crate::rt::field::Tower;
 use crate::source::Span;
 use crate::syntax::forest::MAX_DEPTH;
 

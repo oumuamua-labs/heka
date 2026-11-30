@@ -13,6 +13,7 @@ use super::Builtin;
 pub(super) static BUILTINS: &[Builtin] = &[
     Builtin::syntax("defn", defn),
     Builtin::syntax("defn-", defn_private),
+    Builtin::syntax("defnative", defnative),
     Builtin::syntax("->", thread_first),
     Builtin::syntax("->>", thread_last),
     Builtin::syntax("when", when),
@@ -29,6 +30,92 @@ fn defn(interp: &mut Interpreter, datum: Datum, span: Span) -> Result<Datum> {
 
 fn defn_private(interp: &mut Interpreter, datum: Datum, span: Span) -> Result<Datum> {
     define(interp, datum, span, true)
+}
+
+fn defnative(interp: &mut Interpreter, datum: Datum, span: Span) -> Result<Datum> {
+    const SHAPE: &str = "name, typed parameter vector, `->`, result type and `{:rust path}`";
+
+    let items = items(interp, datum);
+
+    let [head, name, params, arrow, result, options] = items[..] else {
+        return Err(form("defnative", SHAPE));
+    };
+
+    let arrowed = matches!(
+        interp.forest.kind(arrow),
+        Kind::Symbol(sym) if interp.forest.name(sym) == "->"
+    );
+
+    let (Kind::Symbol(_), Kind::Vector(params), true) = (
+        interp.forest.kind(name),
+        interp.forest.kind(params),
+        arrowed,
+    ) else {
+        return Err(form("defnative", SHAPE));
+    };
+
+    let mut types = Vec::with_capacity(interp.forest.items(params).len());
+    for &param in interp.forest.items(params) {
+        match (interp.forest.kind(param), interp.forest.meta(param)) {
+            (Kind::Symbol(_), &[ty])
+                if !matches!(interp.forest.kind(ty), Kind::Keyword(_) | Kind::Map(_)) =>
+            {
+                types.push(ty)
+            }
+            _ => {
+                return Err(form(
+                    "defnative",
+                    "symbol with one type annotation and no other metadata for each parameter",
+                ));
+            }
+        }
+    }
+
+    let path = match interp.forest.kind(options) {
+        Kind::Map(entries) => match interp.forest.items(entries) {
+            &[key, path] => {
+                let keyed = matches!(
+                    interp.forest.kind(key),
+                    Kind::Keyword(sym) if interp.forest.name(sym) == "rust"
+                );
+
+                match (keyed, interp.forest.kind(path)) {
+                    (true, Kind::Symbol(_)) => Some(path),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let Some(path) = path else {
+        return Err(form(
+            "defnative",
+            "`{:rust path}` naming the native's Rust path",
+        ));
+    };
+
+    let head_span = interp.forest.span(head);
+    let path_span = interp.forest.span(path);
+    let params_span = interp.forest.span(items[2]);
+
+    let native = symbol(interp, "heka.core/native", head_span)?;
+
+    let quoted = interp
+        .forest
+        .quoted(Quote::Plain, path, path_span)
+        .map_err(|error| syntax(error, path_span))?;
+
+    let types = interp
+        .forest
+        .vector(&types, params_span)
+        .map_err(|error| syntax(error, params_span))?;
+
+    let call = list(interp, &[native, quoted, types, result], span)?;
+    let def = symbol(interp, "def", head_span)?;
+
+    list(interp, &[def, name, call], span)
 }
 
 fn thread_first(interp: &mut Interpreter, datum: Datum, _: Span) -> Result<Datum> {

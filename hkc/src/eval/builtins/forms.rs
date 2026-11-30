@@ -8,9 +8,10 @@ use crate::eval::check;
 use crate::eval::data;
 use crate::eval::fault::{self, Fault, Result, Tag};
 use crate::eval::machine::{Expander, expander, rewrite};
+use crate::eval::native;
 use crate::eval::term::{Op, Scalar, Term};
 use crate::eval::types::decimal;
-use crate::eval::value::{Kind, Repr, Symbol, Text, Value};
+use crate::eval::value::{Function, Kind, Repr, Symbol, Text, Value};
 use crate::source::Span;
 use crate::syntax::forest::{Datum, valid_name};
 
@@ -50,6 +51,7 @@ pub(super) static BUILTINS: &[Builtin] = &[
     Builtin::effect("publish", 1, Some(1), publish),
     Builtin::effect("hint", 1, Some(1), hint),
     Builtin::effect("commit", 1, Some(1), commit),
+    Builtin::pure("native", 3, Some(3), native),
 ];
 
 /// A `macroexpand` or `macroexpand-1`
@@ -348,6 +350,22 @@ fn commit(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value>
         true => check::ops::commit(interp, &args[0], span),
         false => Ok(args[0].clone()),
     }
+}
+
+/// Returns the function `defnative` binds, the linked native
+/// at its Rust path symbol on its parameter and result types.
+fn native(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+    let Repr::Symbol(path) = &args[0].0 else {
+        return Err(argument("native", "symbol of a Rust path", &args[0]));
+    };
+
+    let Repr::Vector(params) = &args[1].0 else {
+        return Err(argument("native", "vector of parameter types", &args[1]));
+    };
+
+    let bound = native::bind(interp, path.name, params.clone(), args[2].clone())?;
+
+    Ok(Value::func(Function::Native(bound)))
 }
 
 fn is_true(_: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
