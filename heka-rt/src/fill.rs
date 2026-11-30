@@ -4,6 +4,7 @@
 
 use std::{fmt, mem};
 
+use hekate_core::errors;
 use hekate_core::trace::{ColumnTrace, ColumnType, TraceBuilder};
 use hekate_math::{Bit, Block8, Block16, Block32, Block64, Block128, Flat, TowerField};
 use hekate_program::{ProgramInstance, ProgramWitness};
@@ -41,6 +42,18 @@ pub enum Error {
 
     /// Widening into narrower field, which no lowering builds.
     Narrowing,
+
+    /// Native table whose hooks are missing.
+    Unhooked { table: u32 },
+
+    /// Native table whose blocks some call leaves unanswered.
+    Unanswered { table: u32 },
+
+    /// Native table whose traces other in count than its native's tables.
+    Tables { table: u32 },
+
+    /// Refusal of the hooks of native `table`.
+    Hook { table: u32, error: errors::Error },
 }
 
 impl fmt::Display for Error {
@@ -62,11 +75,39 @@ impl fmt::Display for Error {
                 write!(f, "mounted table {table} other in height than its host")
             }
             Self::Narrowing => f.write_str("widening into narrower field"),
+            Self::Unhooked { table } => write!(f, "native table {table} without hooks"),
+            Self::Unanswered { table } => {
+                write!(f, "native table {table} with blocks no call answers")
+            }
+            Self::Tables { table } => {
+                write!(
+                    f,
+                    "native table {table} filling other count of traces than its tables"
+                )
+            }
+            Self::Hook { table, error } => {
+                write!(f, "hooks of native table {table} refuse: {error}")
+            }
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// Rust side of one native table, one call's results
+/// from its arguments and the table's traces.
+#[derive(Clone, Copy)]
+pub struct Native {
+    /// Writes one call's results from its arguments.
+    pub call: fn(&[Limbs], &mut [Limbs]) -> errors::Result<()>,
+
+    /// Fills the table's traces in the given rows
+    /// from every call's arguments, in block order.
+    pub traces: fn(&[Limbs], usize) -> errors::Result<Vec<ColumnTrace>>,
+
+    /// Traces `traces` gives, one per table of the native.
+    pub tables: usize,
+}
 
 struct Tape {
     builder: Option<TraceBuilder>,
@@ -79,6 +120,8 @@ struct Tape {
     inputs: Zeroizing<Vec<u128>>,
     fired: Vec<u32>,
     returns: Vec<Zeroizing<Vec<Limbs>>>,
+    asked: Zeroizing<Vec<Limbs>>,
+    answered: u32,
 }
 
 impl Tape {
@@ -86,13 +129,26 @@ impl Tape {
         let table = &plan.tables[at];
         let types = &plan.types[range(table.types)];
 
-        let builder = match table.rows {
-            0 => None,
-            rows => {
+        let builder = match (table.native, table.rows) {
+            (Some(_), _) | (None, 0) => None,
+            (None, rows) => {
                 let vars = rows.trailing_zeros() as usize;
 
                 Some(TraceBuilder::new_secret(types, vars).map_err(|_| Error::Rows)?)
             }
+        };
+
+        let asked = match table.native {
+            Some(_) => {
+                let width = plan
+                    .calls
+                    .iter()
+                    .find(|site| site.table as usize == at)
+                    .map_or(0, |site| site.args.1 as usize);
+
+                vec![[0, 0]; table.blocks as usize * width]
+            }
+            None => Vec::new(),
         };
 
         let mut flat = vec![false; types.len()];
@@ -127,6 +183,8 @@ impl Tape {
             inputs,
             fired: vec![0; table.calls.1 as usize],
             returns: vec![Zeroizing::default(); table.calls.1 as usize],
+            asked: Zeroizing::new(asked),
+            answered: 0,
         })
     }
 }
@@ -139,6 +197,7 @@ enum Row {
 
 struct Filler<'f> {
     plan: &'f Plan<'f>,
+    natives: &'f [Native],
     tapes: Vec<Tape>,
     publics: Vec<u128>,
     order: Vec<u32>,
@@ -523,8 +582,31 @@ impl Filler<'_> {
         }
 
         let target = site.table as usize;
-        let mut inputs = mem::take(&mut self.tapes[target].inputs);
+        let callee = site.first + block * site.per + self.tapes[table].fired[local];
 
+        self.tapes[table].fired[local] += 1;
+
+        let mut results = mem::take(&mut self.tapes[table].returns[local]);
+
+        match plan.tables[target].native {
+            Some(hooks) => self.answer(table, call, callee, hooks, &mut results)?,
+            None => {
+                self.feed(table, call);
+                self.block(target, callee, &mut results)?;
+            }
+        }
+
+        self.tapes[table].returns[local] = results;
+
+        Ok(())
+    }
+
+    fn feed(&mut self, table: usize, call: u32) {
+        let plan = self.plan;
+        let site = plan.calls[call as usize];
+        let target = site.table as usize;
+
+        let mut inputs = mem::take(&mut self.tapes[target].inputs);
         inputs.zeroize();
 
         for &arg in &plan.args[range(site.args)] {
@@ -538,16 +620,70 @@ impl Filler<'_> {
         }
 
         self.tapes[target].inputs = inputs;
+    }
 
-        let callee = site.first + block * site.per + self.tapes[table].fired[local];
+    fn answer(
+        &mut self,
+        table: usize,
+        call: u32,
+        callee: u32,
+        hooks: u16,
+        results: &mut Vec<Limbs>,
+    ) -> Result<(), Error> {
+        let plan = self.plan;
+        let site = plan.calls[call as usize];
+        let target = site.table as usize;
+        let args = &plan.args[range(site.args)];
 
-        self.tapes[table].fired[local] += 1;
+        let native = *self
+            .natives
+            .get(hooks as usize)
+            .ok_or(Error::Unhooked { table: site.table })?;
 
-        let mut results = mem::take(&mut self.tapes[table].returns[local]);
+        let mut asked = mem::take(&mut self.tapes[target].asked);
 
-        self.block(target, callee, &mut results)?;
+        if asked.len() != plan.tables[target].blocks as usize * args.len() {
+            return Err(Error::Miscount);
+        }
 
-        self.tapes[table].returns[local] = results;
+        let start = callee as usize * args.len();
+        let slot = asked
+            .get_mut(start..start + args.len())
+            .ok_or(Error::Miscount)?;
+
+        for (leaf, &arg) in slot.iter_mut().zip(args) {
+            *leaf = self.arg(table, arg, Row::Now);
+        }
+
+        results.zeroize();
+        results.resize(site.results.1 as usize, [0, 0]);
+
+        (native.call)(slot, results).map_err(|error| Error::Hook {
+            table: site.table,
+            error,
+        })?;
+
+        let nodes = &plan.nodes[range(site.results)];
+        for (leaf, node) in results.iter().zip(nodes) {
+            let fits = node.field.is_none()
+                && leaf[1] == 0
+                && leaf[0]
+                    .checked_shr(u32::from(node.width))
+                    .is_none_or(|rest| rest == 0);
+
+            if !fits {
+                return Err(Error::Hook {
+                    table: site.table,
+                    error: errors::Error::Protocol {
+                        protocol: "native",
+                        message: "result past the width of its word",
+                    },
+                });
+            }
+        }
+
+        self.tapes[target].asked = asked;
+        self.tapes[target].answered += 1;
 
         Ok(())
     }
@@ -714,12 +850,16 @@ impl Filler<'_> {
     }
 }
 
-/// Fills the trace of every table of `plan` from the main table's
-/// `inputs`, row by row, and gives the instance of its public
-/// slots with the witness, the called tables in build order.
-pub(crate) fn fill<F: TowerField>(
+/// Fills every table of `plan` from the main table's `inputs` row by
+/// row, native tables through `natives`, and gives the instance of its
+/// public slots with the witness, the called tables in build order.
+///
+/// # Panics
+/// Plan whose ranges reach past its own arrays.
+pub fn fill<F: TowerField>(
     plan: &Plan<'_>,
     mut inputs: Zeroizing<Vec<u128>>,
+    natives: &[Native],
 ) -> Result<(ProgramInstance<F>, ProgramWitness<F>), Error> {
     let main = plan.tables.first().ok_or(Error::NoRows)?;
     let expected = plan.inputs(0);
@@ -747,6 +887,7 @@ pub(crate) fn fill<F: TowerField>(
 
     let mut filler = Filler {
         plan,
+        natives,
         tapes,
         publics: vec![0; plan.slots.len()],
         order,
@@ -758,26 +899,31 @@ pub(crate) fn fill<F: TowerField>(
     filler.block(0, 0, &mut results)?;
 
     for table in 0..plan.tables.len() {
-        filler.padding(table)?;
+        if plan.tables[table].native.is_none() {
+            filler.padding(table)?;
+        }
     }
 
     let rows = main.rows as usize;
     let publics = filler.publics.iter().map(|&value| F::from(value)).collect();
 
-    let mut traces: Vec<Option<ColumnTrace>> = filler
-        .tapes
-        .into_iter()
-        .map(|tape| tape.builder.map(TraceBuilder::build))
-        .collect();
+    let mut answers = Vec::with_capacity(plan.tables.len());
+    let mut traces = Vec::with_capacity(plan.tables.len());
+
+    for (table, tape) in filler.tapes.into_iter().enumerate() {
+        answers.push(answered(plan, natives, table, &tape)?);
+        traces.push(tape.builder.map(TraceBuilder::build));
+    }
 
     let main = merged(plan, &mut traces, 0)?.ok_or(Error::NoRows)?;
 
     let mut chiplets = Vec::new();
-    for table in 1..plan.tables.len() {
-        if plan.tables[table].host.is_none()
-            && let Some(trace) = merged(plan, &mut traces, table)?
-        {
-            chiplets.push(trace);
+    for (table, answer) in answers.into_iter().enumerate().skip(1) {
+        let hosted = plan.tables[table].host.is_some();
+        match answer {
+            Some(own) => chiplets.extend(own),
+            None if hosted => {}
+            None => chiplets.extend(merged(plan, &mut traces, table)?),
         }
     }
 
@@ -789,9 +935,9 @@ pub(crate) fn fill<F: TowerField>(
 /// Passes word input `value` on when it holds no bit past `width`,
 /// the range that Rust's next wider integer leaves open.
 pub fn word(value: u128, width: u8) -> Result<u128, Error> {
-    match value >> width {
-        0 => Ok(value),
-        _ => Err(Error::Wide { width }),
+    match value.checked_shr(u32::from(width)) {
+        Some(0) | None => Ok(value),
+        Some(_) => Err(Error::Wide { width }),
     }
 }
 
@@ -937,4 +1083,40 @@ fn merged(
     }
 
     Ok(own)
+}
+
+/// Takes the traces `table` fills from the calls
+/// `tape` recorded, none where Heka nodes fill it.
+fn answered(
+    plan: &Plan<'_>,
+    natives: &[Native],
+    table: usize,
+    tape: &Tape,
+) -> Result<Option<Vec<ColumnTrace>>, Error> {
+    let data = &plan.tables[table];
+    let Some(hooks) = data.native else {
+        return Ok(None);
+    };
+
+    let at = table as u32;
+
+    if tape.answered != data.blocks {
+        return Err(Error::Unanswered { table: at });
+    }
+
+    if data.rows == 0 {
+        return Ok(Some(Vec::new()));
+    }
+
+    let native = natives
+        .get(hooks as usize)
+        .ok_or(Error::Unhooked { table: at })?;
+
+    let traces = (native.traces)(&tape.asked, data.rows as usize)
+        .map_err(|error| Error::Hook { table: at, error })?;
+
+    match traces.len() == native.tables {
+        true => Ok(Some(traces)),
+        false => Err(Error::Tables { table: at }),
+    }
 }
