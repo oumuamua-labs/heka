@@ -11,7 +11,7 @@ use hekate_keccak::{
 use hekate_math::{Bit, Block64, Block256, TowerField};
 use hekate_program::expander::VirtualExpander;
 use hekate_program::{Air, Program, ProgramInstance, ProgramWitness};
-use hekate_sdk::preflight::TableId;
+use hekate_sdk::preflight::{TableId, preflight};
 use hekate_testkit::cell;
 use hekate_testkit::fault::{Check, Fault};
 use hekate_testkit::verdict::assert_rejected;
@@ -22,6 +22,7 @@ use hkc::source::SourceMap;
 
 const KECCAK: &str = include_str!("programs/lib/keccak.hk");
 const SPONGE: &str = include_str!("programs/hekate/sponge.hk");
+const BINDING: &str = include_str!("../../heka-std/hk/hekate/keccak.hk");
 
 const CIRCUITS: &str = "(ns app.kat (:require [hekate.sponge :as sponge] [lib.keccak :as k]))\n\
      (defcircuit f [^:secret ^[u64 25] a] (publish (k/keccak-f a)))\n\
@@ -31,6 +32,19 @@ const CIRCUITS: &str = "(ns app.kat (:require [hekate.sponge :as sponge] [lib.ke
        (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))\n\
      (defcircuit narrow [^:secret ^[[u64 9] 1] blocks]\n\
        (publish ((sponge/sponge k/keccak-f {:rate 9 :width 25 :out 8}) blocks)))";
+
+const NATIVE: &str = "(ns app.native (:require [hekate.keccak :as keccak]))\n\
+     (defnative g [^[u64 25] s] -> [u64 25] {:rust heka_std::keccak::F1600})\n\
+     (defcircuit f [^:secret ^[u64 25] a] (publish (keccak/f1600 a)))\n\
+     (defcircuit two [^:secret ^[[u64 25] 2] states] (publish (mapv keccak/f1600 states)))\n\
+     (defcircuit mixed [^:secret ^[[u64 25] 3] states]\n\
+       (publish [(keccak/f1600 (states 0)) (g (states 1)) (keccak/f1600 (states 2))]))\n\
+     (defcircuit idle [^:secret ^[u64 25] a]\n\
+       (publish (loop [i 0, ^u64 x (a 0)]\n\
+                  (if (< i 2)\n\
+                    (do (when (= i 7) (assert= ((keccak/f1600 a) 0) x)) (recur (inc i) x))\n\
+                    x))))\n\
+     (defcircuit open [^:public ^[u64 25] a] (publish (keccak/f1600 a)))";
 
 const BUS: &str = "lib.keccak/keccak-f::pair";
 const TWIN: TableId = TableId::Chiplet(0);
@@ -51,6 +65,8 @@ impl Session {
             ("keccak.hk", KECCAK),
             ("sponge.hk", SPONGE),
             ("kat.hk", CIRCUITS),
+            ("hekate/keccak.hk", BINDING),
+            ("native.hk", NATIVE),
         ] {
             session.value(name, text);
         }
@@ -175,6 +191,51 @@ fn phantom(stub: bool) {
     );
 }
 
+fn traded(circuit: &str, bus: &str) {
+    let mut session = Session::new();
+
+    let assembly = session.assembly(circuit);
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+
+    let inputs = [input(0), input(1)];
+    let outputs = inputs.map(keccak_f);
+    let honest = session.statement(&assembly, &states(&inputs));
+    let fault = Fault {
+        buses: &[bus],
+        ..Fault::NONE
+    };
+
+    // output_pairing.rs's block orders:
+    // the twin's blocks as called, then swapped.
+    for swapped in [false, true] {
+        let (instance, mut witness) = session.statement(&assembly, &states(&inputs));
+
+        let mut publics = instance.public_inputs().to_vec();
+        for (&first, &second) in outputs[0].iter().zip(&outputs[1]) {
+            trade(&mut witness.trace, &mut publics, first, second);
+        }
+
+        if swapped {
+            let twin = &mut witness.chiplet_traces[0];
+            for column in 0..twin.columns.len() {
+                for row in 0..KeccakChiplet::BLOCK_ROWS {
+                    cell::swap_rows(twin, column, row, KeccakChiplet::BLOCK_ROWS + row);
+                }
+            }
+        }
+
+        let forged = ProgramInstance::new(instance.num_rows(), publics);
+
+        assert_rejected(
+            &program,
+            (&honest.0, &honest.1),
+            (&forged, &witness),
+            fault,
+            &config(),
+        );
+    }
+}
+
 fn parity(twin: &ColumnTrace, calls: &[[u64; 25]]) {
     let calls: Vec<_> = calls.iter().map(|state| state.map(Block64)).collect();
     let reference = generate_keccak_trace(&calls, 1 << twin.num_vars).unwrap();
@@ -186,6 +247,25 @@ fn parity(twin: &ColumnTrace, calls: &[[u64; 25]]) {
             (TraceColumn::Bit(ours), TraceColumn::Bit(theirs)) => apart(ours, theirs),
             (TraceColumn::B32(ours), TraceColumn::B32(theirs)) => apart(ours, theirs),
             (TraceColumn::B64(ours), TraceColumn::B64(theirs)) => apart(ours, theirs),
+            _ => Some(0),
+        };
+
+        assert_eq!(row, None, "column {at}");
+    }
+}
+
+fn same(ours: &ColumnTrace, theirs: &ColumnTrace) {
+    assert_eq!(ours.num_vars, theirs.num_vars);
+    assert_eq!(ours.columns.len(), theirs.columns.len());
+
+    for (at, (ours, theirs)) in ours.columns.iter().zip(&theirs.columns).enumerate() {
+        let row = match (ours, theirs) {
+            (TraceColumn::Bit(ours), TraceColumn::Bit(theirs)) => apart(ours, theirs),
+            (TraceColumn::B8(ours), TraceColumn::B8(theirs)) => apart(ours, theirs),
+            (TraceColumn::B16(ours), TraceColumn::B16(theirs)) => apart(ours, theirs),
+            (TraceColumn::B32(ours), TraceColumn::B32(theirs)) => apart(ours, theirs),
+            (TraceColumn::B64(ours), TraceColumn::B64(theirs)) => apart(ours, theirs),
+            (TraceColumn::B128(ours), TraceColumn::B128(theirs)) => apart(ours, theirs),
             _ => Some(0),
         };
 
@@ -376,47 +456,7 @@ fn three_calls_trace() {
 
 #[test]
 fn traded_outputs_rejected() {
-    let mut session = Session::new();
-
-    let assembly = session.assembly("app.kat/two");
-    let program = assembly.build::<Block256>(&session.interp).unwrap();
-
-    let inputs = [input(0), input(1)];
-    let outputs = inputs.map(keccak_f);
-    let honest = session.statement(&assembly, &states(&inputs));
-    let fault = Fault {
-        buses: &[BUS],
-        ..Fault::NONE
-    };
-
-    // output_pairing.rs's block orders: the twin's blocks as called, then swapped
-    for swapped in [false, true] {
-        let (instance, mut witness) = session.statement(&assembly, &states(&inputs));
-
-        let mut publics = instance.public_inputs().to_vec();
-        for (&first, &second) in outputs[0].iter().zip(&outputs[1]) {
-            trade(&mut witness.trace, &mut publics, first, second);
-        }
-
-        if swapped {
-            let twin = &mut witness.chiplet_traces[0];
-            for column in 0..twin.columns.len() {
-                for row in 0..KeccakChiplet::BLOCK_ROWS {
-                    cell::swap_rows(twin, column, row, KeccakChiplet::BLOCK_ROWS + row);
-                }
-            }
-        }
-
-        let forged = ProgramInstance::new(instance.num_rows(), publics);
-
-        assert_rejected(
-            &program,
-            (&honest.0, &honest.1),
-            (&forged, &witness),
-            fault,
-            &config(),
-        );
-    }
+    traded("app.kat/two", BUS);
 }
 
 #[test]
@@ -515,6 +555,160 @@ fn padded_lane_rejected() {
         &program,
         (&honest.0, &honest.1),
         (&instance, &witness),
+        fault,
+        &config(),
+    );
+}
+
+#[test]
+fn native_evaluates() {
+    let mut session = Session::new();
+
+    let state = input(0);
+    let probe = format!(
+        "(ns probe (:require [hekate.keccak :as keccak]))\n\
+         (= (keccak/f1600 {}) (as [u64 25] {}))",
+        vector(&state),
+        vector(&keccak_f(state))
+    );
+
+    let value = session.value("probe.hk", &probe);
+
+    assert_eq!(session.interp.print(&value).unwrap(), "true");
+}
+
+#[test]
+fn native_trace() {
+    let mut session = Session::new();
+
+    let cases = [
+        ("f", vector(&input(0)), vec![input(0)]),
+        ("f", vector(&[0; 25]), vec![[0; 25]]),
+        (
+            "two",
+            states(&[input(0), input(1)]),
+            vec![input(0), input(1)],
+        ),
+    ];
+
+    for (circuit, text, calls) in cases {
+        let twin = session.assembly(&format!("app.kat/{circuit}"));
+        let native = session.assembly(&format!("app.native/{circuit}"));
+        let (twin_instance, twin_witness) = session.statement(&twin, &text);
+        let (instance, witness) = session.statement(&native, &text);
+
+        assert_eq!(instance.public_inputs(), twin_instance.public_inputs());
+        assert_eq!(witness.chiplet_traces.len(), 1);
+
+        parity(&witness.chiplet_traces[0], &calls);
+        same(&witness.trace, &twin_witness.trace);
+    }
+}
+
+#[test]
+fn native_traded_outputs_rejected() {
+    traded("app.native/two", KeccakChiplet::BUS_ID);
+}
+
+#[test]
+fn native_bindings_share_table() {
+    let mut session = Session::new();
+
+    let assembly = session.assembly("app.native/mixed");
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+
+    let inputs = [input(0), input(1), input(2)];
+    let (instance, witness) = session.statement(&assembly, &states(&inputs));
+    let report = preflight(&program, &instance, &witness).unwrap();
+
+    assert!(report.is_clean(), "{report}");
+    assert_eq!(witness.chiplet_traces.len(), 1);
+
+    parity(&witness.chiplet_traces[0], &inputs);
+}
+
+#[test]
+fn native_idle_table() {
+    let mut session = Session::new();
+
+    let assembly = session.assembly("app.native/idle");
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+
+    assert_eq!(
+        assembly.natives().collect::<Vec<_>>(),
+        ["heka_std::keccak::F1600"]
+    );
+    assert!(assembly.native_chiplets().is_empty());
+
+    let state = input(0);
+    let (instance, witness) = session.statement(&assembly, &vector(&state));
+    let report = preflight(&program, &instance, &witness).unwrap();
+
+    assert!(report.is_clean(), "{report}");
+    assert!(witness.chiplet_traces.is_empty());
+    assert_eq!(instance.public_inputs(), publics(&state[..1]).as_slice());
+}
+
+#[test]
+fn native_forged_input_rejected() {
+    let mut session = Session::new();
+
+    let assembly = session.assembly("app.native/open");
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+
+    let (state, forged) = (input(0), input(1));
+    let (output, image) = (keccak_f(state), keccak_f(forged));
+    let honest = session.statement(&assembly, &vector(&state));
+    let (instance, mut witness) = session.statement(&assembly, &vector(&state));
+
+    let trace = &witness.trace;
+    let rows = 1 << trace.num_vars;
+
+    let mut ports = Vec::new();
+    for column in 0..trace.columns.len() {
+        if !matches!(trace.columns[column], TraceColumn::B64(_)) {
+            continue;
+        }
+
+        for row in 0..rows - 1 {
+            let (opened, closed) = (
+                cell::b64_at(trace, column, row),
+                cell::b64_at(trace, column, row + 1),
+            );
+
+            if let Some(lane) =
+                (0..25).find(|&lane| (opened, closed) == (state[lane], output[lane]))
+            {
+                ports.push((column, row, lane));
+            }
+        }
+    }
+
+    assert_eq!(ports.len(), 25);
+
+    let mut publics = instance.public_inputs().to_vec();
+    for (&first, &second) in output.iter().zip(&image) {
+        trade(&mut witness.trace, &mut publics, first, second);
+    }
+
+    for &(column, row, lane) in &ports {
+        cell::set_b64(&mut witness.trace, column, row, forged[lane]);
+    }
+
+    let chiplet = &mut witness.chiplet_traces[0];
+
+    *chiplet = generate_keccak_trace(&[forged.map(Block64)], 1 << chiplet.num_vars).unwrap();
+
+    let forged_instance = ProgramInstance::new(instance.num_rows(), publics);
+    let fault = Fault {
+        constraint_labels: &[(TableId::Main, "port native.hk:12:50")],
+        ..Fault::NONE
+    };
+
+    assert_rejected(
+        &program,
+        (&honest.0, &honest.1),
+        (&forged_instance, &witness),
         fault,
         &config(),
     );
