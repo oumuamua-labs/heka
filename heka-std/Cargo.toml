@@ -7,4 +7,20 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 authors.workspace = true
-description = "Runtime for Heka programs: the native chiplet interface and bindings for Hekate's core chiplets."
+description = "The native chiplet interface of Heka programs and bindings for Hekate's core chiplets."
+
+[package.metadata.heka]
+root = "hk"
+
+[features]
+blake3 = ["hekate-program/blake3"]
+sha2 = ["hekate-program/sha2"]
+sha3 = ["hekate-program/sha3"]
+shake256 = ["hekate-program/shake256"]
+
+[dependencies]
+hekate-core.workspace = true
+hekate-keccak.workspace = true
+hekate-math.workspace = true
+hekate-program = { workspace = true, features = ["std"] }
+zeroize.workspace = true

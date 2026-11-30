@@ -4,5 +4,5 @@
 
 (ns hekate.keccak)
 
-(defnative f [^[u64 25] state] -> [u64 25]
-  {:rust hekate_keccak::KeccakChiplet})
+(defnative f1600 [^[u64 25] state] -> [u64 25]
+  {:rust heka_std::keccak::F1600})
