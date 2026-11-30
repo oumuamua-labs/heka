@@ -45,6 +45,18 @@ statics = []
 program-id = "d311ea0643cad4c0b951ce54e747c71cf0a78c37d3968bf31de86f0dbaf89f7a"
 
 [[instance]]
+name = "native"
+circuit = "app.sponge/native"
+statics = []
+program-id = "6c508a446118dbbc0201e2c443eefeffab70f28dd6e55889b48fdfa35c6b26a6"
+
+[[instance]]
+name = "claim"
+circuit = "app.claim/claim"
+statics = ["2"]
+program-id = "2a5a487678e4797a0d0278e7aa2065d87419e0b312117dcb06a1656669c909cb"
+
+[[instance]]
 name = "flat"
 circuit = "app.sponge/flat"
 statics = []

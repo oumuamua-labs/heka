@@ -16,7 +16,7 @@
   (b3/chunk-cv (vec (concat (words acct) (repeat 8 0))) 32 0))
 
 (defn nullifier [^[u64 2] salt ^u64 epoch]
-  (vec (take 4 (keccak/f (vec (concat salt [epoch] (repeat 22 0)))))))
+  (vec (take 4 (keccak/f1600 (vec (concat salt [epoch] (repeat 22 0)))))))
 
 (defcircuit claim
   [^:static                       depth

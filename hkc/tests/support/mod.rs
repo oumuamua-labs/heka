@@ -19,7 +19,7 @@ pub const PROGRAMS: [(&str, &str); 10] = [
     ),
     (
         "hekate/keccak.hk",
-        include_str!("../programs/hekate/keccak.hk"),
+        include_str!("../../../heka-std/hk/hekate/keccak.hk"),
     ),
     (
         "hekate/pqc/mldsa.hk",

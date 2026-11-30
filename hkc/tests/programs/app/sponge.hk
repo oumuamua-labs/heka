@@ -3,11 +3,15 @@
 ;; SPDX-License-Identifier: MIT OR Apache-2.0
 
 (ns app.sponge
-  (:require [hekate.sponge :as sponge]
+  (:require [hekate.keccak :as keccak]
+            [hekate.sponge :as sponge]
             [lib.keccak :as k]))
 
 (defcircuit hash [^:secret ^[[u64 17] 2] blocks]
   (publish ((sponge/sponge k/keccak-f {:rate 17 :width 25 :out 4}) blocks)))
+
+(defcircuit native [^:secret ^[[u64 17] 2] blocks]
+  (publish ((sponge/sponge keccak/f1600 {:rate 17 :width 25 :out 4}) blocks)))
 
 (defcircuit flat [^:secret ^[u64 34] lanes]
   (publish (loop [i 0, s (vec (repeat 25 0))]
