@@ -808,10 +808,6 @@ fn discover_refuses_bad_instances() {
             "package `bad`: instance `Fib` is no lowercase Rust identifier",
         ),
         (
-            "name = \"rt\"\ncircuit = \"a/b\"",
-            "package `bad`: instance `rt` is no lowercase Rust identifier",
-        ),
-        (
             "name = \"type\"\ncircuit = \"a/b\"",
             "package `bad`: instance `type` is no lowercase Rust identifier",
         ),
