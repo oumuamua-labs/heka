@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::rt::field::Tower;
-use crate::rt::shape::Pack;
+use heka_rt::field::Tower;
+use heka_rt::shape::Pack;
+
 use crate::source::Span;
 use crate::syntax::forest::Sym;
 

@@ -7,7 +7,6 @@ pub mod emit;
 pub mod eval;
 pub mod fmt;
 pub mod project;
-pub mod rt;
 pub mod source;
 pub mod syntax;
 pub mod test;

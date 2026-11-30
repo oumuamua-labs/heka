@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use crate::rt::field::{self, Limbs, Tower};
+use heka_rt::field::{self, Limbs, Tower};
+
 use crate::source::Span;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 

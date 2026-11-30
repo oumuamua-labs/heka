@@ -23,6 +23,8 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
+heka-rt.workspace = true
+heka-std.workspace = true
 hekate-math.workspace = true
 hekate-core.workspace = true
 hekate-crypto.workspace = true
@@ -32,7 +34,6 @@ blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
-subtle.workspace = true
 clap = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 

@@ -4,7 +4,8 @@
 
 use std::rc::Rc;
 
-use crate::rt::field::Tower;
+use heka_rt::field::Tower;
+
 use crate::source::{SourceMap, Span};
 use crate::syntax::SyntaxError;
 use crate::syntax::forest::{Datum, Forest, Int, Items, Kind, Quote, Radix, Sym};
