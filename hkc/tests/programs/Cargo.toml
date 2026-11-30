@@ -29,6 +29,11 @@ circuit = "app.fib/fib"
 statics = ["10"]
 
 [[package.metadata.heka.instance]]
+name = "mix"
+circuit = "app.mix/mix"
+statics = [{ file = "app/mix.hkd" }]
+
+[[package.metadata.heka.instance]]
 name = "compress"
 circuit = "app.b3/compress"
 

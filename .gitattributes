@@ -1,1 +1,2 @@
 *.hk linguist-language=Clojure
+*.hkd -text linguist-language=Clojure

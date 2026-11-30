@@ -1,0 +1,15 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.mix)
+
+(defn step [a {:keys [op k]}]
+  (case op
+    :add (+% a (as u32 k))
+    :xor (xor a (as u32 k))
+    :rotl (rotl a k)))
+
+(defcircuit mix [^:static schedule ^:secret ^u32 x]
+  (let [{:keys [rounds steps]} schedule]
+    (publish (reduce (fn [a _] (reduce step a steps)) x (range rounds)))))

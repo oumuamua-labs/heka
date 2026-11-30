@@ -1,0 +1,10 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+{:name "mix"
+ :rounds 2
+ :steps [{:op :add :k 3}
+         {:op :xor :k 0x5a5a5a5a}
+         {:op :rotl :k 7}
+         {:op :add :k 11}]}

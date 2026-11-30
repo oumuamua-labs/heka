@@ -9,6 +9,12 @@ statics = ["10"]
 program-id = "8b1e6edb1bd3eea6f1c38a990ea4d3f467d43e13f8a95a4a752e278937d6f526"
 
 [[instance]]
+name = "mix"
+circuit = "app.mix/mix"
+statics = [{ file = "app/mix.hkd", blake3 = "f17f388a322689b0ca373c68fe4b029419f14fe2607bbb564e75b7a526848ebe" }]
+program-id = "6d3461f6412c79476b0d1c08008eae5fdf7e7b937db9c2b4b5a5b41f2e5864e6"
+
+[[instance]]
 name = "compress"
 circuit = "app.b3/compress"
 statics = []
