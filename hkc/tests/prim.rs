@@ -6,6 +6,10 @@ mod terms;
 
 use std::collections::BTreeSet;
 
+use heka_rt::divide;
+use heka_rt::field::Tower;
+use heka_rt::fill;
+use heka_rt::kernel::{Cell, Operand};
 use hekate_core::trace::{ColumnType, TraceBuilder};
 use hekate_math::{
     Bit, Block8, Block16, Block32, Block64, Block128, Block256, Flat, HardwareField, TowerField,
@@ -21,9 +25,6 @@ use hkc::eval::prim::{
 };
 use hkc::eval::term::{Op, Scalar};
 use hkc::eval::{Interpreter, Limits};
-use hkc::rt::divide;
-use hkc::rt::field::Tower;
-use hkc::rt::kernel::{Cell, Operand};
 use hkc::source::{FileId, SourceMap};
 use terms::measure;
 
@@ -2053,4 +2054,21 @@ fn products_distribute_into_terms() {
     );
 
     assert_eq!(Terms::CONSTANT.times(sum), sum);
+}
+
+#[test]
+fn word_input_widths() {
+    for width in 1..=u8::MAX {
+        match 1u128.checked_shl(u32::from(width)) {
+            Some(past) => {
+                assert_eq!(fill::word(past - 1, width), Ok(past - 1), "{width}");
+                assert_eq!(
+                    fill::word(past, width),
+                    Err(fill::Error::Wide { width }),
+                    "{width}"
+                );
+            }
+            None => assert_eq!(fill::word(u128::MAX, width), Ok(u128::MAX), "{width}"),
+        }
+    }
 }
