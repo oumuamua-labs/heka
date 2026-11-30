@@ -6,23 +6,24 @@ use std::fmt::{self, Write as _};
 use std::ptr;
 use std::rc::Rc;
 
+use heka_rt::ast;
+use heka_rt::field::{Limbs, Tower};
+use heka_rt::kernel::{Gate, Index, Kernel, Lowering};
+use heka_rt::plan::{self, Plan};
+use heka_rt::shape::{Pack, Settled, Shape, range};
 use hekate_core::trace::ColumnType;
 use hekate_program::permutation::Side;
 
 use crate::eval::Interpreter;
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::Expansion;
+use crate::eval::native::{LINKED, Linked};
 use crate::eval::term::{Scalar, SeedKind};
 use crate::eval::types::{self, StructType, Type};
 use crate::eval::value::{Repr, Value};
 use crate::project::KEYWORDS;
-use crate::rt::ast;
-use crate::rt::field::{Limbs, Tower};
-use crate::rt::kernel::{Gate, Index, Kernel, Lowering};
-use crate::rt::plan::{self, Plan};
-use crate::rt::shape::{Pack, Settled, Shape, range};
 
-use super::bus::Key;
+use super::bus::{Bus, Key};
 use super::{Assembly, Pin, column_type};
 
 /// Fields of the binary tower in degree order, the
@@ -205,7 +206,7 @@ impl<'a> Rust<'a> {
     fn body(&self, w: &mut String, uses: &mut Uses) -> fmt::Result {
         self.plan(w, uses)?;
 
-        for table in self.emitted() {
+        for table in self.emitted().filter(|&at| self.linked(at).is_none()) {
             constraints(w, table, &self.tables[table].constraints)?;
         }
 
@@ -214,7 +215,7 @@ impl<'a> Rust<'a> {
         self.instance(w, uses)?;
         self.witness(w, uses)?;
 
-        for table in self.emitted() {
+        for table in self.emitted().filter(|&at| self.linked(at).is_none()) {
             self.table(w, uses, table)?;
         }
 
@@ -230,7 +231,8 @@ impl<'a> Rust<'a> {
             write!(
                 w,
                 "plan::Table {{ rows: {}, block: {}, blocks: {}, nodes: {:?}, results: {:?}, \
-                 calls: {:?}, places: {:?}, types: {:?}, pins: {:?}, pair: {}, host: {:?} }}",
+                 calls: {:?}, places: {:?}, types: {:?}, pins: {:?}, pair: {}, host: {:?}, \
+                 native: {:?} }}",
                 table.rows,
                 table.block,
                 table.blocks,
@@ -241,7 +243,8 @@ impl<'a> Rust<'a> {
                 table.types,
                 table.pins,
                 table.pair,
-                table.host
+                table.host,
+                table.native
             )
         })?;
 
@@ -395,14 +398,34 @@ impl<'a> Rust<'a> {
             return w.write_str("table_0::<F>()?.compile()\n}\n\n");
         }
 
-        uses.chiplets = true;
-
         w.write_str("let mut main = table_0::<F>()?;\n")?;
 
         for table in chiplets {
+            let Some(linked) = self.linked(table) else {
+                uses.chiplets = true;
+
+                writeln!(
+                    w,
+                    "main.attach(ChipletDef::from_air(&table_{table}::<F>()?.compile()?)?);"
+                )?;
+
+                continue;
+            };
+
+            let height = self.assembly.sheets[table].grid.height;
+
+            write!(w, "heka_std::check::<{}>(", linked.path)?;
+            widths(w, linked.args)?;
+            w.write_str(", ")?;
+            widths(w, linked.results)?;
+            w.write_str(")?;\n")?;
+
             writeln!(
                 w,
-                "main.attach(ChipletDef::from_air(&table_{table}::<F>()?.compile()?)?);"
+                "for def in <{} as heka_std::NativeChiplet>::defs::<F>({}, {})? {{\n\
+                 main.attach(def);\n\
+                 }}",
+                linked.path, height.height, height.blocks
             )?;
         }
 
@@ -501,7 +524,10 @@ impl<'a> Rust<'a> {
         w.write_str(") -> Result<(ProgramInstance<F>, ProgramWitness<F>), fill::Error> {\n")?;
 
         if self.params.is_empty() {
-            return w.write_str("fill::fill(&PLAN, Zeroizing::new(Vec::new()))\n}\n\n");
+            w.write_str("fill::fill(&PLAN, Zeroizing::new(Vec::new()), ")?;
+            self.hooks(w)?;
+
+            return w.write_str(")\n}\n\n");
         }
 
         let leaves = self.plan.inputs(0);
@@ -515,7 +541,25 @@ impl<'a> Rust<'a> {
             self.flatten(w, param.ty, &param.name, borrowed(param.ty), 0, Sink::Tape)?;
         }
 
-        w.write_str("fill::fill(&PLAN, leaves)\n}\n\n")
+        w.write_str("fill::fill(&PLAN, leaves, ")?;
+        self.hooks(w)?;
+        w.write_str(")\n}\n\n")
+    }
+
+    fn hooks(&self, w: &mut String) -> fmt::Result {
+        w.write_str("&[")?;
+
+        for linked in (0..self.assembly.sheets.len()).filter_map(|at| self.linked(at)) {
+            write!(
+                w,
+                "fill::Native {{ call: <{0} as heka_std::NativeChiplet>::call, \
+                 traces: <{0} as heka_std::NativeChiplet>::traces, \
+                 tables: <{0} as heka_std::NativeChiplet>::TABLES }}, ",
+                linked.path
+            )?;
+        }
+
+        w.write_str("]")
     }
 
     fn table(&self, w: &mut String, uses: &mut Uses, table: usize) -> fmt::Result {
@@ -604,16 +648,41 @@ impl<'a> Rust<'a> {
         }
 
         for endpoint in &assembly.buses.endpoints[range(sheet.buses)] {
+            if let Bus::Native { at, .. } = endpoint.bus {
+                writeln!(
+                    w,
+                    "let service = <{} as heka_std::NativeChiplet>::service();",
+                    LINKED[at as usize].path
+                )?;
+
+                let Ok(columns) = assembly.buses.columns(endpoint) else {
+                    return Err(fmt::Error);
+                };
+
+                w.write_str("cx.bus(service.bus_id, service.request(&[")?;
+
+                for column in columns {
+                    circuit.col(w, column)?;
+                    w.write_str(".index(), ")?;
+                }
+
+                w.write_str("], ")?;
+                circuit.col(w, endpoint.selector)?;
+                w.write_str(".index())?);\n")?;
+
+                continue;
+            }
+
             uses.buses = true;
 
             write!(
                 w,
                 "cx.bus({:?}, PermutationCheckSpec::new(vec![",
-                endpoint.bus
+                endpoint.bus.name()
             )?;
 
             for (slot, &key) in assembly.buses.keys(endpoint).iter().enumerate() {
-                let label = format!("{} {slot}", endpoint.bus);
+                let label = format!("{} {slot}", endpoint.bus.name());
                 match key {
                     Key::Column(column) => {
                         w.write_str("(Source::Column(")?;
@@ -880,6 +949,12 @@ impl<'a> Rust<'a> {
         (0..sheets.len()).filter(|&table| table == 0 || sheets[table].grid.height.height > 0)
     }
 
+    fn linked(&self, table: usize) -> Option<&'static Linked> {
+        let staged = self.assembly.layout.schedule().staged();
+
+        staged.tables()[table].native.map(|at| &LINKED[at as usize])
+    }
+
     fn imports(&self, f: &mut fmt::Formatter<'_>, uses: &Uses) -> fmt::Result {
         f.write_str("use std::borrow::Cow;\n\n")?;
         f.write_str("use hekate_core::errors;\n")?;
@@ -924,7 +999,7 @@ impl<'a> Rust<'a> {
 
         f.write_str("ProgramInstance, ProgramWitness};\n")?;
         f.write_str("use zeroize::Zeroizing;\n\n")?;
-        f.write_str("use super::rt::{ast, ")?;
+        f.write_str("use heka_rt::{ast, ")?;
 
         if uses.tower {
             f.write_str("field, ")?;
@@ -1732,5 +1807,14 @@ fn leafless(value: &Value) -> Option<bool> {
         Repr::Vector(seq) | Repr::List(seq) => all(seq.items()),
         Repr::Record(record) => all(record.fields()),
         _ => None,
+    }
+}
+
+fn widths(w: &mut String, widths: &[u8]) -> fmt::Result {
+    match widths {
+        [first, rest @ ..] if rest.iter().all(|width| width == first) => {
+            write!(w, "&[{first}; {}]", widths.len())
+        }
+        _ => write!(w, "&{widths:?}"),
     }
 }

@@ -2,15 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use heka_rt::field::Tower;
+use heka_rt::shape::range;
+use hekate_core::errors;
 use hekate_program::circuit::Col;
 use hekate_program::permutation::{EMIT_RANK_LABEL, PermutationCheckSpec, Side, Source};
 
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::{Layout, Ports};
+use crate::eval::native::LINKED;
 use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, Scalar};
-use crate::rt::field::Tower;
-use crate::rt::shape::range;
 use crate::source::Span;
 
 use super::{Placed, Sheet, intern, whole};
@@ -70,14 +72,15 @@ impl Buses {
                 }
                 Ports::Pair(port) => {
                     let span = Some(call.span);
-                    self.push(
-                        service(name, "pair"),
-                        Side::Request,
-                        span,
-                        port,
-                        placed,
-                        results,
-                    )?;
+                    let bus = match staged.tables()[call.table as usize].native {
+                        Some(at) => Bus::Native {
+                            at,
+                            name: (LINKED[at as usize].service)().bus_id,
+                        },
+                        None => service(name, "pair"),
+                    };
+
+                    self.push(bus, Side::Request, span, port, placed, results)?;
                 }
             }
         }
@@ -126,9 +129,28 @@ impl Buses {
     }
 
     /// Builds the spec of `endpoint` over the circuit
-    /// columns `cols`, its rank slot after every value slot.
-    pub(super) fn spec(&self, endpoint: &Endpoint, cols: &[Col]) -> PermutationCheckSpec {
+    /// columns `cols`, its rank slot after every value
+    /// slot, or the request a native's service builds.
+    ///
+    /// # Errors
+    /// Native request its service refuses, or one keyed by constant.
+    pub(super) fn spec(
+        &self,
+        endpoint: &Endpoint,
+        cols: &[Col],
+    ) -> errors::Result<PermutationCheckSpec> {
         let keys = self.keys(endpoint);
+        let selector = cols[endpoint.selector as usize].index();
+
+        if let Bus::Native { at, .. } = endpoint.bus {
+            let values: Vec<usize> = self
+                .columns(endpoint)?
+                .into_iter()
+                .map(|column| cols[column as usize].index())
+                .collect();
+
+            return (LINKED[at as usize].service)().request(&values, selector);
+        }
 
         let mut sources = Vec::with_capacity(keys.len() + 1);
         for (slot, &key) in keys.iter().enumerate() {
@@ -137,25 +159,41 @@ impl Buses {
                 Key::Constant(value) => Source::Const(value),
             };
 
-            let label = intern(format!("{} {slot}", endpoint.bus));
+            let label = intern(format!("{} {slot}", endpoint.bus.name()));
 
             sources.push((source, label.as_bytes()));
         }
 
         sources.push((Source::EmitRank(endpoint.side), EMIT_RANK_LABEL));
 
-        let selector = cols[endpoint.selector as usize].index();
-
-        PermutationCheckSpec::new(sources, Some(selector))
+        Ok(PermutationCheckSpec::new(sources, Some(selector)))
     }
 
     pub(super) fn keys(&self, endpoint: &Endpoint) -> &[Key] {
         &self.keys[range(endpoint.keys)]
     }
 
+    /// Gives the columns a native request keys, `spec`
+    /// and the emitted request reading the one list.
+    ///
+    /// # Errors
+    /// Key fixed on every emit, which no service request takes.
+    pub(super) fn columns(&self, endpoint: &Endpoint) -> errors::Result<Vec<u32>> {
+        self.keys(endpoint)
+            .iter()
+            .map(|&key| match key {
+                Key::Column(column) => Ok(column),
+                Key::Constant(_) => Err(errors::Error::Protocol {
+                    protocol: endpoint.bus.name(),
+                    message: "native request keyed by constant",
+                }),
+            })
+            .collect()
+    }
+
     fn push(
         &mut self,
-        bus: &'static str,
+        bus: Bus,
         side: Side,
         span: Option<Span>,
         selector: Option<u32>,
@@ -190,12 +228,28 @@ impl Buses {
 /// value slot on the rows its selector's virtual column marks.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Endpoint {
-    pub(super) bus: &'static str,
+    pub(super) bus: Bus,
     pub(super) side: Side,
     pub(super) span: Option<Span>,
     pub(super) selector: u32,
 
     keys: (u32, u32),
+}
+
+/// Bus of endpoint, service of Heka table
+/// or bus of linked native that answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bus {
+    Heka(&'static str),
+    Native { at: u16, name: &'static str },
+}
+
+impl Bus {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Heka(name) | Self::Native { name, .. } => name,
+        }
+    }
 }
 
 /// Value slot of bus key, read from virtual column
@@ -206,8 +260,8 @@ pub(super) enum Key {
     Constant(u128),
 }
 
-fn service(table: &str, name: &str) -> &'static str {
-    intern(format!("{table}::{name}"))
+fn service(table: &str, name: &str) -> Bus {
+    Bus::Heka(intern(format!("{table}::{name}")))
 }
 
 fn key(layout: &Layout, placed: &Placed, arg: Arg) -> Result<(Key, Option<Key>)> {

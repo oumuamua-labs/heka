@@ -5,6 +5,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use heka_rt::ast;
+use heka_rt::field::{Limbs, Tower};
+use heka_rt::fill;
+use heka_rt::plan::{self, Plan, Values};
+use heka_rt::shape::range;
 use hekate_math::{Block256, TowerField};
 use hekate_program::constraint::builder::ConstraintSystem;
 use hekate_program::constraint::{ConstraintExpr, ExprId};
@@ -15,16 +20,12 @@ use crate::eval::Interpreter;
 use crate::eval::check::Protocol;
 use crate::eval::fault::{Error, Fault, Result, Tag};
 use crate::eval::layout;
+use crate::eval::native::LINKED;
 use crate::eval::prim::{Build, Entry};
 use crate::eval::stage::{self, Constant, Staged};
 use crate::eval::term::{self, Op, Scalar, SeedKind};
 use crate::eval::types;
 use crate::eval::value::{Field, Repr, Value, Word};
-use crate::rt::ast;
-use crate::rt::field::{Limbs, Tower};
-use crate::rt::fill;
-use crate::rt::plan::{self, Plan, Values};
-use crate::rt::shape::range;
 
 use super::{Assembly, roots, since};
 
@@ -228,11 +229,19 @@ pub(super) fn witness<F: TowerField>(
     interp: &mut Interpreter,
     inputs: &[Value],
 ) -> Result<(ProgramInstance<F>, ProgramWitness<F>)> {
+    let staged = assembly.layout.schedule().staged();
     let inputs = coerced(assembly, interp, inputs)?;
-    let leaves = leaves(assembly.layout.schedule().staged(), &inputs)?;
+    let leaves = leaves(staged, &inputs)?;
     let plan = lower(assembly)?;
 
-    Ok(fill::fill(&plan, leaves).map_err(Fault::from)?)
+    let hooks: Vec<fill::Native> = staged
+        .tables()
+        .iter()
+        .filter_map(|table| table.native)
+        .map(|at| LINKED[at as usize].hooks)
+        .collect();
+
+    Ok(fill::fill(&plan, leaves, &hooks).map_err(Fault::from)?)
 }
 
 pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
@@ -262,10 +271,20 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
 
     let mut tables = Vec::with_capacity(staged.tables().len());
     let mut results = Vec::new();
+    let mut natives = 0;
 
     for (at, data) in staged.tables().iter().enumerate() {
         let sheet = &assembly.sheets[at];
         let first = results.len();
+
+        let native = match data.native {
+            Some(_) => {
+                natives += 1;
+
+                Some(natives - 1)
+            }
+            None => None,
+        };
 
         let returned = staged
             .calls()
@@ -299,6 +318,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
             pins: sheet.pins,
             pair: data.protocol == Protocol::Pair,
             host: schedule.host(at),
+            native,
         });
     }
 

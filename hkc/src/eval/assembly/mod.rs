@@ -21,6 +21,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::{iter, slice};
 
+use heka_rt::ast;
+use heka_rt::field::{self, Limbs, Tower};
+use heka_rt::plan::{Cells, Columns, Place};
+use heka_rt::shape::{Settled, Shape, Store, range};
 use hekate_core::errors;
 use hekate_core::trace::{ColumnType, TraceCompatibleField};
 use hekate_math::{Block256, HardwareField, PackableField, TowerField};
@@ -38,15 +42,12 @@ use super::Interpreter;
 use super::check::{EffectKind, Signature};
 use super::fault::{self, Error, Fault, Result};
 use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Start, Storage};
+use super::native;
 use super::prim::Build;
 use super::stage::{Constant, Staged};
 use super::term::{Arg, Op, Scalar, Seed, SeedKind, TermId};
 use super::value::{Field, Value};
 use crate::diag::Diagnostic;
-use crate::rt::ast;
-use crate::rt::field::{self, Limbs, Tower};
-use crate::rt::plan::{Cells, Columns, Place};
-use crate::rt::shape::{Settled, Shape, Store, range};
 use crate::source::{SourceMap, Span};
 
 use bus::Buses;
@@ -119,24 +120,43 @@ impl Assembly {
         let mut main = self
             .hosting::<F>(0)
             .map_err(|(table, error)| refused(table, error))?;
-        for table in 1..self.sheets.len() {
-            let mounted = self.layout.schedule().host(table).is_some();
 
-            if self.sheets[table].grid.height.height == 0 || mounted {
-                continue;
+        for table in self.attached() {
+            let height = self.sheets[table].grid.height;
+            match self.layout.schedule().staged().tables()[table].native {
+                Some(at) => {
+                    let linked = &native::LINKED[at as usize];
+                    let defs =
+                        native::defs::<F>(at, height.height as usize, height.blocks as usize)
+                            .map_err(|error| refused(table, error))?;
+
+                    if defs.len() != linked.hooks.tables {
+                        let error = errors::Error::Protocol {
+                            protocol: linked.path,
+                            message: "tables other in count than the native declares",
+                        };
+
+                        return Err(refused(table, error));
+                    }
+
+                    for def in defs {
+                        main.attach(def);
+                    }
+                }
+                None => {
+                    let chiplet = self
+                        .hosting::<F>(table)
+                        .and_then(|circuit| {
+                            circuit
+                                .compile()
+                                .and_then(|program| ChipletDef::from_air(&program))
+                                .map_err(|error| (table, error))
+                        })
+                        .map_err(|(table, error)| refused(table, error))?;
+
+                    main.attach(chiplet);
+                }
             }
-
-            let chiplet = self
-                .hosting::<F>(table)
-                .and_then(|circuit| {
-                    circuit
-                        .compile()
-                        .and_then(|program| ChipletDef::from_air(&program))
-                        .map_err(|error| (table, error))
-                })
-                .map_err(|(table, error)| refused(table, error))?;
-
-            main.attach(chiplet);
         }
 
         main.compile().map_err(|error| refused(0, error))
@@ -169,8 +189,53 @@ impl Assembly {
         plan::coerced(self, interp, inputs).map_err(|error| fault::diagnostic(interp, error))
     }
 
+    /// Returns the Rust path of each native the program
+    /// calls, one per native table in table order.
+    pub fn natives(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.layout
+            .schedule()
+            .staged()
+            .tables()
+            .iter()
+            .filter_map(|table| table.native)
+            .map(|at| native::LINKED[at as usize].path)
+    }
+
+    /// Returns the index of each chiplet a native attaches,
+    /// counted over the chiplets `build` attaches, in its order.
+    pub fn native_chiplets(&self) -> Vec<usize> {
+        let staged = self.layout.schedule().staged();
+
+        let mut chiplets = Vec::new();
+        let mut next = 0;
+
+        for table in self.attached() {
+            match staged.tables()[table].native {
+                Some(at) => {
+                    let count = native::LINKED[at as usize].hooks.tables;
+
+                    chiplets.extend(next..next + count);
+
+                    next += count;
+                }
+                None => next += 1,
+            }
+        }
+
+        chiplets
+    }
+
     pub(super) fn params(&self) -> &[(Value, Seed)] {
         &self.signature.params
+    }
+
+    /// Gives the tables `build` attaches as chiplets, in its order.
+    fn attached(&self) -> impl Iterator<Item = usize> + '_ {
+        let schedule = self.layout.schedule();
+
+        (1..self.sheets.len()).filter(move |&table| {
+            self.sheets[table].grid.height.height > 0 && schedule.host(table).is_none()
+        })
     }
 
     /// Builds the circuit of `table` with each table it hosts
@@ -389,7 +454,7 @@ impl Assembly {
         }
 
         for endpoint in &self.buses.endpoints[range(sheet.buses)] {
-            circuit.bus(endpoint.bus, self.buses.spec(endpoint, &cols));
+            circuit.bus(endpoint.bus.name(), self.buses.spec(endpoint, &cols)?);
         }
 
         let constraints =
@@ -469,9 +534,12 @@ impl Assembly {
         };
 
         for endpoint in &self.buses.endpoints[range(sheet.buses)] {
-            let spec = self.buses.spec(endpoint, &cols);
+            let spec = self
+                .buses
+                .spec(endpoint, &cols)
+                .map_err(|error| refused(endpoint.span, error))?;
 
-            spec.validate_clock_stitching(endpoint.bus)
+            spec.validate_clock_stitching(endpoint.bus.name())
                 .map_err(|error| refused(endpoint.span, error))?;
 
             for (source, _) in &spec.sources {
@@ -480,7 +548,7 @@ impl Assembly {
                 }
             }
 
-            validate_fixed_selectors(&[(String::from(endpoint.bus), spec)], &fixed)
+            validate_fixed_selectors(&[(String::from(endpoint.bus.name()), spec)], &fixed)
                 .map_err(|error| refused(endpoint.span, error))?;
         }
 
@@ -801,7 +869,9 @@ pub(crate) fn assemble(
     for table in 0..tables {
         assembly.check(table)?;
 
-        if assembly.sheets[table].grid.height.height > 0 {
+        let native = assembly.layout.schedule().staged().tables()[table].native;
+
+        if assembly.sheets[table].grid.height.height > 0 && native.is_none() {
             assembly.validate(table)?;
         }
     }

@@ -4,11 +4,11 @@
 
 use std::fmt;
 
+use heka_rt::shape::{Settled, range};
 use hekate_program::permutation::Side;
 
 use crate::eval::layout::Gate;
 use crate::eval::stage::text::shape;
-use crate::rt::shape::{Settled, range};
 
 use super::bus::Key;
 use super::{Assembly, Kind};
@@ -81,7 +81,12 @@ impl fmt::Display for Text<'_> {
                     Side::Response => "response",
                 };
 
-                write!(f, "[:bus {} :{side} {} [", endpoint.bus, endpoint.selector)?;
+                write!(
+                    f,
+                    "[:bus {} :{side} {} [",
+                    endpoint.bus.name(),
+                    endpoint.selector
+                )?;
 
                 for (slot, &key) in assembly.buses.keys(endpoint).iter().enumerate() {
                     if slot > 0 {
