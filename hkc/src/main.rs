@@ -13,9 +13,10 @@ use std::process::{self, ExitCode};
 use clap::{Parser, Subcommand, ValueEnum};
 use hkc::diag::Diagnostic;
 use hkc::emit::{self, Change, File};
+use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::fmt::format;
-use hkc::project::Project;
+use hkc::project::{Project, Static};
 use hkc::source::SourceMap;
 use hkc::test::{self, Options};
 use tempfile::NamedTempFile;
@@ -51,8 +52,14 @@ enum Command {
         #[arg(long, default_value = "Cargo.toml")]
         manifest_path: PathBuf,
 
+        /// The instance of the manifest whose circuit
+        /// and statics, files included, the pass reads.
+        #[arg(long, conflicts_with_all = ["circuit", "statics"])]
+        instance: Option<String>,
+
         /// The circuit, as `namespace/name`.
-        circuit: String,
+        #[arg(required_unless_present = "instance")]
+        circuit: Option<String>,
 
         /// Its static arguments in parameter order,
         /// each evaluated as Heka source.
@@ -132,9 +139,16 @@ fn main() -> ExitCode {
         Command::Ir {
             pass,
             manifest_path,
+            instance,
             circuit,
             statics,
-        } => print(pass_text(pass, &manifest_path, &circuit, &statics)),
+        } => print(pass_text(
+            pass,
+            &manifest_path,
+            instance.as_deref(),
+            circuit.as_deref(),
+            &statics,
+        )),
         Command::Build {
             check,
             repin,
@@ -351,7 +365,8 @@ fn print(text: Result<String, String>) -> ExitCode {
 fn pass_text(
     pass: Pass,
     manifest: &Path,
-    circuit: &str,
+    instance: Option<&str>,
+    circuit: Option<&str>,
     statics: &[String],
 ) -> Result<String, String> {
     let mut sources = SourceMap::default();
@@ -361,12 +376,59 @@ fn pass_text(
 
     let project = Project::discover(manifest).map_err(|diagnostic| shown(diagnostic, &sources))?;
 
+    let (circuit, statics, note) = match (instance, circuit) {
+        (Some(name), None) => {
+            let instance = project
+                .target()
+                .and_then(|target| {
+                    target
+                        .instances()
+                        .iter()
+                        .find(|instance| instance.name == name)
+                })
+                .ok_or_else(|| {
+                    let manifest = project.target().map_or_else(
+                        || manifest.to_path_buf(),
+                        |target| target.dir().join("Cargo.toml"),
+                    );
+
+                    format!(
+                        "error: `--instance {name}` names no instance of {}\n",
+                        manifest.display()
+                    )
+                })?;
+
+            (
+                instance.circuit.as_str(),
+                instance.statics.clone(),
+                format!("note: in instance `{name}`\n"),
+            )
+        }
+        (None, Some(circuit)) => (
+            circuit,
+            statics.iter().cloned().map(Static::Source).collect(),
+            String::new(),
+        ),
+        _ => {
+            return Err(String::from(
+                "error: `hkc ir` takes a circuit or `--instance`, one of the two\n",
+            ));
+        }
+    };
+
+    let noted = |diagnostic: Diagnostic, sources: &SourceMap| {
+        format!("{}{note}", diagnostic.display(sources))
+    };
+
     let mut interp =
         Interpreter::new(Limits::default()).map_err(|diagnostic| shown(diagnostic, &sources))?;
 
-    let values = project
-        .load_circuit(&mut interp, &mut sources, circuit, statics)
-        .map_err(|diagnostic| shown(diagnostic, &sources))?;
+    let values: Vec<Value> = project
+        .load_circuit(&mut interp, &mut sources, circuit, &statics)
+        .map_err(|diagnostic| noted(diagnostic, &sources))?
+        .into_iter()
+        .map(|arg| arg.value)
+        .collect();
 
     let text = match pass {
         Pass::Check => interp
@@ -386,7 +448,7 @@ fn pass_text(
             .map(|assembly| assembly.render().to_string()),
     };
 
-    text.map_err(|diagnostic| shown(diagnostic, &sources))
+    text.map_err(|diagnostic| noted(diagnostic, &sources))
 }
 
 fn build(check: bool, repin: &[String], manifest: &Path) -> ExitCode {
@@ -508,7 +570,11 @@ fn report_text(manifest: &Path) -> Result<String, String> {
                 &instance.circuit,
                 &instance.statics,
             )
-            .and_then(|values| interp.assemble(&sources, &instance.circuit, &values))
+            .and_then(|loaded| {
+                let values: Vec<Value> = loaded.into_iter().map(|arg| arg.value).collect();
+
+                interp.assemble(&sources, &instance.circuit, &values)
+            })
             .map_err(|diagnostic| {
                 format!(
                     "{}note: in instance `{}`\n",

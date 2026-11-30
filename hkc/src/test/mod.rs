@@ -229,14 +229,17 @@ fn instance_tests(
 
     let mut interp = Interpreter::new(Limits::default()).map_err(|error| shown(error, &sources))?;
 
-    let statics = project
+    let statics: Vec<Value> = project
         .load_circuit(
             &mut interp,
             &mut sources,
             &instance.circuit,
             &instance.statics,
         )
-        .map_err(|error| shown(error, &sources))?;
+        .map_err(|error| shown(error, &sources))?
+        .into_iter()
+        .map(|arg| arg.value)
+        .collect();
 
     let assembly = interp
         .assemble(&sources, &instance.circuit, &statics)
