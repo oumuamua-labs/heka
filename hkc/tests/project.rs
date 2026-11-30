@@ -10,12 +10,15 @@ use std::process::Command;
 
 use blake3::hazmat::{ChainingValue, Mode, merge_subtrees_non_root};
 use hkc::eval::{Interpreter, Limits};
-use hkc::project::Project;
+use hkc::project::{Project, Static};
 use hkc::source::SourceMap;
 use proptest::prelude::*;
 use tempfile::TempDir;
 
 const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
+const MIX: &str = include_str!("programs/app/mix.hk");
+
+type Pin = (String, blake3::Hash);
 
 struct Case {
     roots: &'static [&'static str],
@@ -319,6 +322,33 @@ fn outcomes(project: &Project, base: &Path, entries: &[(&str, &str)]) -> Vec<Str
             (got != expected).then(|| format!("{entry}\n    want: {expected}\n    got:  {got}"))
         })
         .collect()
+}
+
+fn loaded(project: &Project, name: &str) -> Result<Vec<(String, Option<Pin>)>, String> {
+    let instance = project
+        .target()
+        .unwrap()
+        .instances()
+        .iter()
+        .find(|instance| instance.name == name)
+        .unwrap();
+
+    let mut interp = Interpreter::new(Limits::default()).unwrap();
+    let mut sources = SourceMap::default();
+
+    let loaded = project
+        .load_circuit(
+            &mut interp,
+            &mut sources,
+            &instance.circuit,
+            &instance.statics,
+        )
+        .map_err(|diagnostic| diagnostic.display(&sources).to_string())?;
+
+    Ok(loaded
+        .into_iter()
+        .map(|arg| (interp.print(&arg.value).unwrap(), arg.file))
+        .collect())
 }
 
 #[test]
@@ -721,6 +751,8 @@ fn discover_reads_instances() {
          [[package.metadata.heka.instance]]\nname = \"fib_10\"\n\
          circuit = \"app.fib/fib\"\nstatics = [\"10\"]\n\n\
          [[package.metadata.heka.instance]]\nname = \"bare\"\ncircuit = \"app.fib/fib\"\n\n\
+         [[package.metadata.heka.instance]]\nname = \"fib_file\"\ncircuit = \"app.fib/fib\"\n\
+         statics = [{ file = \"./statics/ten.hkd\" }]\n\n\
          [workspace]\n",
     );
 
@@ -738,7 +770,7 @@ fn discover_reads_instances() {
     assert_eq!(target.out(), base.join("app/gen"));
     assert_eq!(target.edition(), "2024");
 
-    let instances: Vec<(&str, &str, &[String])> = target
+    let instances: Vec<(&str, &str, &[Static])> = target
         .instances()
         .iter()
         .map(|instance| {
@@ -750,11 +782,20 @@ fn discover_reads_instances() {
         })
         .collect();
 
+    let file = Static::File {
+        file: String::from("./statics/ten.hkd"),
+    };
+
     assert_eq!(
         instances,
         [
-            ("fib_10", "app.fib/fib", &[String::from("10")][..]),
+            (
+                "fib_10",
+                "app.fib/fib",
+                &[Static::Source(String::from("10"))][..]
+            ),
             ("bare", "app.fib/fib", &[][..]),
+            ("fib_file", "app.fib/fib", &[file][..]),
         ]
     );
 }
@@ -782,6 +823,31 @@ fn discover_refuses_bad_instances() {
         (
             "name = \"fib\"\ncircuit = \"a/b\"\nseed = 1",
             "package `bad`: `[package.metadata.heka]`: unknown field `seed`",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\nstatics = [{ file = \"/shapes/fib.hkd\" }]",
+            "package `bad`: instance `fib`: static file /shapes/fib.hkd names no `.hkd` file \
+             inside the package",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\nstatics = [{ file = \"shapes/../../fib.hkd\" }]",
+            "package `bad`: instance `fib`: static file shapes/../../fib.hkd names no `.hkd` file \
+             inside the package",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\nstatics = [{ file = \"shapes/fib.hk\" }]",
+            "package `bad`: instance `fib`: static file shapes/fib.hk names no `.hkd` file inside \
+             the package",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\nstatics = [{ file = \"fib.hkd\", blake3 = \"00\" }]",
+            "package `bad`: `[package.metadata.heka]`: expected Heka source or \
+             `{ file = \"<path>.hkd\" }` with no other key",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\nstatics = [10]",
+            "package `bad`: `[package.metadata.heka]`: expected Heka source or \
+             `{ file = \"<path>.hkd\" }` with no other key",
         ),
     ];
 
@@ -840,4 +906,135 @@ fn discover_confines_out() {
             format!("package `bad`: `out` {out} names no directory inside the package")
         );
     }
+}
+
+#[test]
+fn file_static_loads() {
+    let manifest = package(
+        "app",
+        "\n[[package.metadata.heka.instance]]\nname = \"inline\"\ncircuit = \"app.mix/mix\"\n\
+         statics = [\"{:rounds 1 :steps [{:op :add :k 3}]}\"]\n\n\
+         [[package.metadata.heka.instance]]\nname = \"file\"\ncircuit = \"app.mix/mix\"\n\
+         statics = [{ file = \"statics/mix.hkd\" }]\n\n\
+         [[package.metadata.heka.instance]]\nname = \"mixed\"\ncircuit = \"app.pair/pair\"\n\
+         statics = [\"7\", { file = \"statics/three.hkd\" }]\n\n\
+         [[package.metadata.heka.instance]]\nname = \"broken\"\ncircuit = \"app.mix/mix\"\n\
+         statics = [{ file = \"statics/broken.hkd\" }]\n\n\
+         [[package.metadata.heka.instance]]\nname = \"missing\"\ncircuit = \"app.mix/mix\"\n\
+         statics = [{ file = \"statics/missing.hkd\" }]\n\n[workspace]\n",
+    );
+
+    let schedule = ";; one round of one step\n{:rounds 1 :steps [{:op :add :k 3}]}\n";
+
+    let (_dir, base) = scratch(&[
+        ("app/Cargo.toml", manifest.as_str()),
+        ("app/src/lib.rs", ""),
+        ("app/hk/app/mix.hk", MIX),
+        (
+            "app/hk/app/pair.hk",
+            "(ns app.pair)\n\n(defcircuit pair [^:static a ^:static b ^:secret ^u32 x]\n  \
+             (publish (+% x (as u32 (- a b)))))\n",
+        ),
+        ("app/statics/mix.hkd", schedule),
+        ("app/statics/three.hkd", "3\n"),
+        (
+            "app/statics/broken.hkd",
+            ";; rounds of a keyword\n{:rounds (inc :one)}\n",
+        ),
+    ]);
+
+    lock(&base.join("app/Cargo.toml"));
+
+    let project = Project::discover(&base.join("app/Cargo.toml")).unwrap();
+
+    let inline = loaded(&project, "inline").unwrap();
+    let file = loaded(&project, "file").unwrap();
+
+    assert_eq!(file[0].0, inline[0].0);
+    assert_eq!(inline[0].1, None);
+    assert_eq!(
+        file[0].1,
+        Some((
+            String::from("statics/mix.hkd"),
+            blake3::hash(schedule.as_bytes())
+        ))
+    );
+    assert_eq!(
+        loaded(&project, "mixed").unwrap(),
+        [
+            (String::from("7"), None),
+            (
+                String::from("3"),
+                Some((String::from("statics/three.hkd"), blake3::hash(b"3\n")))
+            ),
+        ]
+    );
+
+    let broken = loaded(&project, "broken")
+        .unwrap_err()
+        .replace(base.to_str().unwrap(), "ROOT");
+    let missing = loaded(&project, "missing").unwrap_err();
+
+    assert!(
+        broken.starts_with("ROOT/app/statics/broken.hkd:2:"),
+        "{broken}"
+    );
+    assert!(
+        missing.starts_with("error: cannot read static file statics/missing.hkd: "),
+        "{missing}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_static_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let manifest = package(
+        "app",
+        "\n[[package.metadata.heka.instance]]\nname = \"escape\"\ncircuit = \"app.mix/mix\"\n\
+         statics = [{ file = \"statics/escape.hkd\" }]\n\n\
+         [[package.metadata.heka.instance]]\nname = \"module\"\ncircuit = \"app.mix/mix\"\n\
+         statics = [{ file = \"statics/module.hkd\" }]\n\n[workspace]\n",
+    );
+
+    let (_dir, base) = scratch(&[
+        ("app/Cargo.toml", manifest.as_str()),
+        ("app/src/lib.rs", ""),
+        ("app/hk/app/mix.hk", MIX),
+        ("outside.hkd", "{:rounds 1 :steps []}\n"),
+    ]);
+
+    fs::create_dir_all(base.join("app/statics")).unwrap();
+    symlink(
+        base.join("outside.hkd"),
+        base.join("app/statics/escape.hkd"),
+    )
+    .unwrap();
+    symlink(
+        base.join("app/hk/app/mix.hk"),
+        base.join("app/statics/module.hkd"),
+    )
+    .unwrap();
+
+    lock(&base.join("app/Cargo.toml"));
+
+    let project = Project::discover(&base.join("app/Cargo.toml")).unwrap();
+
+    let escape = loaded(&project, "escape")
+        .unwrap_err()
+        .replace(base.to_str().unwrap(), "ROOT");
+    let module = loaded(&project, "module")
+        .unwrap_err()
+        .replace(base.to_str().unwrap(), "ROOT");
+
+    assert_eq!(
+        escape,
+        "error: static file statics/escape.hkd leaves the package at ROOT/app\n"
+    );
+    assert_eq!(
+        module,
+        "error: static file statics/module.hkd resolves to ROOT/app/hk/app/mix.hk, \
+         which is no `.hkd` file\n"
+    );
 }
