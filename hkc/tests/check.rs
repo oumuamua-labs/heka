@@ -269,6 +269,20 @@ fn every_rule_rejects_its_program() {
              test.hk:2:30: note: witness: it reads `w`, secret parameter\n",
         ),
         (
+            "(defnative f [^[u64 25] s] -> [u64 25] {:rust heka_std::keccak::F1600})\n\
+             (defcircuit c [^:secret ^bit w ^:secret ^[u64 25] x] (publish (if w (f x) x)))",
+            &[],
+            "test.hk:2:69: error: call of `user/f` under a witness condition: a secret would \
+             decide which rows call it\n\
+             test.hk:2:30: note: witness: it reads `w`, secret parameter\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^[u64 25] x]\n\
+               (publish ((native 'heka_std::keccak::F1600 [[u64 25]] [u64 25]) x)))",
+            &[],
+            "test.hk:2:10: error: `defnative` expects calls through the name it binds\n",
+        ),
+        (
             "(defcircuit c [^:secret ^bit w ^:secret ^u32 x] (if w (publish x) x))",
             &[],
             "test.hk:1:55: error: `publish` under a witness condition: a secret would decide \
