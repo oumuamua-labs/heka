@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use heka_rt::field::Tower;
+use heka_rt::fill;
 use hekate_core::errors;
 
 use crate::diag::Diagnostic;
-use crate::rt::field::Tower;
-use crate::rt::fill;
 use crate::source::Span;
 use crate::syntax::SyntaxError;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
@@ -14,6 +14,7 @@ use crate::syntax::forest::{MAX_DEPTH, Sym};
 use super::Interpreter;
 use super::check::MAX_PATHS;
 use super::layout::BUDGET;
+use super::native::LINKED;
 use super::term::{Phase, Scalar};
 use super::types::{decimal, uint_name};
 use super::value::{Repr, Static, Value};
@@ -349,6 +350,27 @@ pub(crate) enum Fault {
     /// Mounted table the schedule gave other height than its host.
     MountRows(u32),
 
+    /// Native table without hooks.
+    Unhooked(u32),
+
+    /// Native table with blocks no call answers.
+    Unanswered(u32),
+
+    /// Native table filling other count of traces than its native's tables.
+    NativeTables(u32),
+
+    /// Refusal of the hooks of native `table`.
+    NativeHook { table: u32, error: errors::Error },
+
+    /// Rust path of `defnative` naming no native hkc links.
+    UnknownNative(Sym),
+
+    /// `defnative` signature whose leaf widths differ from its native's.
+    NativeSignature(Sym),
+
+    /// Refusal of one call of linked native `at` outside the check.
+    NativeCall { at: u16, error: errors::Error },
+
     /// Check step taken outside the check, pass or copy it belongs to.
     Progress(&'static str),
 
@@ -435,6 +457,10 @@ impl From<fill::Error> for Fault {
             },
             fill::Error::Mount { table } => Self::MountRows(table),
             fill::Error::Narrowing => Self::Lowering("as"),
+            fill::Error::Unhooked { table } => Self::Unhooked(table),
+            fill::Error::Unanswered { table } => Self::Unanswered(table),
+            fill::Error::Tables { table } => Self::NativeTables(table),
+            fill::Error::Hook { table, error } => Self::NativeHook { table, error },
         }
     }
 }
@@ -738,6 +764,41 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::MountRows(table) => {
             format!("internal: mounted table {table} and its host differ in height")
         }
+        Fault::Unhooked(table) => format!("internal: native table {table} has no hooks"),
+        Fault::Unanswered(table) => {
+            format!("internal: native table {table} has blocks no call answers")
+        }
+        Fault::NativeTables(table) => format!(
+            "internal: native table {table} fills other count of traces than its native's tables"
+        ),
+        Fault::NativeHook { table, error } => {
+            format!("internal: hooks of native table {table} refuse: {error}")
+        }
+        Fault::UnknownNative(sym) => format!(
+            "`{}` names no native chiplet hkc links, which are {}",
+            name(sym),
+            LINKED
+                .iter()
+                .map(|linked| format!("`{}`", linked.path))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Fault::NativeSignature(sym) => {
+            let path = name(sym);
+            match LINKED.iter().find(|linked| linked.path == path) {
+                Some(linked) => format!(
+                    "signature of `{path}` gives other leaves than the native, \
+                     which takes {} and returns {}",
+                    words(linked.args),
+                    words(linked.results)
+                ),
+                None => format!("signature of `{path}` names no native hkc links"),
+            }
+        }
+        Fault::NativeCall { at, error } => format!(
+            "internal: native `{}` refuses its call: {error}",
+            LINKED[at as usize].path
+        ),
         Fault::Progress(what) => format!("internal: no {what} in progress"),
         Fault::Statics { expected, got } => format!(
             "circuit takes {}, got {got}",
@@ -873,4 +934,21 @@ fn counted(count: u64, noun: &str) -> String {
         1 => format!("1 {noun}"),
         _ => format!("{count} {noun}s"),
     }
+}
+
+fn words(widths: &[u8]) -> String {
+    let mut runs: Vec<(u8, u64)> = Vec::new();
+    for &width in widths {
+        match runs.last_mut() {
+            Some((last, count)) if *last == width => *count += 1,
+            _ => runs.push((width, 1)),
+        }
+    }
+
+    let runs: Vec<String> = runs
+        .iter()
+        .map(|&(width, count)| format!("{} of {width} bits", counted(count, "word")))
+        .collect();
+
+    runs.join(" then ")
 }

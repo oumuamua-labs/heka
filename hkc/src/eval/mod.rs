@@ -8,6 +8,7 @@ mod data;
 mod expr;
 mod fault;
 mod machine;
+mod native;
 mod types;
 
 pub mod assembly;

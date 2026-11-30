@@ -17,6 +17,7 @@ use super::expr::{
 };
 use super::fault::{Error, Fault, Result, Tag};
 use super::layout::{PINNED, WITNESS};
+use super::native;
 use super::term::{SeedKind, Term};
 use super::types::{Family, Type, coerce, struct_type};
 use super::value::{Closure, Function, Map, Repr, Set, Truth, Value, depth_over, key_eq};
@@ -1681,6 +1682,23 @@ fn call(interp: &mut Interpreter, f: &Value, start: usize, span: Span) -> Result
             interp.stack.truncate(start);
 
             Err(Error::from(Fault::Form("circuit", "run, not call")).at(span))
+        }
+        Function::Native(bound) => {
+            let args = take(interp, start);
+            let result = match interp.check.is_some() {
+                false => native::apply(interp, bound, &args),
+                true => match check::called(interp, function, &args, span) {
+                    Ok(Called::Done(results)) => Ok(results),
+                    Ok(_) => {
+                        Err(Fault::Form("defnative", "calls through the name it binds").into())
+                    }
+                    Err(error) => Err(error),
+                },
+            };
+
+            give(interp, args);
+
+            result.map(Mode::Return).map_err(|error| error.at(span))
         }
     }
 }

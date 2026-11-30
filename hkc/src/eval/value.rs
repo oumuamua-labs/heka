@@ -8,9 +8,9 @@ use core::ops::Deref;
 use std::cell::Cell;
 use std::rc::Rc;
 
+use heka_rt::field::{self, Limbs, Raw, Tower};
 use hekate_math::{Block8, Block16, Block32, Block64, Block128, Block256, Flat, PackableField};
 
-use crate::rt::field::{self, Limbs, Raw, Tower};
 use crate::source::Span;
 use crate::syntax::forest::{MAX_DEPTH, Sym};
 
@@ -18,6 +18,7 @@ use super::Meter;
 use super::builtins::Builtin;
 use super::expr::LambdaId;
 use super::fault::{Fault, Result, Tag};
+use super::native::Native;
 use super::term::{Scalar, Term};
 use super::types::{Record, Type};
 
@@ -765,6 +766,9 @@ pub(crate) enum Function {
 
     /// A `defcircuit` entry point, which runs and is never called.
     Circuit(Closure),
+
+    /// A `defnative` binding of a chiplet hkc links.
+    Native(Native),
 }
 
 impl Function {
@@ -787,6 +791,7 @@ impl Function {
             Self::Closure(closure) | Self::Circuit(closure) => closure.depth,
             Self::Partial(_, _, depth) | Self::Comp(_, depth) => *depth,
             Self::Constantly(value) => value.depth().saturating_add(1),
+            Self::Native(native) => native.depth,
             Self::Builtin(_) => 0,
         }
     }
@@ -801,6 +806,7 @@ impl fmt::Debug for Function {
             Self::Comp(..) => f.write_str("#<comp>"),
             Self::Constantly(_) => f.write_str("#<constantly>"),
             Self::Circuit(_) => f.write_str("#<circuit>"),
+            Self::Native(native) => write!(f, "#<native {}>", native.linked().path),
         }
     }
 }
