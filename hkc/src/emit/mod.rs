@@ -15,6 +15,7 @@ use hekate_math::Block256;
 use hekate_program::digest::program_id_hex;
 
 use crate::diag::Diagnostic;
+use crate::eval::value::Value;
 use crate::eval::{Interpreter, Limits};
 use crate::project::{Instance, Project, Target, module_label};
 use crate::source::SourceMap;
@@ -251,11 +252,7 @@ fn emit(project: &Project, target: &Target, repin: &[String]) -> Result<Vec<File
             "name = {}\ncircuit = {}\nstatics = [{}]\n",
             quoted(&instance.name),
             quoted(&instance.circuit),
-            statics
-                .iter()
-                .map(|value| quoted(value))
-                .collect::<Vec<_>>()
-                .join(", ")
+            statics.join(", ")
         );
 
         let moves = pinned
@@ -309,7 +306,7 @@ fn compile(
     let mut interp =
         Interpreter::new(Limits::default()).map_err(|diagnostic| shown(diagnostic, &sources))?;
 
-    let values = project
+    let loaded = project
         .load_circuit(
             &mut interp,
             &mut sources,
@@ -317,6 +314,8 @@ fn compile(
             &instance.statics,
         )
         .map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    let values: Vec<Value> = loaded.iter().map(|arg| arg.value.clone()).collect();
 
     let assembly = interp
         .assemble(&sources, &instance.circuit, &values)
@@ -333,13 +332,22 @@ fn compile(
     let id =
         program_id_hex::<Block256, _>(&program).map_err(|error| format!("error: {error}\n"))?;
 
-    let mut statics = Vec::with_capacity(values.len());
-    for value in &values {
-        statics.push(
-            interp
-                .print(value)
-                .map_err(|diagnostic| shown(diagnostic, &sources))?,
-        );
+    let mut statics = Vec::with_capacity(loaded.len());
+    for arg in &loaded {
+        let entry = match &arg.file {
+            Some((file, digest)) => format!(
+                "{{ file = {}, blake3 = {} }}",
+                quoted(file),
+                quoted(&digest.to_hex())
+            ),
+            None => quoted(
+                &interp
+                    .print(&arg.value)
+                    .map_err(|diagnostic| shown(diagnostic, &sources))?,
+            ),
+        };
+
+        statics.push(entry);
     }
 
     let namespace = instance
