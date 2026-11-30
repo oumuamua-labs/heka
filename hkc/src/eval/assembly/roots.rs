@@ -4,16 +4,17 @@
 
 use std::ops::Range;
 
+use heka_rt::field::{self, Limbs, Tower};
+use heka_rt::kernel::Cell;
+use heka_rt::plan::Columns;
+use heka_rt::shape::range;
+
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::{Gate, Lives, Start, entry_fault, form};
 use crate::eval::prim::{self, Entry, Faces, Gating, Need, Out, Roots, Trace};
 use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, Scalar, TermId};
-use crate::rt::field::{self, Limbs, Tower};
-use crate::rt::kernel::Cell;
-use crate::rt::plan::Columns;
-use crate::rt::shape::range;
 use crate::source::Span;
 
 use super::{Assembly, Kind, Written, tower, width};

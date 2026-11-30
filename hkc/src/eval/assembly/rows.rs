@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use heka_rt::field::Limbs;
+use heka_rt::shape::{Settled, range};
+
 use crate::eval::check::EffectKind;
 use crate::eval::fault::{Fault, Result};
 use crate::eval::layout::Band;
@@ -9,8 +12,6 @@ use crate::eval::schedule::{Height, Schedule};
 use crate::eval::stage::shape::Encoder;
 use crate::eval::stage::{Rows, Staged, Table};
 use crate::eval::term::Scalar;
-use crate::rt::field::Limbs;
-use crate::rt::shape::{Settled, range};
 
 use super::Values;
 

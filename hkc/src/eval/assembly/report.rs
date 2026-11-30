@@ -4,11 +4,12 @@
 
 use std::fmt;
 
+use heka_rt::field::Tower;
+use heka_rt::shape::range;
+
 use crate::eval::Interpreter;
 use crate::eval::layout::{Expansion, Holder};
 use crate::eval::term::{Op, Scalar};
-use crate::rt::field::Tower;
-use crate::rt::shape::range;
 
 use super::Assembly;
 

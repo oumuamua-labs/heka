@@ -4,10 +4,11 @@
 
 use std::fmt::Write as _;
 
+use heka_rt::field::Tower;
+
 use crate::eval::Interpreter;
 use crate::eval::types::{self, Type};
 use crate::eval::value::{Repr, Value};
-use crate::rt::field::Tower;
 
 use super::Assembly;
 
