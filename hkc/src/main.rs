@@ -66,8 +66,8 @@ enum Command {
         statics: Vec<String>,
     },
 
-    /// Writes the Rust of each listed instance, the runtime
-    /// it fills through and `heka.lock` pinning their ids.
+    /// Writes the Rust of each listed instance
+    /// and `heka.lock` pinning their ids.
     Build {
         /// Writes nothing and fails when any file would change.
         #[arg(long)]
@@ -481,6 +481,7 @@ fn build(check: bool, repin: &[String], manifest: &Path) -> ExitCode {
 
         let made = match change {
             Change::Write(File { path, text }) => write(path, text),
+            Change::Remove(path) if path.is_dir() => fs::remove_dir(path),
             Change::Remove(path) => fs::remove_file(path),
         };
 

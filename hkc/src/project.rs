@@ -28,10 +28,6 @@ const DEFAULT_ROOT: &str = "hk";
 /// Names the directory `hkc build` writes into when the manifest declares none.
 const DEFAULT_OUT: &str = "src/heka";
 
-/// Names the module of the runtime beside
-/// the instances, which no instance takes.
-const RUNTIME: &str = "rt";
-
 /// Names Rust's keywords and reserved words,
 /// which no name that `hkc build` emits takes bare.
 pub(crate) const KEYWORDS: [&str; 51] = [
@@ -565,6 +561,7 @@ pub struct Target {
     instances: Vec<Instance>,
     library: Option<(String, PathBuf)>,
     dependencies: Vec<String>,
+    requirements: Vec<(String, String)>,
 }
 
 impl Target {
@@ -604,6 +601,15 @@ impl Target {
             .iter()
             .any(|dependency| dependency == name)
     }
+
+    /// Returns the version requirement the manifest declares
+    /// for package `name` as a normal dependency, where it does.
+    pub fn requirement(&self, name: &str) -> Option<&str> {
+        self.requirements
+            .iter()
+            .find(|(dependency, _)| dependency == name)
+            .map(|(_, requirement)| requirement.as_str())
+    }
 }
 
 /// A package of a project, and the packages
@@ -640,6 +646,7 @@ struct Package {
 #[derive(Deserialize)]
 struct Dependency {
     name: String,
+    req: String,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
@@ -982,6 +989,12 @@ fn target(package: &Package) -> Result<Target, Diagnostic> {
             })
             .map(|dependency| dependency.name.clone())
             .collect(),
+        requirements: package
+            .dependencies
+            .iter()
+            .filter(|dependency| dependency.kind.is_none() && dependency.rename.is_none())
+            .map(|dependency| (dependency.name.clone(), dependency.req.clone()))
+            .collect(),
     })
 }
 
@@ -1033,7 +1046,7 @@ fn identifier(name: &str) -> bool {
         .is_some_and(|c| c == '_' || c.is_ascii_lowercase());
     let rest = chars.all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit());
 
-    starts && rest && name != "_" && name != RUNTIME && !KEYWORDS.contains(&name)
+    starts && rest && name != "_" && !KEYWORDS.contains(&name)
 }
 
 fn inside(path: &Path) -> bool {
