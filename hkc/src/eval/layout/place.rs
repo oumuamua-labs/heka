@@ -4,13 +4,14 @@
 
 use std::iter;
 
+use heka_rt::field::Tower;
+use heka_rt::kernel::Cell;
+use heka_rt::shape::range;
+
 use crate::eval::prim::{Entry, Need};
 use crate::eval::schedule::Schedule;
 use crate::eval::stage::{Staged, Table};
 use crate::eval::term::{Op, Scalar};
-use crate::rt::field::Tower;
-use crate::rt::kernel::Cell;
-use crate::rt::shape::range;
 
 use super::demand::Demand;
 use super::{Expansion, Families, Holder, Layout, Plan, Storage, distinct};

@@ -6,13 +6,13 @@ mod chain;
 mod inverse;
 mod linear;
 
+use heka_rt::field::{self, Limbs};
+use heka_rt::kernel::{Cell, Gate, Index, Kernel, Lowering};
 use hekate_gadgets::atoms::int_arith::{self, SchoolbookMulWitness};
 use hekate_math::{Block256, TowerField};
 use hekate_program::constraint::builder::{ConstraintSystem, Expr};
 
 use super::term::{Op, Scalar};
-use crate::rt::field::{self, Limbs};
-use crate::rt::kernel::{Cell, Gate, Index, Kernel, Lowering};
 
 /// Destination of the constraints the primitive table writes.
 /// The in-process build hands each call to hekate's constraint

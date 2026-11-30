@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::{iter, slice};
 
+use heka_rt::kernel::Cell;
+use heka_rt::shape::range;
+
 use crate::eval::assembly::rows::Grid;
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
@@ -17,8 +20,6 @@ use crate::eval::prim::{self, Entry, Faces, Gating, Input, Need, Out, Roots, Ter
 use crate::eval::schedule::Schedule;
 use crate::eval::stage::{Constant, Rows, Staged, Table};
 use crate::eval::term::{Arg, DIVISIONS, Op, Phase, Scalar, SeedKind, TermId};
-use crate::rt::kernel::Cell;
-use crate::rt::shape::range;
 
 pub(super) struct Demand {
     pub(super) entries: Vec<Option<Entry>>,

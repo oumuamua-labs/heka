@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use heka_rt::kernel::{Gate, Index, mask};
+
 use super::{Backend, Site, choose, word_of};
-use crate::rt::kernel::{Gate, Index, mask};
 
 /// Applies `gate` to each pair of operand bits and commits nothing.
 /// XOR builds its word face from the operand words alone.

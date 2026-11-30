@@ -8,14 +8,15 @@ mod text;
 
 pub use text::Text;
 
+use heka_rt::field::Limbs;
+use heka_rt::shape::range;
+
 use super::fault::{Error, Fault, Result};
 use super::prim::{Entry, Need, Refusal};
 use super::schedule::Schedule;
 use super::stage::{Rows, Staged};
 use super::term::Op;
 use super::{Interpreter, VarId};
-use crate::rt::field::Limbs;
-use crate::rt::shape::range;
 use crate::source::Span;
 
 /// Bindings that `^{:store :views}` attaches to, as refusals name them.

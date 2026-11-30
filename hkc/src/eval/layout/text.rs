@@ -4,11 +4,12 @@
 
 use std::fmt;
 
+use heka_rt::shape::range;
+
 use crate::eval::prim::Need;
 use crate::eval::term::Scalar;
 use crate::eval::types::uint_name;
 use crate::eval::{Interpreter, VarId};
-use crate::rt::shape::range;
 
 use super::{Expansion, Holder, Layout, Storage};
 
