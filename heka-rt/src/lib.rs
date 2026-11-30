@@ -9,3 +9,7 @@ pub mod fill;
 pub mod kernel;
 pub mod plan;
 pub mod shape;
+
+/// Version every emitted package pins `heka-rt` to exactly,
+/// since `program()` replays its constraints through it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

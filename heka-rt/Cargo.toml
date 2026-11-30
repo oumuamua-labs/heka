@@ -1,0 +1,23 @@
+[package]
+name = "heka-rt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+description = "Runtime of Heka programs: the plan, the constraint data and the filler every emitted package builds its program and witness through."
+
+[features]
+blake3 = ["hekate-program/blake3"]
+sha2 = ["hekate-program/sha2"]
+sha3 = ["hekate-program/sha3"]
+shake256 = ["hekate-program/shake256"]
+
+[dependencies]
+hekate-math.workspace = true
+hekate-core.workspace = true
+hekate-program = { workspace = true, features = ["std"] }
+zeroize.workspace = true
+subtle.workspace = true
