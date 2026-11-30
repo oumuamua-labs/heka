@@ -1578,3 +1578,54 @@ fn zero_divisor_ends_run_as_false_statement() {
         Err(RunError::Assertion(_))
     ));
 }
+
+#[test]
+fn defnative_refusals() {
+    check(&[
+        (
+            "(defnative f [^[u64 25] s] -> [u64 25] {:rust nope::Chiplet})",
+            "test.hk:1:1: error: `nope::Chiplet` names no native chiplet hkc links, which are \
+             `heka_std::keccak::F1600`\n",
+        ),
+        (
+            "(defnative f [^[u64 24] s] -> [u64 25] {:rust heka_std::keccak::F1600})",
+            "test.hk:1:1: error: signature of `heka_std::keccak::F1600` gives other leaves than \
+             the native, which takes 25 words of 64 bits and returns 25 words of 64 bits\n",
+        ),
+        (
+            "(defnative f [^[u32 25] s] -> [u64 25] {:rust heka_std::keccak::F1600})",
+            "test.hk:1:1: error: signature of `heka_std::keccak::F1600` gives other leaves than \
+             the native, which takes 25 words of 64 bits and returns 25 words of 64 bits\n",
+        ),
+        (
+            "(defnative f [^[gf64 25] s] -> [gf64 25] {:rust heka_std::keccak::F1600})",
+            "test.hk:1:1: error: signature of `heka_std::keccak::F1600` gives other leaves than \
+             the native, which takes 25 words of 64 bits and returns 25 words of 64 bits\n",
+        ),
+        (
+            "(defnative f [s] -> [u64 25] {:rust heka_std::keccak::F1600})",
+            "test.hk:1:1: error: `defnative` expects symbol with one type annotation and no other \
+             metadata for each parameter\n",
+        ),
+        (
+            "(defnative f [^:static ^[u64 25] s] -> [u64 25] {:rust heka_std::keccak::F1600})",
+            "test.hk:1:1: error: `defnative` expects symbol with one type annotation and no other \
+             metadata for each parameter\n",
+        ),
+        (
+            "(defnative f [^[u64 25] s] [u64 25] {:rust heka_std::keccak::F1600})",
+            "test.hk:1:1: error: `defnative` expects name, typed parameter vector, `->`, result \
+             type and `{:rust path}`\n",
+        ),
+        (
+            "(defnative f [^[u64 25] s] -> [u64 25] {:path heka_std::keccak::F1600})",
+            "test.hk:1:1: error: `defnative` expects `{:rust path}` naming the native's Rust \
+             path\n",
+        ),
+        (
+            "(defnative f [^[u64 25] s] -> [u64 25] {:rust heka_std::keccak::F1600})\n\
+             (f (vec (repeat 24 0)))",
+            "test.hk:2:1: error: expected 25 items, got 24\n",
+        ),
+    ]);
+}
