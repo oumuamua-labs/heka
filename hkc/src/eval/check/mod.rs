@@ -14,6 +14,7 @@ use crate::syntax::forest::{Forest, Sym};
 use super::expr::{Binding, Slice};
 use super::fault::{Error, Fault, Result, Tag};
 use super::layout::WITNESS;
+use super::native::Native;
 use super::prim;
 use super::term::{Arg, Graph, Mark, Op, Phase, Scalar, Seed, SeedKind, Term, TermId};
 use super::types::{self, Record, uint_name};
@@ -540,6 +541,7 @@ pub(super) struct Tabled {
     pub(super) protocol: Protocol,
     pub(super) mounted: bool,
     pub(super) results: (u32, u32),
+    pub(super) native: Option<u16>,
 
     inputs: u32,
     types: Vec<Value>,
@@ -690,7 +692,8 @@ pub(crate) enum Called {
 }
 
 /// Opens a check of the circuit `circuit`. Every var whose metadata
-/// says `:table` or `:mount` and holds a function becomes a table function.
+/// says `:table` or `:mount` and holds a function becomes a table
+/// function, as does every var holding a `defnative` binding.
 pub(crate) fn start(interp: &mut Interpreter, circuit: VarId) {
     let (table, mount) = (interp.known.table, interp.known.mount);
 
@@ -698,9 +701,14 @@ pub(crate) fn start(interp: &mut Interpreter, circuit: VarId) {
         .vars
         .iter()
         .enumerate()
-        .filter(|(_, var)| marked(&var.meta, table) || marked(&var.meta, mount))
         .filter_map(|(index, var)| match &var.value {
-            Some(Value(Repr::Fn(function))) => Some((function.clone(), VarId(index as u32))),
+            Some(Value(Repr::Fn(function)))
+                if matches!(**function, Function::Native(_))
+                    || marked(&var.meta, table)
+                    || marked(&var.meta, mount) =>
+            {
+                Some((function.clone(), VarId(index as u32)))
+            }
             _ => None,
         })
         .collect();
@@ -1101,15 +1109,30 @@ pub(crate) fn called(
         calls.push(Call { var, span: site });
     }
 
+    let native = match &**function {
+        Function::Native(native) => Some(native),
+        _ => None,
+    };
+
     let known = tabled
         .iter()
-        .position(|table| table.var == var)
+        .position(|table| match native {
+            Some(native) => table.native == Some(native.at),
+            None => table.var == var,
+        })
         .map(|table| (table, tabled[table].result.is_some()));
 
-    match known {
-        Some((table, true)) => site(interp, table, args, span).map(Called::Done),
-        Some((_, false)) => Err(Fault::Form("table", "no call of itself from its own body").into()),
-        None => open(interp, var, function),
+    match (known, native) {
+        (Some((table, true)), _) => site(interp, table, args, native, span).map(Called::Done),
+        (Some((_, false)), _) => {
+            Err(Fault::Form("table", "no call of itself from its own body").into())
+        }
+        (None, Some(native)) => {
+            let table = opened(interp, var, native)?;
+
+            site(interp, table, args, Some(native), span).map(Called::Done)
+        }
+        (None, None) => open(interp, var, function),
     }
 }
 
@@ -1151,7 +1174,7 @@ pub(crate) fn tabled(
     opened.result = Some(value);
     check.floor = floor;
 
-    site(interp, table, args, span)
+    site(interp, table, args, None, span)
 }
 
 /// Refuses the table calls the arms of a witness `if` made: a call in
@@ -1575,6 +1598,7 @@ fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result
         protocol,
         mounted,
         results: (0, 0),
+        native: None,
         inputs: 0,
         types: Vec::new(),
         result: None,
@@ -1608,10 +1632,45 @@ fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result
     })
 }
 
-fn site(interp: &mut Interpreter, table: usize, args: &[Value], span: Span) -> Result<Value> {
+/// Opens the table of `native` on its first call, closed
+/// at once, its parameter types those of its signature.
+fn opened(interp: &mut Interpreter, var: VarId, native: &Native) -> Result<usize> {
+    let protocol = match native.linked().protocol {
+        heka_std::Protocol::Pair => Protocol::Pair,
+    };
+
+    let check = interp.check.as_deref_mut().ok_or_else(idle)?;
+    let start = check.graph.len() as u32;
+    let results = check.args.len() as u32;
+
+    check.tabled.push(Tabled {
+        var,
+        range: (start, start),
+        protocol,
+        mounted: false,
+        results: (results, 0),
+        native: Some(native.at),
+        inputs: 0,
+        types: Vec::new(),
+        result: Some(Value::NIL),
+    });
+
+    Ok(check.tabled.len() - 1)
+}
+
+fn site(
+    interp: &mut Interpreter,
+    table: usize,
+    args: &[Value],
+    native: Option<&Native>,
+    span: Span,
+) -> Result<Value> {
     let check = interp.check.as_deref().ok_or_else(idle)?;
-    let count = check.tabled[table].types.len();
     let start = check.args.len();
+    let count = match native {
+        Some(native) => native.params.items().len(),
+        None => check.tabled[table].types.len(),
+    };
 
     if args.len() != count {
         return Err(Fault::Arity {
@@ -1623,9 +1682,15 @@ fn site(interp: &mut Interpreter, table: usize, args: &[Value], span: Span) -> R
     }
 
     for (at, arg) in args.iter().enumerate() {
-        let check = interp.check.as_deref().ok_or_else(idle)?;
-        let ty = check.tabled[table].types[at].clone();
-        let coerced = types::coerce(interp, &ty, arg.clone())?;
+        let coerced = match native {
+            Some(native) => types::coerce(interp, &native.params.items()[at], arg.clone())?,
+            None => {
+                let check = interp.check.as_deref().ok_or_else(idle)?;
+                let ty = check.tabled[table].types[at].clone();
+
+                types::coerce(interp, &ty, arg.clone())?
+            }
+        };
 
         let Interpreter { check, meter, .. } = interp;
         let Check { graph, args, .. } = check.as_deref_mut().ok_or_else(idle)?;
@@ -1645,11 +1710,7 @@ fn site(interp: &mut Interpreter, table: usize, args: &[Value], span: Span) -> R
     let result = check.tabled[table].result.clone().unwrap_or(Value::NIL);
     let name = interp.var(var).name;
 
-    let results = rebuild(interp, &result, &mut |interp, leaf| {
-        let Some(term) = leaf.term() else {
-            return Ok(leaf.clone());
-        };
-
+    let fresh = |interp: &mut Interpreter, ty: Scalar| -> Result<Value> {
         let check = interp.check.as_deref_mut().ok_or_else(idle)?;
 
         let seed = Seed {
@@ -1660,10 +1721,18 @@ fn site(interp: &mut Interpreter, table: usize, args: &[Value], span: Span) -> R
 
         let term = check
             .graph
-            .add(Op::Returned(at), term.ty, Phase::Witness, span, seed, &[])?;
+            .add(Op::Returned(at), ty, Phase::Witness, span, seed, &[])?;
 
         Ok(Value(Repr::Term(term)))
-    })?;
+    };
+
+    let results = match native {
+        Some(native) => types::build(interp, &native.result, &mut |interp, ty| fresh(interp, ty))?,
+        None => rebuild(interp, &result, &mut |interp, leaf| match leaf.term() {
+            Some(term) => fresh(interp, term.ty),
+            None => Ok(leaf.clone()),
+        })?,
+    };
 
     let check = interp.check.as_deref_mut().ok_or_else(idle)?;
     let results_range = (first, check.graph.len() as u32 - first);
