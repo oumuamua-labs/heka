@@ -5,9 +5,10 @@
 use std::fmt::{self, Write as _};
 use std::ops::Range;
 
+use heka_rt::field::Tower;
+use heka_rt::shape::{Shape, Store, range};
+
 use crate::diag::Diagnostic;
-use crate::rt::field::Tower;
-use crate::rt::shape::{Shape, Store, range};
 use crate::source::{FileId, SourceMap, Span};
 use crate::syntax::forest::{Datum, Forest, Kind};
 use crate::syntax::reader;
@@ -16,6 +17,7 @@ use crate::eval::builtins;
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::data;
 use crate::eval::fault;
+use crate::eval::native::LINKED;
 use crate::eval::term::{Arg, Op, Phase, Scalar, Seed, SeedKind, TermId};
 use crate::eval::types::uint_name;
 use crate::eval::value::{Field, Repr, Static, Value, Word};
@@ -91,13 +93,19 @@ impl Text<'_> {
             false => "",
         };
 
-        writeln!(
+        write!(
             f,
-            "[:table {}/{} :{}{mount}]",
+            "[:table {}/{} :{}{mount}",
             names.name(var.ns),
             names.name(var.name),
             protocol_word(table.protocol)
         )?;
+
+        if let Some(at) = table.native {
+            write!(f, " :native {}", LINKED[at as usize].path)?;
+        }
+
+        f.write_str("]\n")?;
 
         for at in range(table.nodes) {
             self.node(f, at, &staged.nodes[at])?;
@@ -457,11 +465,23 @@ impl<'a> Reading<'a> {
     }
 
     fn table(&mut self, form: Datum) -> Result<(), Diagnostic> {
-        let (var, protocol, mounted) = match *self.vector(form)? {
-            [_, var, protocol] => (var, protocol, false),
+        let (var, protocol, mounted, native) = match *self.vector(form)? {
+            [_, var, protocol] => (var, protocol, false, None),
             [_, var, protocol, mount] => match self.keyword(mount)? {
-                "mount" => (var, protocol, true),
+                "mount" => (var, protocol, true, None),
                 _ => return Err(self.expected(mount, "`:mount`")),
+            },
+            [_, var, protocol, key, path] => match self.keyword(key)? {
+                "native" => {
+                    let name = self.symbol(path)?;
+                    let at = LINKED
+                        .iter()
+                        .position(|linked| linked.path == name)
+                        .ok_or_else(|| self.expected(path, "Rust path of a native hkc links"))?;
+
+                    (var, protocol, false, Some(at as u16))
+                }
+                _ => return Err(self.expected(key, "`:native` and its Rust path")),
             },
             _ => return Err(self.expected(form, "record of its parts")),
         };
@@ -487,6 +507,7 @@ impl<'a> Reading<'a> {
             calls: (staged.calls.len() as u32, 0),
             effects: (staged.effects.len() as u32, 0),
             results: (0, 0),
+            native,
         });
 
         self.answered = false;

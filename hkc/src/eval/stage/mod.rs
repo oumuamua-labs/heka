@@ -12,9 +12,10 @@ use std::cmp::Reverse;
 use std::fmt;
 use std::mem;
 
+use heka_rt::field::Limbs;
+use heka_rt::shape::{Shape, Store, range};
+
 use crate::diag::Diagnostic;
-use crate::rt::field::Limbs;
-use crate::rt::shape::{Shape, Store, range};
 use crate::source::{SourceMap, Span};
 
 use super::check::{Checked, EffectKind, Protocol};
@@ -246,6 +247,7 @@ pub(super) struct Table {
     pub(super) calls: (u32, u32),
     pub(super) effects: (u32, u32),
     pub(super) results: (u32, u32),
+    pub(super) native: Option<u16>,
 }
 
 /// Loop over rows. Each of its `runs` takes `trip` rows then

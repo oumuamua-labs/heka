@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
 
+use heka_rt::field::Limbs;
+use heka_rt::shape::{Settled, range};
+
 use crate::eval::check::{Checked, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::term::{Arg, Op, Phase, Scalar, TermId};
 use crate::eval::value::{Field, Repr, Static, Value, Word};
-use crate::rt::field::Limbs;
-use crate::rt::shape::{Settled, range};
 
 use super::shape::{self, Encoder};
 use super::slice::{Context, Items, Request, Slice, Source, Wants};
@@ -83,18 +84,24 @@ impl Builder<'_> {
 
         self.effects_of(table)?;
 
-        let (var, protocol, mounted, results) = match table {
-            0 => (checked.circuit, Protocol::Args, false, (0, 0)),
+        let (var, protocol, mounted, results, native) = match table {
+            0 => (checked.circuit, Protocol::Args, false, (0, 0), None),
             _ => {
                 let tabled = &checked.tabled[table as usize - 1];
-                let leaves = &checked.args[crate::rt::shape::range(tabled.results)];
+                let leaves = &checked.args[heka_rt::shape::range(tabled.results)];
 
                 let results = match leaves.is_empty() {
                     true => (0, 0),
                     false => self.operands(leaves, NONE)?,
                 };
 
-                (tabled.var, tabled.protocol, tabled.mounted, results)
+                (
+                    tabled.var,
+                    tabled.protocol,
+                    tabled.mounted,
+                    results,
+                    tabled.native,
+                )
             }
         };
 
@@ -109,6 +116,7 @@ impl Builder<'_> {
             calls: (first_call, staged.calls.len() as u32 - first_call),
             effects: (first_effect, staged.effects.len() as u32 - first_effect),
             results,
+            native,
         });
 
         Ok(())

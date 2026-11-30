@@ -5,9 +5,10 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem;
 
+use heka_rt::field::{Limbs, Tower};
+use heka_rt::shape::{Settled, Shape, Store, range};
+
 use crate::eval::term::Scalar;
-use crate::rt::field::{Limbs, Tower};
-use crate::rt::shape::{Settled, Shape, Store, range};
 
 /// The dense rows the period search tabulates. Periods up
 /// to half of them are found in columns of any length.

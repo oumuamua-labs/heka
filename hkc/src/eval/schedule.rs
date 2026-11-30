@@ -4,13 +4,14 @@
 
 use std::fmt;
 
+use heka_rt::shape::range;
 use hekate_core::config::MAX_FOLD_ARITY_LOG;
 
-use crate::rt::shape::range;
 use crate::source::Span;
 
 use super::check::Protocol;
 use super::fault::{Error, Fault, Result};
+use super::native::LINKED;
 use super::stage::{Loop, Staged, Table};
 use super::term::{Arg, Op, TermId};
 use super::{Interpreter, VarId};
@@ -593,6 +594,11 @@ pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
     };
 
     for (at, table) in staged.tables().iter().enumerate() {
+        if let Some(native) = table.native {
+            timeline.tables[at].block = LINKED[native as usize].block as u32;
+            continue;
+        }
+
         if table.protocol == Protocol::Pair && !paired(&staged, table) {
             let fault = Fault::Form(
                 ":pair",

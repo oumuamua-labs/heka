@@ -6,6 +6,9 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::mem;
 
+use heka_rt::field::Limbs;
+use heka_rt::shape::range;
+
 use crate::eval::Interpreter;
 use crate::eval::builtins::{self, Builtin};
 use crate::eval::check::{Arm, Checked, EffectKind, Looped};
@@ -14,8 +17,6 @@ use crate::eval::prim::Entry;
 use crate::eval::term::{Arg, Graph, Op, Phase, Scalar, SeedKind, TermId};
 use crate::eval::types;
 use crate::eval::value::{Field, Repr, Value, Word};
-use crate::rt::field::Limbs;
-use crate::rt::shape::range;
 use crate::source::Span;
 
 use super::shape::Encoder;
