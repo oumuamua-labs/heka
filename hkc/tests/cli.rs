@@ -20,6 +20,13 @@ const INSTANCES: &str = "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition
                          [[package.metadata.heka.instance]]\nname = \"fib_10\"\n\
                          circuit = \"app.fib/fib\"\nstatics = [\"10\"]\n\n[workspace]\n";
 
+const FILE_INSTANCES: &str = "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                              [[package.metadata.heka.instance]]\nname = \"fib_10\"\n\
+                              circuit = \"app.fib/fib\"\nstatics = [\"10\"]\n\n\
+                              [[package.metadata.heka.instance]]\nname = \"fib_file\"\n\
+                              circuit = \"app.fib/fib\"\n\
+                              statics = [{ file = \"statics/ten.hkd\" }]\n\n[workspace]\n";
+
 const FIB_RECORDS: &str = "[:consts [(as u32 0) (as u32 1)]]\n\
                            [:column bit 0 (cadence 1 10 0 [1])]\n\
                            [:column bit 0 (sparse [10] [1])]\n\
@@ -69,6 +76,15 @@ fn fib_project(manifest: &str) -> TempDir {
     ]);
 
     lock(&dir);
+
+    dir
+}
+
+fn file_project(ten: &str) -> TempDir {
+    let dir = fib_project(FILE_INSTANCES);
+
+    fs::create_dir_all(dir.path().join("statics")).unwrap();
+    fs::write(dir.path().join("statics/ten.hkd"), ten).unwrap();
 
     dir
 }
@@ -279,9 +295,11 @@ fn ir_prints_staged_fib_as_heka_data() {
     let dir = fib_project(MANIFEST);
 
     let output = hkc(&dir, &["ir", "--pass", "stage", "app.fib/fib", "10"]);
-    let (files, records) = stdout(&output).split_once('\n').unwrap();
 
     assert!(output.status.success(), "{}", stderr(&output));
+
+    let (files, records) = stdout(&output).split_once('\n').unwrap();
+
     assert!(files.ends_with("/hk/app/fib.hk\"]]"), "{files}");
     assert_eq!(records, FIB_RECORDS);
 }
@@ -916,4 +934,114 @@ fn test_refuses_renamed_dependency() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn build_pins_file_static() {
+    let dir = file_project("10\n");
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let pinned = contents(&dir, "heka.lock");
+    let ids: Vec<&str> = pinned
+        .lines()
+        .filter(|line| line.starts_with("program-id = "))
+        .collect();
+
+    assert!(
+        pinned.contains(&format!(
+            "statics = [{{ file = \"statics/ten.hkd\", blake3 = \"{}\" }}]\n",
+            blake3::hash(b"10\n").to_hex()
+        )),
+        "{pinned}"
+    );
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+
+    fs::write(dir.path().join("statics/ten.hkd"), ";; ten\n10\n").unwrap();
+
+    let stale = hkc(&dir, &["build", "--check"]);
+
+    assert!(!stale.status.success());
+    assert!(
+        stdout(&stale).ends_with("heka.lock\n"),
+        "{}",
+        stdout(&stale)
+    );
+
+    let rebuilt = hkc(&dir, &["build"]);
+
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+
+    let repinned = contents(&dir, "heka.lock");
+    let kept: Vec<&str> = repinned
+        .lines()
+        .filter(|line| line.starts_with("program-id = "))
+        .collect();
+
+    assert!(
+        repinned.contains(blake3::hash(b";; ten\n10\n").to_hex().as_str()),
+        "{repinned}"
+    );
+    assert_eq!(kept, ids);
+}
+
+#[test]
+fn ir_reads_instance() {
+    let dir = file_project("10\n");
+
+    let output = hkc(&dir, &["ir", "--pass", "stage", "--instance", "fib_file"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let (files, records) = stdout(&output).split_once('\n').unwrap();
+
+    assert!(files.ends_with("/hk/app/fib.hk\"]]"), "{files}");
+    assert_eq!(records, FIB_RECORDS);
+
+    let unknown = hkc(&dir, &["ir", "--pass", "stage", "--instance", "fib_11"]);
+
+    assert!(!unknown.status.success());
+    assert!(
+        stderr(&unknown).starts_with("error: `--instance fib_11` names no instance of "),
+        "{}",
+        stderr(&unknown)
+    );
+}
+
+#[test]
+fn report_names_file_static() {
+    let dir = file_project("10\n");
+
+    let output = hkc(&dir, &["report"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\nfib_file = app.fib/fib { file = \"statics/ten.hkd\" }\n"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn missing_file_static_names_instance() {
+    let dir = file_project("10\n");
+
+    fs::remove_file(dir.path().join("statics/ten.hkd")).unwrap();
+
+    for args in [
+        &["build"][..],
+        &["ir", "--pass", "stage", "--instance", "fib_file"][..],
+    ] {
+        let output = hkc(&dir, args);
+        let text = stderr(&output);
+
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            text.starts_with("error: cannot read static file statics/ten.hkd: "),
+            "{text}"
+        );
+        assert!(text.ends_with("note: in instance `fib_file`\n"), "{text}");
+    }
 }
