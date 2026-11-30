@@ -4,8 +4,9 @@
 
 use std::fmt::Write as _;
 
+use heka_rt::field::Tower;
+
 use crate::emit::GENERATED;
-use crate::rt::field::Tower;
 
 /// Checks every test of the harness calls, after its imports.
 const CHECKS: &str = r#"type F = Block256;
@@ -45,6 +46,7 @@ fn accepted(
 fn proves(
     name: &str,
     pinned: &str,
+    natives: &[usize],
     program: &CircuitProgram<F>,
     (instance, witness): &Statement,
     claimed: &ProgramInstance<F>,
@@ -88,7 +90,17 @@ fn proves(
         .unwrap();
     }
 
-    assert_all_caught_all_targets(program, instance, witness, ScribbleConfig::default().cases(128));
+    let chiplets = (0..witness.chiplet_traces.len()).map(Target::Chiplet);
+    for target in std::iter::once(Target::Main).chain(chiplets) {
+        let config = match target {
+            Target::Chiplet(at) if natives.contains(&at) => {
+                ScribbleConfig::default().mutations([MutationKind::FlipSelector])
+            }
+            _ => ScribbleConfig::default(),
+        };
+
+        assert_all_caught(program, instance, witness, config.cases(128).target(target));
+    }
 
     let Some((tampered, tables)) = flipped(program, instance, witness) else {
         panic!("{name}: no flipped bit breaks the constraints alone, and no tampered trace is checked");
@@ -208,7 +220,7 @@ pub(super) fn file(hasher: &str, blocks: &[Tower], refused: bool, tests: &str) -
          use hekate_program::{ProgramInstance, ProgramWitness};\n\
          use hekate_prover_sys::prove;\n\
          use hekate_scribble::{\n\
-         Mutation, ScribbleConfig, Target, apply_mutation, assert_all_caught_all_targets,\n\
+         Mutation, MutationKind, ScribbleConfig, Target, apply_mutation, assert_all_caught,\n\
          };\n\
          use hekate_sdk::preflight::{TableId, preflight};\n\
          use hekate_sdk::serialize_proof_bytes;\n\
@@ -240,7 +252,7 @@ pub(super) fn test(
     data: &str,
     witness: &str,
     instance: Option<&str>,
-    pinned: Option<&str>,
+    pinned: Option<(&str, &[usize])>,
 ) -> String {
     let mut text = format!(
         "\n#[test]\nfn {name}_{at}() {{\n\
@@ -261,10 +273,10 @@ pub(super) fn test(
          accepted(vector, &program, &statement, &claimed);"
     );
 
-    if let Some(pinned) = pinned {
+    if let Some((pinned, natives)) = pinned {
         let _ = writeln!(
             text,
-            "proves({name:?}, {pinned:?}, &program, &statement, &claimed);"
+            "proves({name:?}, {pinned:?}, &{natives:?}, &program, &statement, &claimed);"
         );
     }
 

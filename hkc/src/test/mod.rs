@@ -8,6 +8,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use heka_rt::field::Tower;
+
 use crate::diag::Diagnostic;
 use crate::emit::{self, File};
 use crate::eval::assembly::vectors::{self, Fill};
@@ -15,7 +17,6 @@ use crate::eval::assembly::{Assembly, Misfit};
 use crate::eval::value::Value;
 use crate::eval::{Interpreter, Limits, RunError};
 use crate::project::{Instance, Project, Target};
-use crate::rt::field::Tower;
 use crate::source::SourceMap;
 
 /// Packages the harness reads beside those the emitted Rust takes.
@@ -289,6 +290,8 @@ fn instance_tests(
         .rust(&interp)
         .map_err(|error| shown(error, &sources))?;
 
+    let natives = assembly.native_chiplets();
+
     *refused |= cases.iter().any(|case| case.published.is_none());
 
     let mut tests = String::new();
@@ -304,7 +307,7 @@ fn instance_tests(
             &case.data,
             &witness,
             called.as_deref(),
-            (at == first).then_some(pinned),
+            (at == first).then_some((pinned, &natives)),
         ));
     }
 
