@@ -85,6 +85,11 @@ name = "squares"
 circuit = "app.field/squares"
 
 [[package.metadata.heka.instance]]
+name = "divide"
+circuit = "app.divide/divide"
+vectors = [["100", "7", "(as gf64 9)"], ["100", "0", "(as gf64 0)"]]
+
+[[package.metadata.heka.instance]]
 name = "encoded"
 circuit = "app.itype/encoded"
 vectors = [["{:op 19 :rd 1 :funct3 0 :rs1 2 :imm 5}", "5308563"]]

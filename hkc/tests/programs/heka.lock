@@ -75,6 +75,12 @@ statics = []
 program-id = "5b1cfa5ed43aeea2c56577345f77bffb0417465db3c501c6a3baac05990785fb"
 
 [[instance]]
+name = "divide"
+circuit = "app.divide/divide"
+statics = []
+program-id = "6c1925d326308633648b0964bf75e657f5406996b5e95c43a1e22a02aead1595"
+
+[[instance]]
 name = "encoded"
 circuit = "app.itype/encoded"
 statics = []
