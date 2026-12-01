@@ -175,7 +175,7 @@ impl Text<'_> {
         write!(f, "[{at} ")?;
 
         match node.op {
-            Op::Prim(name) | Op::Computed(name) => write!(f, "({} {name})", op_word(node.op))?,
+            Op::Prim(name) => write!(f, "({} {name})", op_word(node.op))?,
             Op::Input(index) | Op::Returned(index) | Op::Column(index) => {
                 write!(f, "({} {index})", op_word(node.op))?;
             }
@@ -869,9 +869,6 @@ impl<'a> Reading<'a> {
                 ("prim", &[name]) => builtins::prim(self.symbol(name)?)
                     .map(Op::Prim)
                     .ok_or_else(|| self.expected(name, "builtin name or `bit`")),
-                ("computed", &[name]) => builtins::prim(self.symbol(name)?)
-                    .map(Op::Computed)
-                    .ok_or_else(|| self.expected(name, "builtin name or `bit`")),
                 ("input", &[slot]) => self.index(slot).map(Op::Input),
                 ("returned", &[call]) => self
                     .forward_ref(call, |staged| staged.calls.len())
@@ -1355,7 +1352,6 @@ fn op_word(op: Op) -> &'static str {
         Op::State => "state",
         Op::Hint => "hint",
         Op::Prim(_) => "prim",
-        Op::Computed(_) => "computed",
         Op::Select => "select",
         Op::Stream => "stream",
         Op::Gather => "gather",
