@@ -89,6 +89,16 @@ pub(super) fn index<B: Backend>(site: &mut Site<'_, '_, B>, index: Index) {
         Index::Rotl(by) => (0..n).map(|k| x[(k + n - usize::from(by)) % n]).collect(),
         Index::Rotr(by) => (0..n).map(|k| x[(k + usize::from(by)) % n]).collect(),
         Index::Bit(at) => vec![x[usize::from(at)]],
+        Index::Low(below) => {
+            let zero = site.backend.constant([0, 0]);
+
+            (0..n)
+                .map(|k| match k < usize::from(below) {
+                    true => x[k],
+                    false => zero,
+                })
+                .collect()
+        }
         Index::Slice { from, to, .. } => site
             .operands
             .iter()
@@ -163,5 +173,21 @@ pub(super) fn field_mul<B: Backend>(site: &mut Site<'_, '_, B>) {
 
     if site.need.word {
         site.out.word = Some(site.backend.mul(words.0, words.1));
+    }
+}
+
+/// Commits the square root `s` of the operand, held by `s·s = x`
+/// on every row, one value since squaring is one to one.
+pub(super) fn root<B: Backend>(site: &mut Site<'_, '_, B>) {
+    let x = word_of(site.backend, site.operands[0]);
+    let root = site.cells[0];
+
+    let square = site.backend.mul(root, root);
+    let held = site.backend.add(square, x);
+
+    site.hold(held);
+
+    if site.need.word {
+        site.out.word = Some(root);
     }
 }

@@ -4,39 +4,49 @@
 
 use super::{Backend, Site, word_of};
 
-/// Binds the bit of `x = y`. Wider than one bit, it commits the inverse `t`
-/// of `x + y` and the bit `e`, held by `(x + y)·t = 1 + e`, `(x + y)·e = 0`
-/// and `t·e = 0`, the last pinning `t` to zero where `x = y`.
+/// Binds the bit of `x = y`, the zero test of `x + y`.
 pub(super) fn equal<B: Backend>(site: &mut Site<'_, '_, B>, width: u16) {
     let (x, y) = (site.operands[0], site.operands[1]);
 
     let words = (word_of(site.backend, x), word_of(site.backend, y));
     let diff = site.backend.add(words.0, words.1);
-    let one = site.backend.constant([1, 0]);
+    let cells = site.cells;
 
-    let bit = match width {
-        1 => site.backend.add(one, diff),
-        _ => {
-            let (inverse, bit) = (site.cells[0], site.cells[1]);
-
-            let product = site.backend.mul(diff, inverse);
-            let held = site.backend.sum(&[product, one, bit]);
-
-            site.hold(held);
-
-            let held = site.backend.mul(diff, bit);
-
-            site.hold(held);
-
-            let held = site.backend.mul(inverse, bit);
-
-            site.hold(held);
-
-            bit
-        }
-    };
+    let bit = zero(site, diff, cells, width);
 
     site.give_bit(bit);
+}
+
+/// Binds the bit `e` of `diff = 0`, `1 + diff` at width 1.
+/// Wider, over cells `[t, e]` it holds `diff·t = 1 + e`, `diff·e = 0`
+/// and `t·e = 0`, the last pinning `t` to zero where `diff = 0`.
+pub(super) fn zero<B: Backend>(
+    site: &mut Site<'_, '_, B>,
+    diff: B::Expr,
+    cells: &[B::Expr],
+    width: u16,
+) -> B::Expr {
+    let one = site.backend.constant([1, 0]);
+
+    let (inverse, bit) = match width {
+        1 => return site.backend.add(one, diff),
+        _ => (cells[0], cells[1]),
+    };
+
+    let product = site.backend.mul(diff, inverse);
+    let held = site.backend.sum(&[product, one, bit]);
+
+    site.hold(held);
+
+    let held = site.backend.mul(diff, bit);
+
+    site.hold(held);
+
+    let held = site.backend.mul(inverse, bit);
+
+    site.hold(held);
+
+    bit
 }
 
 /// Commits the inverse of the operand, held by `x·y = 1`, which

@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{Backend, Schoolbook, Site, choose, word_of};
+use heka_rt::kernel::mask;
+
+use super::{Backend, Schoolbook, Site, choose, inverse, pack, word_of};
 
 /// Constrains `x + y`, or `x - y` when `borrow`, over the operands' bits.
 /// Carries below the top are committed cells, and `checked` also holds
@@ -19,7 +21,13 @@ pub(super) fn sum<B: Backend>(site: &mut Site<'_, '_, B>, borrow: bool, checked:
     }
 
     if site.need.bits {
-        digits(site, Some(x.bits), y.bits, cells);
+        digits(
+            site.backend,
+            Some(x.bits),
+            y.bits,
+            cells,
+            &mut site.out.bits,
+        );
     }
 
     if site.need.word {
@@ -40,7 +48,7 @@ pub(super) fn negate<B: Backend>(site: &mut Site<'_, '_, B>) {
     define(site, &zeros, x.bits, cells, true);
 
     if site.need.bits {
-        digits(site, None, x.bits, cells);
+        digits(site.backend, None, x.bits, cells, &mut site.out.bits);
     }
 
     if site.need.word {
@@ -127,40 +135,184 @@ pub(super) fn extreme<B: Backend>(site: &mut Site<'_, '_, B>, max: bool) {
 pub(super) fn schoolbook<B: Backend>(site: &mut Site<'_, '_, B>) {
     let (x, y) = (site.operands[0], site.operands[1]);
     let n = x.bits.len();
+    let cells = site.cells;
 
-    let (pp0, mut rest) = site.cells.split_at(n);
+    let (full, _) = product(site, x.bits, y.bits, cells);
 
-    let mut sums = Vec::with_capacity(n.saturating_sub(2));
-    for stage in 1..n.saturating_sub(1) {
-        let (sum, tail) = rest.split_at(n + stage + 1);
-
-        sums.push(sum);
-
-        rest = tail;
-    }
-
-    let mut carries = Vec::with_capacity(n.saturating_sub(1));
-    for stage in 1..n {
-        let (carry, tail) = rest.split_at(n + stage + 1);
-
-        carries.push(carry);
-
-        rest = tail;
-    }
-
-    let scratch = Schoolbook {
-        pp0,
-        sums: &sums,
-        carries: &carries,
-    };
-
-    site.backend.schoolbook_mul(x.bits, y.bits, rest, scratch);
-
-    for &high in &rest[n..] {
+    for &high in &full[n..] {
         site.check(high);
     }
 
-    site.give(&rest[..n]);
+    site.give(&full[..n]);
+}
+
+/// Divides `x` by `y` over committed quotient `q` and remainder `r`,
+/// its roots definitions on every row: `q·y + r = x` with no step
+/// overflowing, `r < y` where `y ≠ 0`, and `q` all ones where `y = 0`.
+pub(super) fn quotient<B: Backend>(site: &mut Site<'_, '_, B>, width: u16, remainder: bool) {
+    let (x, y) = (site.operands[0], site.operands[1]);
+    let n = usize::from(width);
+    let cells = site.cells;
+
+    let (q, rest) = cells.split_at(n);
+    let (r, rest) = rest.split_at(n);
+    let (full, rest) = product(site, q, y.bits, rest);
+    let (low, high) = full.split_at(n);
+
+    let chain = n.saturating_sub(1);
+
+    let (carries, rest) = rest.split_at(chain);
+    let (borrows, test) = rest.split_at(chain);
+
+    let overflow = pack(site.backend, high);
+    site.hold(overflow);
+
+    define(site, low, r, carries, false);
+
+    let carry = top(site, low, r, carries, false);
+    site.hold(carry);
+
+    let words = [
+        pack(site.backend, low),
+        pack(site.backend, r),
+        word_of(site.backend, x),
+    ];
+
+    let sum = packed(site, &words, carries);
+    site.hold(sum);
+
+    define(site, r, y.bits, borrows, true);
+
+    let below = top(site, r, y.bits, borrows, true);
+    let divisor = word_of(site.backend, y);
+    let zero = inverse::zero(site, divisor, test, width);
+
+    let one = site.backend.constant([1, 0]);
+    let nonzero = site.backend.add(one, zero);
+    let short = site.backend.add(one, below);
+    let held = site.backend.mul(nonzero, short);
+
+    site.hold(held);
+
+    let ones = site.backend.constant([mask(n as u32), 0]);
+    let quotient = pack(site.backend, q);
+    let gap = site.backend.add(quotient, ones);
+    let held = site.backend.mul(zero, gap);
+
+    site.hold(held);
+
+    match remainder {
+        true => site.give(r),
+        false => site.give(q),
+    }
+}
+
+/// Divides `x` by constant `divisor` over committed quotient `q` and
+/// remainder `r`, the product summed from copies of `q` shifted onto
+/// the divisor's set bits, and `r < divisor`; zero gives ones and `x`.
+pub(super) fn quotient_by<B: Backend>(
+    site: &mut Site<'_, '_, B>,
+    width: u16,
+    remainder: bool,
+    divisor: u64,
+) {
+    let n = usize::from(width);
+    let x = site.operands[0];
+
+    if divisor == 0 {
+        match remainder {
+            true => {
+                if site.need.word {
+                    site.out.word = Some(word_of(site.backend, x));
+                }
+
+                if site.need.bits {
+                    site.out.bits.extend_from_slice(x.bits);
+                }
+            }
+            false => {
+                let one = site.backend.constant([1, 0]);
+                site.give(&vec![one; n]);
+            }
+        }
+
+        return;
+    }
+
+    let cells = site.cells;
+    let chain = n.saturating_sub(1);
+
+    let (q, rest) = cells.split_at(n);
+    let (r, mut rest) = rest.split_at(n);
+
+    let highest = divisor.ilog2() as usize;
+    let dropped = pack(site.backend, &q[n.saturating_sub(highest)..]);
+
+    site.hold(dropped);
+
+    let zero = site.backend.constant([0, 0]);
+
+    let mut product: Vec<B::Expr> = Vec::new();
+    for place in (0..=highest).filter(|place| divisor >> place & 1 == 1) {
+        let term: Vec<B::Expr> = (0..n)
+            .map(|k| match k.checked_sub(place) {
+                Some(from) => q[from],
+                None => zero,
+            })
+            .collect();
+
+        if product.is_empty() {
+            product = term;
+
+            continue;
+        }
+
+        let (carries, tail) = rest.split_at(chain);
+        rest = tail;
+
+        define(site, &product, &term, carries, false);
+
+        let carry = top(site, &product, &term, carries, false);
+        site.hold(carry);
+
+        let mut sum = Vec::with_capacity(n);
+        digits(site.backend, Some(&product), &term, carries, &mut sum);
+
+        product = sum;
+    }
+
+    let (carries, borrows) = rest.split_at(chain);
+
+    define(site, &product, r, carries, false);
+
+    let carry = top(site, &product, r, carries, false);
+    site.hold(carry);
+
+    let words = [
+        pack(site.backend, &product),
+        pack(site.backend, r),
+        word_of(site.backend, x),
+    ];
+
+    let sum = packed(site, &words, carries);
+    site.hold(sum);
+
+    let bound: Vec<B::Expr> = (0..n)
+        .map(|k| site.backend.constant([u128::from(divisor >> k & 1), 0]))
+        .collect();
+
+    define(site, r, &bound, borrows, true);
+
+    let below = top(site, r, &bound, borrows, true);
+    let one = site.backend.constant([1, 0]);
+    let short = site.backend.add(one, below);
+
+    site.hold(short);
+
+    match remainder {
+        true => site.give(r),
+        false => site.give(q),
+    }
 }
 
 /// Builds the low `n` bits of `x · y`, one stage per bit of `y`.
@@ -240,6 +392,49 @@ fn stage<B: Backend>(
     }
 }
 
+/// Constrains the full product `x · y` through `schoolbook_mul` over the
+/// stage cells leading `cells`, and returns its `2n` cells and the rest.
+fn product<'c, B: Backend>(
+    site: &mut Site<'_, '_, B>,
+    x: &[B::Expr],
+    y: &[B::Expr],
+    cells: &'c [B::Expr],
+) -> (&'c [B::Expr], &'c [B::Expr]) {
+    let n = x.len();
+
+    let (pp0, mut rest) = cells.split_at(n);
+
+    let mut sums = Vec::with_capacity(n.saturating_sub(2));
+    for stage in 1..n.saturating_sub(1) {
+        let (sum, tail) = rest.split_at(n + stage + 1);
+
+        sums.push(sum);
+
+        rest = tail;
+    }
+
+    let mut carries = Vec::with_capacity(n.saturating_sub(1));
+    for stage in 1..n {
+        let (carry, tail) = rest.split_at(n + stage + 1);
+
+        carries.push(carry);
+
+        rest = tail;
+    }
+
+    let (full, rest) = rest.split_at(2 * n);
+
+    let scratch = Schoolbook {
+        pp0,
+        sums: &sums,
+        carries: &carries,
+    };
+
+    site.backend.schoolbook_mul(x, y, full, scratch);
+
+    (full, rest)
+}
+
 /// Defines each cell of `cells` as the carry of `x + y` at
 /// its position, or as the borrow of `x - y` when `borrow`.
 fn define<B: Backend>(
@@ -294,26 +489,27 @@ fn step<B: Backend>(
     }
 }
 
-/// Writes the result bits of chain over carries `cells`,
+/// Writes the result bits of chain over carries `cells` into `out`,
 /// each `x_k + y_k + c_{k-1}`, with `x` absent for negation.
 fn digits<B: Backend>(
-    site: &mut Site<'_, '_, B>,
+    backend: &mut B,
     x: Option<&[B::Expr]>,
     y: &[B::Expr],
     cells: &[B::Expr],
+    out: &mut Vec<B::Expr>,
 ) {
     for (k, &bit) in y.iter().enumerate() {
         let digit = match x {
-            Some(x) => site.backend.add(x[k], bit),
+            Some(x) => backend.add(x[k], bit),
             None => bit,
         };
 
         let digit = match k {
             0 => digit,
-            _ => site.backend.add(digit, cells[k - 1]),
+            _ => backend.add(digit, cells[k - 1]),
         };
 
-        site.out.bits.push(digit);
+        out.push(digit);
     }
 }
 

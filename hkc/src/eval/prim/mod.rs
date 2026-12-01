@@ -369,8 +369,8 @@ pub enum Input {
     /// Term of this type.
     Term(Scalar),
 
-    /// Constant of this type.
-    Constant(Scalar),
+    /// Constant of this type, by its tower coordinates.
+    Constant(Scalar, Limbs),
 
     /// Static integer, read as amount or bound by ops
     /// that take one, and as constant operand by the rest.
@@ -465,7 +465,21 @@ impl Entry {
             | Lowering::FieldAdd
             | Lowering::FieldMul
             | Lowering::Inverse
-            | Lowering::Divide => word,
+            | Lowering::Divide
+            | Lowering::Root => word,
+            Lowering::Quotient { .. } => match operand {
+                0 => word,
+                _ => bits,
+            },
+            Lowering::QuotientBy {
+                divisor: 0,
+                remainder: true,
+            } => need,
+            Lowering::QuotientBy {
+                divisor: 0,
+                remainder: false,
+            } => Need::default(),
+            Lowering::QuotientBy { .. } => word,
             Lowering::Mul { .. }
             | Lowering::Below { .. }
             | Lowering::Gate(Gate::And | Gate::Or)
@@ -483,7 +497,11 @@ impl Entry {
     pub fn gives(self) -> Need {
         let bits = !matches!(
             self.kernel.lowering,
-            Lowering::FieldAdd | Lowering::FieldMul | Lowering::Inverse | Lowering::Divide
+            Lowering::FieldAdd
+                | Lowering::FieldMul
+                | Lowering::Inverse
+                | Lowering::Divide
+                | Lowering::Root
         );
 
         Need { word: true, bits }
@@ -492,7 +510,7 @@ impl Entry {
     /// Whether the result is this entry's one committed cell,
     /// as `inv`'s is, which lets layout place the value in that cell.
     pub fn result_cell(self) -> bool {
-        matches!(self.kernel.lowering, Lowering::Inverse)
+        matches!(self.kernel.lowering, Lowering::Inverse | Lowering::Root)
     }
 
     /// Tells whether this entry writes checks, roots that
@@ -572,6 +590,20 @@ impl Entry {
             Lowering::Select => (x + y.max(at(2)), 0),
             Lowering::Inverse => (1, x + 1),
             Lowering::Divide => (x + 1, y + 1),
+            Lowering::Quotient { .. } => match wide {
+                true => (1, (2 + y.max(1)).max(x)),
+                false => (1, (1 + 2 * y).max(2).max(x)),
+            },
+            Lowering::QuotientBy {
+                divisor: 0,
+                remainder: true,
+            } => (x, 0),
+            Lowering::QuotientBy {
+                divisor: 0,
+                remainder: false,
+            } => (0, 0),
+            Lowering::QuotientBy { .. } => (1, x.max(2)),
+            Lowering::Root => (1, x.max(2)),
         };
 
         let checks = match (self.checks(), self.kernel.lowering) {
@@ -627,6 +659,11 @@ impl Entry {
             Lowering::Equal => inverse::equal(&mut site, self.width()),
             Lowering::Inverse => inverse::inverse(&mut site),
             Lowering::Divide => inverse::divide(&mut site),
+            Lowering::Quotient { remainder } => chain::quotient(&mut site, self.width(), remainder),
+            Lowering::QuotientBy { remainder, divisor } => {
+                chain::quotient_by(&mut site, self.width(), remainder, divisor)
+            }
+            Lowering::Root => linear::root(&mut site),
             Lowering::Gate(gate) => linear::gate(&mut site, gate),
             Lowering::Not => linear::not(&mut site, self.width()),
             Lowering::Index(index) => linear::index(&mut site, index),
@@ -778,7 +815,7 @@ impl<B: Backend> Site<'_, '_, B> {
 /// means the op has no constraint form on these types.
 pub fn entry(op: Op, ty: Scalar, inputs: &[Input]) -> Option<Entry> {
     let held = inputs.iter().all(|input| match *input {
-        Input::Term(scalar) | Input::Constant(scalar) => fits(scalar),
+        Input::Term(scalar) | Input::Constant(scalar, _) => fits(scalar),
         Input::Int(_) => true,
     });
 
@@ -810,7 +847,7 @@ pub fn entry(op: Op, ty: Scalar, inputs: &[Input]) -> Option<Entry> {
     let mut widths = [0; 3];
     for (width, input) in widths.iter_mut().zip(inputs) {
         *width = match *input {
-            Input::Term(scalar) | Input::Constant(scalar) => width_of(scalar),
+            Input::Term(scalar) | Input::Constant(scalar, _) => width_of(scalar),
             Input::Int(_) => width_of(int),
         };
     }
@@ -849,7 +886,7 @@ fn lowering(name: &str, ty: Scalar, operand: Scalar, inputs: &[Input]) -> Option
     };
 
     let same = inputs.iter().all(|input| match *input {
-        Input::Term(scalar) | Input::Constant(scalar) => joins(scalar, operand),
+        Input::Term(scalar) | Input::Constant(scalar, _) => joins(scalar, operand),
         Input::Int(_) => true,
     });
 
@@ -868,6 +905,29 @@ fn lowering(name: &str, ty: Scalar, operand: Scalar, inputs: &[Input]) -> Option
         ("-", Scalar::Word(_), 1) => Some((Lowering::Negate { checked: true }, 1)),
         ("*", Scalar::Word(_), 2) => binary(Lowering::Mul { checked: true }),
         ("*%", Scalar::Word(_), 2) => binary(Lowering::Mul { checked: false }),
+        ("quot" | "rem" | "mod", Scalar::Word(width), 2) => {
+            let remainder = name != "quot";
+            match divisor(inputs) {
+                Some(by) if by.checked_shr(u32::from(width)).unwrap_or(0) != 0 => None,
+                Some(by) if by.is_power_of_two() => {
+                    let at = by.trailing_zeros() as u8;
+                    let index = match remainder {
+                        true => Index::Low(at),
+                        false => Index::Shr(at),
+                    };
+
+                    Some((Lowering::Index(index), 1))
+                }
+                Some(by) => Some((
+                    Lowering::QuotientBy {
+                        remainder,
+                        divisor: u64::try_from(by).ok()?,
+                    },
+                    1,
+                )),
+                None => binary(Lowering::Quotient { remainder }),
+            }
+        }
         ("<", Scalar::Word(_), 2) => binary(Lowering::Below {
             swap: false,
             flip: false,
@@ -923,7 +983,7 @@ fn lowering(name: &str, ty: Scalar, operand: Scalar, inputs: &[Input]) -> Option
             let mut total = 0u128;
             for input in &inputs[..pieces] {
                 match *input {
-                    Input::Term(scalar) | Input::Constant(scalar) => {
+                    Input::Term(scalar) | Input::Constant(scalar, _) => {
                         total += u128::from(width_of(scalar));
                     }
                     Input::Int(_) => return None,
@@ -972,6 +1032,7 @@ fn lowering(name: &str, ty: Scalar, operand: Scalar, inputs: &[Input]) -> Option
         ("*" | "*%", Scalar::Field(_), 2) => binary(Lowering::FieldMul),
         ("/", Scalar::Field(_), 2) => binary(Lowering::Divide),
         ("inv", Scalar::Field(_), 1) => Some((Lowering::Inverse, 1)),
+        ("sqrt", Scalar::Field(_), 1) => Some((Lowering::Root, 1)),
         _ => None,
     }
 }
@@ -980,7 +1041,7 @@ fn lowering(name: &str, ty: Scalar, operand: Scalar, inputs: &[Input]) -> Option
 /// arm has type `ty` or is bit beside field `ty`.
 fn select(ty: Scalar, inputs: &[Input]) -> Option<(Lowering, u8)> {
     let arm = |input: &Input| match *input {
-        Input::Term(scalar) | Input::Constant(scalar) => joins(scalar, ty),
+        Input::Term(scalar) | Input::Constant(scalar, _) => joins(scalar, ty),
         Input::Int(_) => true,
     };
 
@@ -996,14 +1057,14 @@ fn select(ty: Scalar, inputs: &[Input]) -> Option<(Lowering, u8)> {
 fn operand_of(inputs: &[Input]) -> Option<Scalar> {
     let first = inputs.iter().find_map(|input| match *input {
         Input::Term(scalar) => Some(scalar),
-        Input::Constant(_) | Input::Int(_) => None,
+        Input::Constant(..) | Input::Int(_) => None,
     })?;
 
     let field = inputs.iter().find_map(|input| match *input {
-        Input::Term(scalar @ Scalar::Field(_)) | Input::Constant(scalar @ Scalar::Field(_)) => {
+        Input::Term(scalar @ Scalar::Field(_)) | Input::Constant(scalar @ Scalar::Field(_), _) => {
             Some(scalar)
         }
-        Input::Term(_) | Input::Constant(_) | Input::Int(_) => None,
+        Input::Term(_) | Input::Constant(..) | Input::Int(_) => None,
     });
 
     Some(field.unwrap_or(first))
@@ -1060,4 +1121,14 @@ fn choose<B: Backend>(backend: &mut B, c: B::Expr, x: B::Expr, y: B::Expr) -> B:
     let lift = backend.mul(c, diff);
 
     backend.add(y, lift)
+}
+
+/// Reads the divisor of a division where its second argument
+/// is a static integer or a constant word, `None` otherwise.
+fn divisor(inputs: &[Input]) -> Option<u128> {
+    match *inputs.get(1)? {
+        Input::Int(value) => Some(value),
+        Input::Constant(Scalar::Word(_), [bits, _]) => Some(bits),
+        _ => None,
+    }
 }
