@@ -53,6 +53,14 @@ impl Change {
     }
 }
 
+/// Instance `compile` builds, with what the lock records of it.
+struct Compiled {
+    text: String,
+    statics: Vec<String>,
+    id: String,
+    unsafe_hints: usize,
+}
+
 /// Lists every change `hkc build` makes, comparing a
 /// committed Rust file after the local rustfmt formats it.
 ///
@@ -227,7 +235,12 @@ fn emit(project: &Project, target: &Target, repin: &[String]) -> Result<Vec<File
     );
 
     for instance in target.instances() {
-        let (text, statics, id) = compile(project, target, instance)
+        let Compiled {
+            text,
+            statics,
+            id,
+            unsafe_hints,
+        } = compile(project, target, instance)
             .map_err(|error| format!("{error}note: in instance `{}`\n", instance.name))?;
 
         files.push(File {
@@ -258,6 +271,10 @@ fn emit(project: &Project, target: &Target, repin: &[String]) -> Result<Vec<File
         }
 
         lock.push_str(&format!("\n[[instance]]\n{head}program-id = \"{id}\"\n"));
+
+        if unsafe_hints > 0 {
+            lock.push_str(&format!("unsafe-hints = {unsafe_hints}\n"));
+        }
     }
 
     if !moved.is_empty() {
@@ -274,11 +291,7 @@ fn emit(project: &Project, target: &Target, repin: &[String]) -> Result<Vec<File
     Ok(files)
 }
 
-fn compile(
-    project: &Project,
-    target: &Target,
-    instance: &Instance,
-) -> Result<(String, Vec<String>, String), String> {
+fn compile(project: &Project, target: &Target, instance: &Instance) -> Result<Compiled, String> {
     let mut sources = SourceMap::default();
     let mut interp =
         Interpreter::new(Limits::default()).map_err(|diagnostic| shown(diagnostic, &sources))?;
@@ -345,7 +358,12 @@ fn compile(
 
     write!(text, "{rust}").map_err(|_| String::from("error: cannot print its Rust\n"))?;
 
-    Ok((rustfmt(target, &text)?, statics, id))
+    Ok(Compiled {
+        text: rustfmt(target, &text)?,
+        statics,
+        id,
+        unsafe_hints: assembly.unsafe_hints(),
+    })
 }
 
 fn shown(diagnostic: Diagnostic, sources: &SourceMap) -> String {
