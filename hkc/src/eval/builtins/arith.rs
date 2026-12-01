@@ -33,6 +33,7 @@ pub(super) static BUILTINS: &[Builtin] = &[
     Builtin::pure("max", 1, None, max),
     Builtin::pure("min", 1, None, min),
     Builtin::pure("inv", 1, Some(1), inv),
+    Builtin::pure("sqrt", 1, Some(1), sqrt),
     Builtin::pure("=", 1, None, equals),
     Builtin::pure("not=", 1, None, differs),
     Builtin::pure("<", 1, None, below),
@@ -210,6 +211,20 @@ fn min(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
 
 fn inv(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     invert(interp, "inv", &args[0], span)
+}
+
+fn sqrt(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    let value = &args[0];
+    match &value.0 {
+        Repr::Field(field) => Ok(Value(Repr::Field(field.root()))),
+        Repr::Term(
+            term @ Term {
+                ty: Scalar::Field(_),
+                ..
+            },
+        ) => check::derived(interp, Op::Prim("sqrt"), term.ty, span, &[value]),
+        _ => Err(argument("sqrt", "field element", value)),
+    }
 }
 
 fn equals(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {

@@ -444,6 +444,12 @@ impl Field {
         Self::from_flat(self.tower, inverse)
     }
 
+    pub(crate) fn root(self) -> Self {
+        let root = field::root(self.tower, self.flat());
+
+        Self::from_flat(self.tower, root)
+    }
+
     pub(crate) fn promote(self, to: Tower) -> Option<Self> {
         field::promote(self.tower, to, self.flat()).map(|flat| Self::from_flat(to, flat))
     }
