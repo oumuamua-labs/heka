@@ -10,7 +10,6 @@ use hekate_math::{Bit, Block8, Block16, Block32, Block64, Block128, Flat, TowerF
 use hekate_program::{ProgramInstance, ProgramWitness};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::divide;
 use super::field::{self, Limbs, Tower};
 use super::kernel::{Cell, Kernel, Operand};
 use super::plan::{Arg, Columns, Node, Op, Place, Plan, Rows, Strided};
@@ -162,7 +161,7 @@ impl Tape {
         let (cells, operands) = plan.nodes[range(table.nodes)]
             .iter()
             .filter_map(|node| match node.op {
-                Op::Entry(kernel) | Op::Computed(kernel) => Some((kernel, node.args.1)),
+                Op::Entry(kernel) => Some((kernel, node.args.1)),
                 _ => None,
             })
             .fold((0, 0), |(cells, operands), (kernel, count)| {
@@ -334,8 +333,6 @@ impl Filler<'_> {
                 self.free(table, node, row, place, own)
             }
             Op::Returned(call) => self.returned(table, node, call, row, place)?,
-            Op::Computed(kernel) => self.computed(table, node, kernel, row, place)?,
-            Op::Divide { remainder } => self.divide(table, node, remainder, row, place)?,
             Op::Entry(kernel) => {
                 let computed = self.entry(table, node, kernel, row)?;
 
@@ -688,50 +685,6 @@ impl Filler<'_> {
         Ok(())
     }
 
-    fn computed(
-        &mut self,
-        table: usize,
-        node: u32,
-        kernel: Kernel,
-        row: u32,
-        place: Option<(u32, u32)>,
-    ) -> Result<Limbs, Error> {
-        match self.runs(node, place) {
-            true => self.evaluate(table, node, kernel),
-            false => Ok(self.carried(table, node, row)),
-        }
-    }
-
-    fn divide(
-        &self,
-        table: usize,
-        node: u32,
-        remainder: bool,
-        row: u32,
-        place: Option<(u32, u32)>,
-    ) -> Result<Limbs, Error> {
-        let plan = self.plan;
-        let data = plan.nodes[node as usize];
-
-        let &[x, y] = &plan.args[range(data.args)] else {
-            return Err(Error::Miscount);
-        };
-
-        if !self.runs(node, place) {
-            return Ok(self.carried(table, node, row));
-        }
-
-        let (x, y) = (self.arg(table, x, Row::Now), self.arg(table, y, Row::Now));
-        let (quotient, rest) = divide::words(data.width, x[0] as u64, y[0] as u64);
-
-        let value = match remainder {
-            true => rest,
-            false => quotient,
-        };
-
-        Ok([u128::from(value), 0])
-    }
-
     fn entry(&mut self, table: usize, node: u32, kernel: Kernel, row: u32) -> Result<Limbs, Error> {
         let plan = self.plan;
         let data = plan.nodes[node as usize];
@@ -812,12 +765,6 @@ impl Filler<'_> {
         kernel
             .fill(&tape.operands, &mut tape.cells)
             .ok_or(Error::Narrowing)
-    }
-
-    fn runs(&self, node: u32, place: Option<(u32, u32)>) -> bool {
-        place
-            .and_then(|(_, offset)| self.iteration_of(node, offset))
-            .is_some()
     }
 
     fn iteration_of(&self, node: u32, offset: u32) -> Option<u32> {

@@ -291,12 +291,6 @@ pub enum Op {
     /// Committed value this kernel fills.
     Entry(Kernel),
 
-    /// Value this kernel computes for hint alone.
-    Computed(Kernel),
-
-    /// Quotient, or remainder where `remainder`, of its two words.
-    Divide { remainder: bool },
-
     /// Argument its first argument picks among the rest.
     Gather,
 
