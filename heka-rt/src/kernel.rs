@@ -4,6 +4,7 @@
 
 use zeroize::Zeroize;
 
+use super::divide;
 use super::field::{self, Limbs, Tower};
 
 /// Witness side of one primitive table entry,
@@ -47,6 +48,11 @@ impl Kernel {
             Lowering::Equal => fill_equal(operands, cells, self.tower(), n),
             Lowering::Inverse => fill_inverse(operands, cells, self.tower()),
             Lowering::Divide => fill_divide(operands, cells, self.tower()),
+            Lowering::Quotient { remainder } => fill_quotient(operands, cells, n, remainder),
+            Lowering::QuotientBy { remainder, divisor } => {
+                fill_scaled(operands, cells, n, remainder, divisor)
+            }
+            Lowering::Root => fill_root(operands, cells, self.tower()),
             Lowering::Gate(gate) => fill_gate(operands, gate),
             Lowering::Not => fill_not(operands, n),
             Lowering::Index(index) => fill_index(operands, index),
@@ -81,8 +87,22 @@ impl Kernel {
             Lowering::Mul { checked: true } => n.saturating_sub(2) + n + 1,
             Lowering::Mul { checked: false } => 1 + 2 * n.saturating_sub(2),
             Lowering::Equal => 2 * usize::from(n > 1),
-            Lowering::Inverse | Lowering::Divide => 1,
+            Lowering::Inverse | Lowering::Divide | Lowering::Root => 1,
+            Lowering::Quotient { .. } => {
+                2 + Kernel::product(self.width).groups() + 4 * usize::from(n > 1)
+            }
+            Lowering::QuotientBy { divisor: 0, .. } => 0,
+            Lowering::QuotientBy { divisor, .. } => {
+                2 + (divisor.count_ones() as usize + 1) * usize::from(n > 1)
+            }
             _ => 0,
+        }
+    }
+
+    fn product(width: u16) -> Kernel {
+        Kernel {
+            lowering: Lowering::Mul { checked: true },
+            width,
         }
     }
 
@@ -111,7 +131,21 @@ impl Kernel {
                 0 => Cell::Field(self.tower()),
                 _ => Cell::Bits(1),
             },
-            Lowering::Inverse | Lowering::Divide => Cell::Field(self.tower()),
+            Lowering::Inverse | Lowering::Divide | Lowering::Root => Cell::Field(self.tower()),
+            Lowering::Quotient { .. } => {
+                let product = Kernel::product(n).groups();
+                match at {
+                    0 | 1 => Cell::Bits(n),
+                    at if at < 2 + product => Kernel::product(n).group(at - 2),
+                    at if at < 4 + product => Cell::Bits(n - 1),
+                    at if at == 4 + product => Cell::Field(self.tower()),
+                    _ => Cell::Bits(1),
+                }
+            }
+            Lowering::QuotientBy { .. } => match at {
+                0 | 1 => Cell::Bits(n),
+                _ => Cell::Bits(n - 1),
+            },
             _ => Cell::Bits(n - 1),
         }
     }
@@ -187,6 +221,17 @@ pub enum Lowering {
 
     /// Quotient by nonzero element.
     Divide,
+
+    /// Quotient of words, or remainder when `remainder`, zero
+    /// divisor giving all ones and dividend as `divide::words` does.
+    Quotient { remainder: bool },
+
+    /// `Quotient` by constant `divisor` below `2^width`, its product
+    /// the sum of shifted quotients, zero giving all ones and dividend.
+    QuotientBy { remainder: bool, divisor: u64 },
+
+    /// Square root of field element, one value since squaring is one to one.
+    Root,
 }
 
 /// Boolean gate, applied to each pair of bits.
@@ -230,6 +275,9 @@ pub enum Index {
 
     /// One bit at this place.
     Bit(u8),
+
+    /// Bits below this place, zeros above.
+    Low(u8),
 }
 
 /// Mask of the low `width` bits. Widths of 128 and more
@@ -382,6 +430,91 @@ fn fill_divide(operands: &[Operand], cells: &mut [Limbs], tower: Tower) -> Limbs
     field::mul(tower, operands[0].value, inverse)
 }
 
+/// Writes the quotient, remainder and cells `Quotient` commits,
+/// and yields the remainder when `remainder`, else the quotient.
+fn fill_quotient(operands: &[Operand], cells: &mut [Limbs], n: u16, remainder: bool) -> Limbs {
+    let (x, y) = (operands[0].value[0], operands[1].value[0]);
+    let (q, r) = divide::words(n, x as u64, y as u64);
+    let (q, r) = (u128::from(q), u128::from(r));
+
+    cells[0] = [q, 0];
+    cells[1] = [r, 0];
+
+    let product = Kernel::product(n).groups();
+    let wide = usize::from(n > 1);
+
+    let (products, rest) = cells[2..].split_at_mut(product);
+    let (carries, rest) = rest.split_at_mut(wide);
+    let (borrows, zero) = rest.split_at_mut(wide);
+
+    let low = fill_schoolbook(&[word(q, n), word(y, n)], products, n);
+
+    fill_sum(&[word(low[0], n), word(r, n)], carries, n, false);
+    top_borrow(r, y, borrows, n);
+    fill_equal(&[word(y, n), word(0, n)], zero, tower_of(n), n);
+
+    match remainder {
+        true => [r, 0],
+        false => [q, 0],
+    }
+}
+
+/// Writes the quotient, remainder and cells `QuotientBy` commits for `divisor`,
+/// and yields the remainder when `remainder`, else the quotient.
+fn fill_scaled(
+    operands: &[Operand],
+    cells: &mut [Limbs],
+    n: u16,
+    remainder: bool,
+    divisor: u64,
+) -> Limbs {
+    let x = operands[0].value[0];
+
+    let (q, r) = divide::words(n, x as u64, divisor);
+    let (q, r) = (u128::from(q), u128::from(r));
+
+    if divisor != 0 {
+        cells[0] = [q, 0];
+        cells[1] = [r, 0];
+    }
+
+    if divisor != 0 && n > 1 {
+        let mut at = 2;
+        let mut product = None;
+
+        for place in (0..=divisor.ilog2()).filter(|place| divisor >> place & 1 == 1) {
+            let term = q << place;
+            product = match product {
+                None => Some(term),
+                Some(sum) => {
+                    let sum = fill_sum(&[word(sum, n), word(term, n)], &mut cells[at..], n, false);
+                    at += 1;
+
+                    Some(sum[0])
+                }
+            };
+        }
+
+        let product = product.unwrap_or(0);
+        fill_sum(&[word(product, n), word(r, n)], &mut cells[at..], n, false);
+
+        top_borrow(r, u128::from(divisor), &mut cells[at + 1..], n);
+    }
+
+    match remainder {
+        true => [r, 0],
+        false => [q, 0],
+    }
+}
+
+/// Writes the square root of the operand and yields it.
+fn fill_root(operands: &[Operand], cells: &mut [Limbs], tower: Tower) -> Limbs {
+    let root = field::root(tower, operands[0].value);
+    cells[0] = root;
+
+    root
+}
+
 /// Yields the gate on the operand values, bit by bit.
 fn fill_gate(operands: &[Operand], gate: Gate) -> Limbs {
     let (x, y) = (operands[0].value[0], operands[1].value[0]);
@@ -411,6 +544,7 @@ fn fill_index(operands: &[Operand], index: Index) -> Limbs {
             Some(tower) => [field::tower_bit(tower, x.value, u32::from(at)), 0],
             None => [(value >> at) & 1, 0],
         },
+        Index::Low(below) => [value & mask(u32::from(below)), 0],
         Index::Slice {
             from,
             to,
@@ -513,5 +647,14 @@ fn tower_of(width: u16) -> Tower {
         33..=64 => Tower::B64,
         65..=128 => Tower::B128,
         _ => Tower::B256,
+    }
+}
+
+/// Builds the operand of word `value` at `width` bits.
+fn word(value: u128, width: u16) -> Operand {
+    Operand {
+        value: [value, 0],
+        width,
+        field: None,
     }
 }

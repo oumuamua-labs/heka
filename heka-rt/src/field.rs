@@ -140,6 +140,17 @@ pub fn invert(tower: Tower, flat: Limbs) -> Limbs {
     }
 }
 
+/// Takes the square root of flat element `flat`, `x^(2^(k-1))`
+/// in `gf(2^k)`, by `k - 1` squarings set by `tower` alone.
+pub fn root(tower: Tower, flat: Limbs) -> Limbs {
+    let mut root = flat;
+    for _ in 1..tower.bits() {
+        root = mul(tower, root, root);
+    }
+
+    root
+}
+
 /// Embeds flat element `flat` of `from` into the flat basis
 /// of `to`, none where `to` is narrower than `from`.
 pub fn promote(from: Tower, to: Tower, flat: Limbs) -> Option<Limbs> {
