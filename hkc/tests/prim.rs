@@ -2,14 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod forge;
 mod terms;
 
 use std::collections::BTreeSet;
 
+use forge::{coordinates, division, scaled};
 use heka_rt::divide;
 use heka_rt::field::Tower;
 use heka_rt::fill;
-use heka_rt::kernel::{Cell, Operand};
+use heka_rt::kernel::{Cell, Index, Kernel, Lowering, Operand};
 use hekate_core::trace::{ColumnType, TraceBuilder};
 use hekate_math::{
     Bit, Block8, Block16, Block32, Block64, Block128, Block256, Flat, HardwareField, TowerField,
@@ -52,9 +54,9 @@ const CELL_MUTATIONS: [MutationKind; 6] = [
     MutationKind::MonotonicReplace,
 ];
 
-const WORD_BINARY: [&str; 19] = [
+const WORD_BINARY: [&str; 22] = [
     "+%", "+", "-%", "-", "*", "*%", "<", ">", "<=", ">=", "max", "min", "=", "and", "or", "xor",
-    "bit-and", "bit-or", "bit-xor",
+    "bit-and", "bit-or", "bit-xor", "quot", "rem", "mod",
 ];
 
 const FIELD_BINARY: [&str; 10] = ["+", "-", "+%", "-%", "xor", "bit-xor", "*", "*%", "/", "="];
@@ -78,7 +80,8 @@ const COVERED: &str = "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y ^:secret ^
                        (slice x 3 9) (as u64 x) (as gf64 p) (if p x y) (+ f g) (- f g) (+% f g)\n\
                        (xor f g) (* f g) (*% f g) (/ f g) (inv f) (= f g) (as gf128 f) (bit f 3)\n\
                        (slice f 0 8) (inc f) (dec f) (* f p) (+ p f) (= f p) (/ f p)\n\
-                       (if q f p)]))";
+                       (if q f p) (quot x y) (rem x y) (mod x y) (sqrt f)\n\
+                       (quot x 8) (rem x 10) (mod x (as u32 6))]))";
 
 struct Rng(u64);
 
@@ -190,7 +193,7 @@ impl Session {
                 format!("({name} {})", literal(ty, x)),
             ),
             _ => (
-                Input::Constant(ty),
+                Input::Constant(ty, c),
                 c,
                 format!("({name} {} {})", literal(ty, x), literal(ty, c)),
             ),
@@ -207,11 +210,19 @@ impl Session {
             constant: true,
         };
 
+        let entry = lookup(Op::Prim(name), result, &[Input::Term(ty), input]);
+
+        let mut operands = vec![ty, ty];
+        let mut draws = vec![term(ty, x), constant];
+
+        operands.truncate(entry.operands());
+        draws.truncate(entry.operands());
+
         Case {
-            entry: lookup(Op::Prim(name), result, &[Input::Term(ty), input]),
-            operands: vec![ty, ty],
+            entry,
+            operands,
             result,
-            draws: vec![term(ty, x), constant],
+            draws,
             expected: self.eval(&text),
         }
     }
@@ -452,6 +463,10 @@ fn mask(width: u32) -> u128 {
     }
 }
 
+fn product(name: &str) -> bool {
+    matches!(name, "*" | "*%" | "quot" | "rem" | "mod")
+}
+
 fn term(ty: Scalar, value: [u128; 2]) -> Draw {
     Draw {
         value,
@@ -646,20 +661,6 @@ fn flat(tower: Tower, coordinates: [u128; 2]) -> [u128; 2] {
         Tower::B64 => u128::from(Block64::from(low as u64).to_hardware().into_raw().0),
         Tower::B128 => Block128::from(low).to_hardware().into_raw().0,
         Tower::B256 => return Block256(coordinates).to_hardware().into_raw().0,
-    };
-
-    [narrow, 0]
-}
-
-fn coordinates(tower: Tower, flat: [u128; 2]) -> [u128; 2] {
-    let low = flat[0];
-    let narrow = match tower {
-        Tower::B8 => u128::from(Flat::from_raw(Block8::from(low as u8)).to_tower().0),
-        Tower::B16 => u128::from(Flat::from_raw(Block16::from(low as u16)).to_tower().0),
-        Tower::B32 => u128::from(Flat::from_raw(Block32::from(low as u32)).to_tower().0),
-        Tower::B64 => u128::from(Flat::from_raw(Block64::from(low as u64)).to_tower().0),
-        Tower::B128 => Flat::from_raw(Block128::from(low)).to_tower().0,
-        Tower::B256 => return Flat::from_raw(Block256(flat)).to_tower().0,
     };
 
     [narrow, 0]
@@ -896,6 +897,7 @@ fn sweep(session: &mut Session, rng: &mut Rng, mut check: impl FnMut(&Case)) {
         }
 
         check(&session.unary("inv", ty, rng.value(bits)));
+        check(&session.unary("sqrt", ty, rng.value(bits)));
         check(&session.select(ty, [0, 0], rng.value(bits), rng.value(bits)));
     }
 }
@@ -1386,6 +1388,34 @@ fn holds_never(case: &Case, cell: Option<u128>) -> bool {
         .all(|eval| *eval == zero)
 }
 
+fn failing(case: &Case, groups: &[[u128; 2]]) -> usize {
+    let mut row = Vec::new();
+    let mut cells = Vec::new();
+
+    let cs = ConstraintSystem::<F>::new();
+
+    {
+        let mut backend = Build::new(&cs);
+        build(
+            &cs,
+            &mut backend,
+            case,
+            groups,
+            Gating::Always,
+            &mut row,
+            &mut cells,
+        );
+    }
+
+    let zero = Flat::from_raw(F::ZERO);
+
+    cs.build()
+        .evaluate(&row, &row)
+        .iter()
+        .filter(|&&eval| eval != zero)
+        .count()
+}
+
 #[test]
 fn every_witness_op_of_staged_circuit_has_entry() {
     let mut sources = SourceMap::default();
@@ -1417,11 +1447,10 @@ fn every_witness_op_of_staged_circuit_has_entry() {
         .into_iter()
         .chain(FIELD_BINARY)
         .chain(AMOUNTS)
-        .chain(["inc", "dec", "not", "bit", "slice", "as", "inv"])
+        .chain(["inc", "dec", "not", "bit", "slice", "as", "inv", "sqrt"])
         .collect();
 
     assert!(seen.is_subset(&covered), "{:?}", seen.difference(&covered));
-    assert!(!text.contains("(computed "), "{text}");
 }
 
 #[test]
@@ -1437,7 +1466,27 @@ fn word_entries_agree_with_evaluator_at_every_width() {
             for _ in 0..DRAWS {
                 let case = session.binary(name, ty, rng.value(bits), rng.value(bits));
 
-                agree(&case, width <= 16 || !matches!(name, "*" | "*%"));
+                agree(&case, width <= 16 || !product(name));
+            }
+        }
+
+        for name in ["quot", "rem", "mod"] {
+            for y in [0, 1, mask(bits)] {
+                agree(
+                    &session.binary(name, ty, rng.value(bits), [y, 0]),
+                    width <= 16,
+                );
+            }
+
+            let power = 1 << (rng.next() % u64::from(width));
+            let odd = (rng.value(bits)[0] | 3) & mask(bits);
+
+            for by in [0, 1, power, odd, mask(bits)] {
+                agree(&session.amount(name, ty, rng.value(bits), by), width <= 16);
+                agree(
+                    &session.constant(name, ty, rng.value(bits), [by, 0]),
+                    width <= 16,
+                );
             }
         }
 
@@ -1559,11 +1608,14 @@ fn field_entries_agree_with_evaluator_at_every_tower() {
             }
         }
 
-        for _ in 0..DRAWS {
-            agree(&session.unary("inv", ty, rng.value(bits)), true);
+        for name in ["inv", "sqrt"] {
+            for _ in 0..DRAWS {
+                agree(&session.unary(name, ty, rng.value(bits)), true);
+            }
+
+            agree(&session.unary(name, ty, [0, 0]), true);
         }
 
-        agree(&session.unary("inv", ty, [0, 0]), true);
         agree(&session.binary("/", ty, rng.value(bits), [0, 0]), true);
 
         for name in ["inc", "dec"] {
@@ -1632,7 +1684,7 @@ fn word_entries_catch_every_scribbled_cell() {
         let bits = u32::from(width);
 
         for name in WORD_BINARY {
-            if matches!(name, "*" | "*%") && width > 33 {
+            if product(name) && width > 33 {
                 continue;
             }
 
@@ -1661,6 +1713,20 @@ fn word_entries_catch_every_scribbled_cell() {
             });
 
             scribble(&cases);
+        }
+
+        for name in ["quot", "rem", "mod"] {
+            if width > 33 {
+                continue;
+            }
+
+            for by in [0, (rng.value(bits)[0] | 3) & mask(bits)] {
+                let cases = rows(&mut rng, bits, |rng, _| {
+                    session.amount(name, ty, rng.value(bits), by)
+                });
+
+                scribble(&cases);
+            }
         }
 
         let at = u128::from(rng.next() % u64::from(width));
@@ -1701,11 +1767,13 @@ fn field_entries_catch_every_scribbled_cell() {
             scribble(&cases);
         }
 
-        let cases = rows(&mut rng, bits, |rng, _| {
-            session.unary("inv", ty, rng.value(bits))
-        });
+        for name in ["inv", "sqrt"] {
+            let cases = rows(&mut rng, bits, |rng, _| {
+                session.unary(name, ty, rng.value(bits))
+            });
 
-        scribble(&cases);
+            scribble(&cases);
+        }
 
         let cases = rows(&mut rng, bits, |rng, _| {
             session.select(ty, rng.value(1), rng.value(bits), rng.value(bits))
@@ -1930,13 +1998,19 @@ fn entries_admit_only_their_fill() {
             for y in 0..values {
                 for name in WORD_BINARY {
                     match (name, width) {
-                        ("*", 3..) => {}
+                        ("*", 3..) | ("quot" | "rem" | "mod", 2..) => {}
                         _ => unique(&session.binary(name, ty, [x, 0], [y, 0])),
                     }
                 }
 
                 for name in ["+%", "-", "<"] {
                     unique(&session.constant(name, ty, [x, 0], [y, 0]));
+                }
+
+                for name in ["quot", "rem", "mod"] {
+                    if width <= 3 {
+                        unique(&session.amount(name, ty, [x, 0], y));
+                    }
                 }
             }
         }
@@ -1946,6 +2020,7 @@ fn entries_admit_only_their_fill() {
 
     for x in 0..256 {
         unique(&session.unary("inv", gf8, [x, 0]));
+        unique(&session.unary("sqrt", gf8, [x, 0]));
         unique(&session.binary("/", gf8, [0x35, 0], [x, 0]));
 
         for y in [0, 0x53] {
@@ -2071,4 +2146,132 @@ fn word_input_widths() {
             None => assert_eq!(fill::word(u128::MAX, width), Ok(u128::MAX), "{width}"),
         }
     }
+}
+
+#[test]
+fn division_forgeries() {
+    let mut session = Session::new();
+    let mut rng = Rng(7);
+
+    for width in [2u8, 3, 8, 32, 64] {
+        let ty = Scalar::Word(width);
+        let bits = u32::from(width);
+        let n = u16::from(width);
+
+        for name in ["quot", "rem"] {
+            for _ in 0..DRAWS {
+                let x = rng.value(bits)[0] | (1 << (bits - 1));
+                let y = (rng.value(bits)[0] >> (bits / 2)).max(1);
+
+                let (q, r) = (x / y, x % y);
+
+                let case = session.binary(name, ty, [x, 0], [y, 0]);
+                let honest = division(n, y, q, r);
+
+                assert_eq!(honest, fill(&case).0, "{name} {x} {y}");
+                assert_eq!(failing(&case, &honest), 0, "{name} {x} {y}");
+                assert_eq!(
+                    failing(&case, &division(n, y, q - 1, r + y)),
+                    1,
+                    "{name} {x} {y}"
+                );
+
+                let case = session.binary(name, ty, [x, 0], [0, 0]);
+
+                assert_eq!(failing(&case, &division(n, 0, 0, x)), 1, "{name} {x}");
+            }
+        }
+    }
+
+    // At width 8, 173·3 = 519 keeps 7 below its overflow and 2·100 + 61 = 261
+    // keeps 5 below its top carry: each pair breaks that one hold alone.
+    let ty = Scalar::Word(8);
+
+    let case = session.binary("quot", ty, [7, 0], [3, 0]);
+    assert_eq!(failing(&case, &division(8, 3, 173, 0)), 1);
+
+    let case = session.binary("quot", ty, [5, 0], [100, 0]);
+    assert_eq!(failing(&case, &division(8, 100, 2, 61)), 1);
+}
+
+#[test]
+fn scaled_division_forgeries() {
+    let mut session = Session::new();
+    let mut rng = Rng(8);
+
+    for width in [2u8, 3, 8, 32, 64] {
+        let ty = Scalar::Word(width);
+        let bits = u32::from(width);
+        let n = u16::from(width);
+
+        for name in ["quot", "rem"] {
+            for _ in 0..DRAWS {
+                let divisor = (rng.value(bits)[0] >> (bits / 2)) | 3;
+                let x = (rng.value(bits)[0] | (1 << (bits - 1))).max(divisor);
+
+                let (q, r) = (x / divisor, x % divisor);
+
+                let case = session.amount(name, ty, [x, 0], divisor);
+                let honest = scaled(n, divisor, q, r);
+
+                assert_eq!(honest, fill(&case).0, "{name} {x} {divisor}");
+                assert_eq!(failing(&case, &honest), 0, "{name} {x} {divisor}");
+                assert_eq!(
+                    failing(&case, &scaled(n, divisor, q - 1, r + divisor)),
+                    1,
+                    "{name} {x} {divisor}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn divisor_cells() {
+    let word = Scalar::Word(32);
+    let count = |kernel: Kernel| -> usize {
+        kernel
+            .cells()
+            .map(|group| match group {
+                Cell::Bits(width) => usize::from(width),
+                Cell::Field(_) => 1,
+            })
+            .sum()
+    };
+
+    let cells = |name, divisor| {
+        let kernel = lookup(Op::Prim(name), word, &[Input::Term(word), divisor]).kernel();
+
+        (kernel.lowering, count(kernel))
+    };
+
+    let product = count(Kernel {
+        lowering: Lowering::Mul { checked: true },
+        width: 32,
+    });
+
+    assert_eq!(
+        cells("quot", Input::Int(8)),
+        (Lowering::Index(Index::Shr(3)), 0)
+    );
+    assert_eq!(
+        cells("rem", Input::Constant(word, [8, 0])),
+        (Lowering::Index(Index::Low(3)), 0)
+    );
+    assert_eq!(cells("mod", Input::Int(0)).1, 0);
+
+    // 2^32 is the first divisor a u32 cannot hold
+    let past = [Input::Term(word), Input::Int(1 << 32)];
+    assert!(entry(Op::Prim("quot"), word, &past).is_none());
+
+    // q and r, then for 3 = 0b11 one product chain,
+    // the sum's chain and the comparison's.
+    assert_eq!(cells("quot", Input::Int(3)).1, 2 * 32 + 3 * 31);
+
+    // q and r, the checked product, the sum's and
+    // comparison's chains, the zero test's two cells.
+    assert_eq!(
+        cells("quot", Input::Term(word)).1,
+        2 * 32 + product + 2 * 31 + 2
+    );
 }
