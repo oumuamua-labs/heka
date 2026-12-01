@@ -12,10 +12,6 @@ use super::fault::{Fault, Result};
 use super::prim::{self, Entry, Input};
 use super::value::{Kind, Repr, Value};
 
-/// Builtins whose value of witness operands has no constraint
-/// form, which a term reaches only through `hint`.
-pub(crate) const DIVISIONS: [&str; 3] = ["quot", "rem", "mod"];
-
 /// When a value becomes known: at compile time, per row as
 /// a public function of the row index, or to the prover alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,9 +106,6 @@ pub enum Op {
 
     /// A prelude operation with a constraint form, by name.
     Prim(&'static str),
-
-    /// A witness computation with no constraint form, which only a `hint` reads.
-    Computed(&'static str),
 
     /// The select `c·a + (1+c)·b` of its condition and two arms.
     Select,
@@ -285,26 +278,6 @@ impl Graph {
         &self.args[start as usize..(start + len) as usize]
     }
 
-    /// Names the division that term `id` computes from, down
-    /// its first computed operand, `None` for any other term.
-    pub(crate) fn hint_only(&self, id: TermId) -> Option<&'static str> {
-        let mut id = id;
-        loop {
-            let Op::Computed(name) = self.data(id).op else {
-                return None;
-            };
-
-            if DIVISIONS.contains(&name) {
-                return Some(name);
-            }
-
-            id = self.args(id).iter().find_map(|&arg| match arg {
-                Arg::Term(term) if matches!(self.data(term).op, Op::Computed(_)) => Some(term),
-                _ => None,
-            })?;
-        }
-    }
-
     pub(crate) fn consts(&self) -> &[Value] {
         &self.consts
     }
@@ -320,8 +293,12 @@ impl Graph {
             let input = match arg {
                 Arg::Term(term) => Input::Term(self.resolve(self.data(term).ty)),
                 Arg::Const(at) => match &self.consts[at as usize].0 {
-                    Repr::Word(word) => Input::Constant(Scalar::Word(word.width())),
-                    Repr::Field(field) => Input::Constant(Scalar::Field(field.tower())),
+                    Repr::Word(word) => {
+                        Input::Constant(Scalar::Word(word.width()), [u128::from(word.bits()), 0])
+                    }
+                    Repr::Field(field) => {
+                        Input::Constant(Scalar::Field(field.tower()), field.coordinates())
+                    }
                     Repr::Int(int) => Input::Int(int.unsigned()?),
                     _ => return None,
                 },

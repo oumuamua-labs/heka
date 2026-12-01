@@ -5,16 +5,15 @@
 use crate::eval::Interpreter;
 use crate::eval::builtins::argument;
 use crate::eval::fault::{Fault, Result, Tag};
-use crate::eval::term::{Arg, DIVISIONS, Op, Phase, Scalar, Seed, SeedKind, Term};
+use crate::eval::term::{Arg, Op, Phase, Scalar, Seed, SeedKind, Term};
 use crate::eval::types;
 use crate::eval::value::{Kind, Repr, Value, pair};
 use crate::source::Span;
 
 use super::{EffectKind, derived, each_leaf, exposed, idle, note, rebuild, same_shape, scalar};
 
-/// Builds the term a pairwise operation computes on operands that meet
-/// at `kind`, one of them a term; on a witness operand `quot`, `rem` and
-/// `mod` have no constraint form and build a term only a `hint` reads.
+/// Builds the term a pairwise operation computes on
+/// operands that meet at `kind`, one of them a term.
 pub(crate) fn binary(
     interp: &mut Interpreter,
     name: &'static str,
@@ -25,18 +24,7 @@ pub(crate) fn binary(
 ) -> Result<Value> {
     let ty = scalar(interp, kind, [a, b], span)?;
 
-    let witness = [a, b].iter().any(|value| {
-        value
-            .term()
-            .is_some_and(|term| term.phase == Phase::Witness)
-    });
-
-    let op = match witness && DIVISIONS.contains(&name) {
-        true => Op::Computed(name),
-        false => Op::Prim(name),
-    };
-
-    derived(interp, op, ty, span, &[a, b])
+    derived(interp, Op::Prim(name), ty, span, &[a, b])
 }
 
 /// Builds the bit term a comparison computes on
@@ -195,10 +183,6 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Re
     each_leaf(meter, value, &mut |leaf| {
         match leaf.term() {
             Some(term) if term.phase == Phase::Witness => {
-                if let Some(division) = check.graph.hint_only(term.id) {
-                    return Err(Fault::HintOnly(division).into());
-                }
-
                 check.sinks.push(term.id);
                 check.args.push(Arg::Term(term.id));
             }
@@ -272,14 +256,9 @@ pub(crate) fn commit(interp: &mut Interpreter, value: &Value, span: Span) -> Res
     })
 }
 
-/// Holds the bit `term` at 1 by a constraint at `span`, refusing
-/// a computation with no constraint form outside a `hint`.
+/// Holds the bit `term` at 1 by a constraint at `span`.
 pub(crate) fn sink(interp: &mut Interpreter, term: Term, span: Span) -> Result<()> {
     let check = interp.check.as_deref_mut().ok_or_else(idle)?;
-
-    if let Some(division) = check.graph.hint_only(term.id) {
-        return Err(Fault::HintOnly(division).into());
-    }
 
     let start = check.args.len();
 

@@ -287,9 +287,8 @@ pub(crate) struct Check {
 }
 
 impl Check {
-    /// Adds a term computed from `operands`, one of them a term
-    /// at least: its phase is their join, its seed the first
-    /// highest one's, and a computed operand makes it computed.
+    /// Adds a term computed from `operands`, one of them a term at least:
+    /// its phase is their join, its seed the first highest one's.
     pub(crate) fn derive(
         &mut self,
         op: Op,
@@ -298,7 +297,6 @@ impl Check {
         operands: &[&Value],
     ) -> Result<Term> {
         let mut lead: Option<(Phase, Seed)> = None;
-        let mut computed = None;
         let mut args = mem::take(&mut self.scratch);
 
         args.clear();
@@ -312,24 +310,10 @@ impl Check {
 
             let data = *self.graph.data(term.id);
 
-            if let Some(division) = self.graph.hint_only(term.id) {
-                computed.get_or_insert(division);
-            }
-
             if lead.is_none_or(|(phase, _)| term.phase > phase) {
                 lead = Some((term.phase, data.seed));
             }
         }
-
-        let op = match (computed, op) {
-            (None, op) => op,
-            (Some(_), Op::Prim(name) | Op::Computed(name)) => Op::Computed(name),
-            (Some(division), _) => {
-                self.scratch = args;
-
-                return Err(Error::from(Fault::HintOnly(division)).at(span));
-            }
-        };
 
         let added = match lead {
             Some((phase, seed)) => self.graph.add(op, ty, phase, span, seed, &args),
@@ -1075,7 +1059,6 @@ pub(crate) fn called(
     };
 
     let Check {
-        graph,
         conditions,
         floor,
         calls,
@@ -1085,15 +1068,13 @@ pub(crate) fn called(
     } = check;
 
     for arg in args {
-        let computed = find_term(meter, arg, &mut |term| {
-            sinks.push(term.id);
+        each_leaf(meter, arg, &mut |leaf| {
+            if let Some(term) = leaf.term() {
+                sinks.push(term.id);
+            }
 
-            graph.hint_only(term.id)
+            Ok(())
         })?;
-
-        if let Some(name) = computed {
-            return Err(Fault::HintOnly(name).into());
-        }
     }
 
     if let Some(condition) = conditions[*floor..]
@@ -1155,10 +1136,6 @@ pub(crate) fn tabled(
         let Some(term) = leaf.term() else {
             return Ok(());
         };
-
-        if let Some(division) = check.graph.hint_only(term.id) {
-            return Err(Fault::HintOnly(division).into());
-        }
 
         check.sinks.push(term.id);
         check.args.push(Arg::Term(term.id));
@@ -1257,9 +1234,7 @@ pub(crate) fn enter(
     initials: Vec<Value>,
     unroll: u32,
 ) -> Result<(usize, Entry)> {
-    let Interpreter {
-        check, code, meter, ..
-    } = interp;
+    let Interpreter { check, code, .. } = interp;
 
     let check = check.as_deref_mut().ok_or_else(idle)?;
 
@@ -1268,12 +1243,6 @@ pub(crate) fn enter(
         .iter()
         .any(|binding| binding.ty.is_some())
         || initials.iter().any(Value::holds_term);
-
-    for (binding, initial) in code.bindings(bindings).iter().zip(&initials) {
-        if let Some(name) = computed(meter, &check.graph, initial)? {
-            return Err(Error::from(Fault::HintOnly(name)).at(binding.span));
-        }
-    }
 
     let index = check.loops.len();
     let restore = check.restore();
@@ -1319,8 +1288,7 @@ pub(crate) fn recur(
     index: usize,
     values: &mut Vec<Value>,
 ) -> Result<Recur> {
-    let Interpreter { check, meter, .. } = interp;
-    let check = check.as_deref_mut().ok_or_else(idle)?;
+    let check = interp.check.as_deref_mut().ok_or_else(idle)?;
 
     if let Some(test) = check.witness(check.loops[index].conditions) {
         note(interp, test);
@@ -1346,17 +1314,8 @@ pub(crate) fn recur(
     }
 
     let Check {
-        graph,
-        loops,
-        conditions,
-        ..
+        loops, conditions, ..
     } = check;
-
-    for value in values.iter() {
-        if let Some(name) = computed(meter, graph, value)? {
-            return Err(Fault::HintOnly(name).into());
-        }
-    }
 
     let looping = &mut loops[index];
     let guards = conditions[looping.conditions..]
@@ -1574,10 +1533,6 @@ fn find_term<T>(
     }
 
     Ok(None)
-}
-
-fn computed(meter: &mut Meter, graph: &Graph, value: &Value) -> Result<Option<&'static str>> {
-    find_term(meter, value, &mut |term| graph.hint_only(term.id))
 }
 
 fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result<Called> {
