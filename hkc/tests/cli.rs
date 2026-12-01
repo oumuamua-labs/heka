@@ -21,6 +21,27 @@ const NATIVE_INSTANCES: &str = "[package]\nname = \"absorb\"\nversion = \"0.1.0\
                                 edition = \"2024\"\n\n[[package.metadata.heka.instance]]\n\
                                 name = \"absorb\"\ncircuit = \"app.absorb/absorb\"\n\n[workspace]\n";
 
+const GUESS: &str = "(ns app.guess)\n\
+                     (defcircuit guess [^:secret ^u32 x]\n\
+                       (let [h ^:unsafe (hint (+% x 1))] (assert= h (+% x 1)) (publish h)))\n";
+
+const GUESS_INSTANCES: &str = "[package]\nname = \"guess\"\nversion = \"0.1.0\"\n\
+                               edition = \"2024\"\n\n[[package.metadata.heka.instance]]\n\
+                               name = \"guess\"\ncircuit = \"app.guess/guess\"\n\n[workspace]\n";
+
+const FREE: &str = "(ns app.free)\n\
+                    (defmacro twice [h] `[~h ~h])\n\
+                    (defcircuit free [^:secret ^u32 x ^:secret ^gf64 f]\n\
+                      (publish ^:unsafe (hint [x x]))\n\
+                      (publish ^:unsafe (hint {:a x :b f}))\n\
+                      (publish (twice ^:unsafe (hint (+% x 2))))\n\
+                      (publish (loop [i 0, ^u32 a x]\n\
+                        (if (< i 3) (recur (inc i) ^:unsafe (hint (+% a 1))) a))))\n";
+
+const FREE_INSTANCES: &str = "[package]\nname = \"free\"\nversion = \"0.1.0\"\n\
+                              edition = \"2024\"\n\n[[package.metadata.heka.instance]]\n\
+                              name = \"free\"\ncircuit = \"app.free/free\"\n\n[workspace]\n";
+
 const MANIFEST: &str =
     "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
 
@@ -1203,4 +1224,83 @@ fn build_pins_std() {
         assert!(stderr(&output).ends_with(&refusal), "{}", stderr(&output));
         assert!(!dir.path().join("heka.lock").exists());
     }
+}
+
+#[test]
+fn build_records_free_choices() {
+    let dir = project(&[
+        ("Cargo.toml", GUESS_INSTANCES),
+        ("src/lib.rs", ""),
+        ("hk/app/guess.hk", GUESS),
+    ]);
+
+    lock(&dir);
+
+    let report = hkc(&dir, &["report"]);
+
+    assert!(report.status.success(), "{}", stderr(&report));
+    assert!(
+        stdout(&report).ends_with("free app.guess/guess app/guess.hk:3:18 1 u32\n"),
+        "{}",
+        stdout(&report)
+    );
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let lock = contents(&dir, "heka.lock");
+
+    assert!(lock.ends_with("\"\nunsafe-hints = 1\n"));
+
+    for tampered in [
+        lock.replace("unsafe-hints = 1", "unsafe-hints = 2"),
+        lock.replace("unsafe-hints = 1\n", ""),
+    ] {
+        fs::write(dir.path().join("heka.lock"), tampered).unwrap();
+
+        assert!(!hkc(&dir, &["build", "--check"]).status.success());
+    }
+
+    fs::write(dir.path().join("heka.lock"), &lock).unwrap();
+
+    let second = GUESS.replace("(publish h)", "(publish h) (publish ^:unsafe (hint x))");
+
+    fs::write(dir.path().join("hk/app/guess.hk"), second).unwrap();
+
+    let stale = hkc(&dir, &["build", "--check"]);
+
+    assert!(!stale.status.success());
+
+    let repinned = hkc(&dir, &["build", "--repin", "guess"]);
+
+    assert!(repinned.status.success(), "{}", stderr(&repinned));
+    assert!(contents(&dir, "heka.lock").ends_with("\"\nunsafe-hints = 2\n"));
+}
+
+#[test]
+fn report_counts_free_values() {
+    let dir = project(&[
+        ("Cargo.toml", FREE_INSTANCES),
+        ("src/lib.rs", ""),
+        ("hk/app/free.hk", FREE),
+    ]);
+
+    lock(&dir);
+
+    let report = hkc(&dir, &["report"]);
+
+    // Two u32 leaves of one vector, a u32 and a gf64 of one map, a u32 in each
+    // copy `twice` splices, and one u32 on each of the three rows the recur arm takes.
+    assert!(report.status.success(), "{}", stderr(&report));
+    assert!(
+        stdout(&report).ends_with(
+            "free app.free/free app/free.hk:4:19 2 u32\n\
+             free app.free/free app/free.hk:5:19 1 u32 1 gf64\n\
+             free app.free/free app/free.hk:6:26 2 u32\n\
+             free app.free/free app/free.hk:8:37 3 u32\n"
+        ),
+        "{}",
+        stdout(&report)
+    );
 }
