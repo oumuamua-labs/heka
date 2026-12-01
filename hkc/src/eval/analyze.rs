@@ -5,6 +5,7 @@
 use crate::source::Span;
 use crate::syntax::forest::{Datum, Items, Kind, MAX_DEPTH, Quote, Sym};
 
+use super::builtins;
 use super::data;
 use super::expr::{
     Bind, Binding, Capture, Clause, Def, DefKind, ExprId, Lambda, LambdaId, Marks, Node, Shape,
@@ -643,6 +644,12 @@ impl<'a> Analyzer<'a> {
     }
 
     fn analyze(&mut self, datum: Datum, span: Span, tail: bool) -> Result<Mode> {
+        let hint = self.head(datum) == Some(self.known.hint);
+
+        if hint && !self.marked(datum)? {
+            return Err(fail(Fault::UnmarkedHint, span));
+        }
+
         match self.interp.forest.kind(datum) {
             Kind::Symbol(sym) => self.symbol(sym, span).map(Mode::Return),
             Kind::List(items) => self.list(items, span, tail),
@@ -707,6 +714,10 @@ impl<'a> Analyzer<'a> {
             return self.push(node, span);
         }
 
+        if ns.is_none() && name == self.known.hint {
+            return Err(fail(Fault::Form("hint", "to head its own form"), span));
+        }
+
         match self.interp.lookup(ns, name) {
             Some(var) => {
                 let var = self.accessible(var, span)?;
@@ -764,6 +775,7 @@ impl<'a> Analyzer<'a> {
             _ if head == known.defmacro => self.defn(items, span, DefKind::Macro),
             _ if head == known.defcircuit => self.defn(items, span, DefKind::Circuit),
             _ if head == known.defstruct => self.defstruct(items, span),
+            _ if head == known.hint => self.hint(items, span),
             _ if head == known.ns => Err(fail(
                 Fault::Form("ns", "to be the first form of its file"),
                 span,
@@ -1128,6 +1140,20 @@ impl<'a> Analyzer<'a> {
         self.items(items, 1, Build::Recur(span))
     }
 
+    fn hint(&mut self, items: Items, span: Span) -> Result<Mode> {
+        if self.count(items) != 2 {
+            return Err(fail(Fault::Form("hint", "one form"), span));
+        }
+
+        let start = self.ids.len();
+        let callee = Value::func(Function::Builtin(&builtins::HINT));
+        let callee = self.push(Node::Const(callee), span)?;
+
+        self.ids.push(callee);
+
+        self.next_item(items, 1, start, Build::Call(span))
+    }
+
     fn fn_(&mut self, items: Items, span: Span) -> Result<Mode> {
         let named = matches!(
             self.interp.forest.kind(self.item_or(items, 1)?),
@@ -1490,22 +1516,27 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// Returns the value of a constant node, or of a prelude var
-    /// unless it holds an impure builtin; no program redefines one.
+    /// Returns the value of a constant node or of a prelude var,
+    /// which no program redefines, unless it is an impure builtin.
     fn known_value(&self, id: ExprId) -> Option<Value> {
-        let var = match self.interp.code.node(id) {
-            Node::Const(value) => return Some(value.clone()),
-            Node::Global(var) => self.interp.var(*var),
+        let value = match self.interp.code.node(id) {
+            Node::Const(value) => value,
+            Node::Global(var) => {
+                let var = self.interp.var(*var);
+                match var.ns == self.known.core {
+                    true => var.value.as_ref()?,
+                    false => return None,
+                }
+            }
             _ => return None,
         };
 
-        match (&var.value, var.ns == self.known.core) {
-            (Some(Value(Repr::Fn(function))), true) => match &**function {
+        match &value.0 {
+            Repr::Fn(function) => match &**function {
                 Function::Builtin(builtin) if !builtin.pure => None,
-                _ => var.value.clone(),
+                _ => Some(value.clone()),
             },
-            (value, true) => value.clone(),
-            (_, false) => None,
+            _ => Some(value.clone()),
         }
     }
 
@@ -1550,6 +1581,10 @@ impl<'a> Analyzer<'a> {
 
     fn template(&mut self, datum: Datum, gensyms: usize) -> Result<Mode> {
         let span = self.interp.forest.span(datum);
+
+        if self.marked(datum)? {
+            return Err(fail(Fault::StrayUnsafe, span));
+        }
 
         let (shape, items) = match self.interp.forest.kind(datum) {
             Kind::Symbol(sym) => {
@@ -1862,6 +1897,10 @@ impl<'a> Analyzer<'a> {
     }
 
     fn typed(&mut self, pattern: Datum, fill: Fill) -> Result<Option<(Datum, Wait)>> {
+        if self.marked(pattern)? {
+            return Err(fail(Fault::StrayUnsafe, self.interp.forest.span(pattern)));
+        }
+
         match self.annotation(pattern)? {
             Some(form) => Ok(Some((form, Wait::Type { pattern, fill }))),
             None => self.bind(pattern, fill, None).map(|()| None),
@@ -2293,6 +2332,10 @@ impl<'a> Analyzer<'a> {
             return Err(fail(Fault::Ascii(local), self.interp.forest.span(name)));
         }
 
+        if self.marked(name)? {
+            return Err(fail(Fault::StrayUnsafe, self.interp.forest.span(name)));
+        }
+
         let var = self.interp.define(self.interp.current, local)?;
         let ty = self.annotation(name)?;
 
@@ -2386,6 +2429,10 @@ impl<'a> Analyzer<'a> {
     }
 
     fn constant(&mut self, datum: Datum, span: Span) -> Result<Mode> {
+        if !self.atom(datum) {
+            self.stray(datum, false)?;
+        }
+
         let value = data::value(self.interp, datum)?;
 
         self.push(Node::Const(value), span).map(Mode::Return)
@@ -2472,6 +2519,67 @@ impl<'a> Analyzer<'a> {
         }
 
         Ok(false)
+    }
+
+    fn marked(&self, datum: Datum) -> Result<bool> {
+        for &form in self.interp.forest.meta(datum) {
+            if self.flag(form, self.known.unsafe_, ":unsafe")? {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn head(&self, datum: Datum) -> Option<Sym> {
+        let Kind::List(items) = self.interp.forest.kind(datum) else {
+            return None;
+        };
+
+        let &first = self.interp.forest.items(items).first()?;
+
+        match self.interp.forest.kind(first) {
+            Kind::Symbol(sym) => Some(sym),
+            _ => None,
+        }
+    }
+
+    /// Refuses `:unsafe` anywhere in `datum`, its metadata
+    /// included, but on a `hint` form outside metadata
+    /// where `hints` holds, charging a step per datum.
+    fn stray(&mut self, datum: Datum, hints: bool) -> Result<()> {
+        let mut pending = vec![(datum, hints)];
+        while let Some((datum, hints)) = pending.pop() {
+            self.interp.charge(1)?;
+
+            let hint = hints && self.head(datum) == Some(self.known.hint);
+
+            if !hint && self.marked(datum)? {
+                return Err(fail(Fault::StrayUnsafe, self.interp.forest.span(datum)));
+            }
+
+            let forest = &self.interp.forest;
+            pending.extend(forest.meta(datum).iter().map(|&form| (form, false)));
+
+            match forest.kind(datum) {
+                Kind::List(items)
+                | Kind::Vector(items)
+                | Kind::Map(items)
+                | Kind::Set(items)
+                | Kind::AnonFn(items) => {
+                    pending.extend(forest.items(items).iter().map(|&item| (item, hints)));
+                }
+                Kind::Quoted(_, inner) => pending.push((inner, hints)),
+                Kind::Nil
+                | Kind::Bool(_)
+                | Kind::Int(_)
+                | Kind::Str(_)
+                | Kind::Symbol(_)
+                | Kind::Keyword(_) => {}
+            }
+        }
+
+        Ok(())
     }
 
     fn unroll(&self, vector: Datum) -> Result<u32> {
@@ -2732,6 +2840,12 @@ pub(crate) fn analyze_top(interp: &mut Interpreter, datum: Datum) -> Result<Lamb
 /// resolved as a top-level form resolves it.
 pub(crate) fn macro_head(interp: &mut Interpreter, datum: Datum) -> Result<Option<VarId>> {
     Analyzer::new(interp).macro_var(datum)
+}
+
+/// Refuses `:unsafe` anywhere in a form as read or
+/// expanded but on a `hint` form outside metadata.
+pub(crate) fn marks(interp: &mut Interpreter, datum: Datum) -> Result<()> {
+    Analyzer::new(interp).stray(datum, true)
 }
 
 fn fail(fault: Fault, span: Span) -> Error {

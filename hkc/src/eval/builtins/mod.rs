@@ -35,6 +35,9 @@ const TYPES: [(&str, Type); 11] = [
     ("gf256", Type::Field(Tower::B256)),
 ];
 
+/// Effect `^:unsafe (hint e)` calls, which no name reaches.
+pub(crate) static HINT: Builtin = Builtin::effect("hint", 1, Some(1), forms::hint);
+
 type Run = fn(&mut Interpreter, &[Value], Span) -> Result<Value>;
 type Begin = fn(&mut Interpreter, &[Value], Span) -> Result<Step>;
 
@@ -503,7 +506,6 @@ mod tests {
         "gf8",
         "hash-map",
         "hash-set",
-        "hint",
         "identity",
         "if-not",
         "inc",
@@ -561,6 +563,7 @@ mod tests {
         "slice",
         "some",
         "some?",
+        "sqrt",
         "str",
         "string?",
         "symbol",

@@ -102,6 +102,7 @@ struct Known {
     defmacro: Sym,
     defstruct: Sym,
     defcircuit: Sym,
+    hint: Sym,
     ns: Sym,
     amp: Sym,
     as_: Sym,
@@ -119,6 +120,7 @@ struct Known {
     args: Sym,
     pair: Sym,
     unroll: Sym,
+    unsafe_: Sym,
     core: Sym,
     user: Sym,
 }
@@ -141,6 +143,7 @@ impl Known {
             defmacro: forest.intern("defmacro")?,
             defstruct: forest.intern("defstruct")?,
             defcircuit: forest.intern("defcircuit")?,
+            hint: forest.intern("hint")?,
             ns: forest.intern("ns")?,
             amp: forest.intern("&")?,
             as_: forest.intern("as")?,
@@ -158,6 +161,7 @@ impl Known {
             args: forest.intern("args")?,
             pair: forest.intern("pair")?,
             unroll: forest.intern("unroll")?,
+            unsafe_: forest.intern("unsafe")?,
             core: forest.intern(CORE)?,
             user: forest.intern("user")?,
         })
@@ -180,6 +184,7 @@ impl Known {
             self.defmacro,
             self.defstruct,
             self.defcircuit,
+            self.hint,
             self.ns,
         ]
         .contains(&name)
@@ -648,6 +653,10 @@ impl Interpreter {
         forms: &[Datum],
         declared: Option<&Header>,
     ) -> core::result::Result<Value, Diagnostic> {
+        for &datum in forms {
+            analyze::marks(self, datum).map_err(|error| fault::diagnostic(self, error))?;
+        }
+
         let body = match declared {
             Some(declared) => {
                 self.open(declared)

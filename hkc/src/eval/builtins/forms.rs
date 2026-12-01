@@ -49,7 +49,6 @@ pub(super) static BUILTINS: &[Builtin] = &[
     Builtin::effect("assert", 1, Some(2), assert),
     Builtin::effect("assert=", 2, Some(2), assert_equal),
     Builtin::effect("publish", 1, Some(1), publish),
-    Builtin::effect("hint", 1, Some(1), hint),
     Builtin::effect("commit", 1, Some(1), commit),
     Builtin::pure("native", 3, Some(3), native),
 ];
@@ -133,6 +132,15 @@ impl Expanding {
                 }
             }
         }
+    }
+}
+
+/// Returns its argument, which the prover computes
+/// for the circuit; a check makes it witness terms.
+pub(super) fn hint(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
+    match interp.check.is_some() {
+        true => check::ops::hint(interp, &args[0], span),
+        false => Ok(args[0].clone()),
     }
 }
 
@@ -332,15 +340,6 @@ fn publish(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value
     interp.check_items(count)?;
 
     Ok(args[0].clone())
-}
-
-/// Returns its argument, which the prover computes
-/// for the circuit; a check makes it witness terms.
-fn hint(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
-    match interp.check.is_some() {
-        true => check::ops::hint(interp, &args[0], span),
-        false => Ok(args[0].clone()),
-    }
 }
 
 /// Returns its argument, which the circuit holds

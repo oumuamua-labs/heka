@@ -422,8 +422,11 @@ pub(crate) enum Fault {
     /// A `hint` no constraint reads.
     UnreadHint,
 
-    /// A computation with no constraint form outside a `hint`.
-    HintOnly(&'static str),
+    /// A `hint` whose form carries no `^:unsafe`.
+    UnmarkedHint,
+
+    /// A `^:unsafe` on a form other than `hint`.
+    StrayUnsafe,
 
     /// A loop binding whose shape changes between iterations.
     Grows(Option<Sym>),
@@ -867,9 +870,11 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
             String::from("width of this value cannot be inferred: give it a type")
         }
         Fault::UnreadHint => String::from("no constraint reads this `hint`"),
-        Fault::HintOnly(op) => format!(
-            "`{op}` has no constraint form: give its value to `hint` and constrain the result"
+        Fault::UnmarkedHint => String::from(
+            "`hint` leaves its value to the prover: mark the form `^:unsafe (hint ...)`, \
+             or compute the value through a primitive that fixes it",
         ),
+        Fault::StrayUnsafe => String::from("`^:unsafe` marks a `hint` form and nothing else"),
         Fault::Grows(Some(sym)) => format!(
             "loop binding `{}` changes shape between iterations: \
              build it with `reduce` over a static range",

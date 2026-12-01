@@ -8,7 +8,7 @@ use std::rc::Rc;
 use crate::source::Span;
 use crate::syntax::forest::{Datum, Items, Kind, Sym};
 
-use super::analyze::{analyze_top, macro_head};
+use super::analyze::{analyze_top, macro_head, marks};
 use super::builtins::{Builtin, Driver, Expand, Op, Source, Step, bit, index, lookup, seq_items};
 use super::check::{self, Call, Called, Checked, Entry, Finish, Recur};
 use super::data;
@@ -382,15 +382,19 @@ pub(crate) fn expand_macro(
     datum: Datum,
     span: Span,
 ) -> Result<Datum> {
-    match expander(interp, var, span)? {
-        Expander::Rust(expand) => rewrite(interp, expand, datum, span),
+    let expansion = match expander(interp, var, span)? {
+        Expander::Rust(expand) => rewrite(interp, expand, datum, span)?,
         Expander::Heka(f) => {
             let args = data::arguments(interp, datum, span)?;
             let expansion = apply(interp, &f, &args, span)?;
 
-            data::datum(interp, &expansion, span)
+            data::datum(interp, &expansion, span)?
         }
-    }
+    };
+
+    marks(interp, expansion)?;
+
+    Ok(expansion)
 }
 
 /// Rewrites the call form `datum` with the core macro `expand`,
