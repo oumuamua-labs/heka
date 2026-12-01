@@ -1518,14 +1518,6 @@ fn op_literal(w: &mut String, uses: &mut Uses, op: plan::Op) -> fmt::Result {
             kernel_literal(w, uses, kernel)?;
             w.write_str(")")
         }
-        plan::Op::Computed(kernel) => {
-            w.write_str("plan::Op::Computed(")?;
-            kernel_literal(w, uses, kernel)?;
-            w.write_str(")")
-        }
-        plan::Op::Divide { remainder } => {
-            write!(w, "plan::Op::Divide {{ remainder: {remainder} }}")
-        }
         plan::Op::Gather => w.write_str("plan::Op::Gather"),
         plan::Op::Commit => w.write_str("plan::Op::Commit"),
         plan::Op::Zero => w.write_str("plan::Op::Zero"),
@@ -1575,6 +1567,14 @@ fn kernel_literal(w: &mut String, uses: &mut Uses, kernel: Kernel) -> fmt::Resul
         Lowering::FieldMul => w.write_str("kernel::Lowering::FieldMul")?,
         Lowering::Inverse => w.write_str("kernel::Lowering::Inverse")?,
         Lowering::Divide => w.write_str("kernel::Lowering::Divide")?,
+        Lowering::Quotient { remainder } => {
+            write!(w, "kernel::Lowering::Quotient {{ remainder: {remainder} }}")?
+        }
+        Lowering::QuotientBy { remainder, divisor } => write!(
+            w,
+            "kernel::Lowering::QuotientBy {{ remainder: {remainder}, divisor: {divisor} }}"
+        )?,
+        Lowering::Root => w.write_str("kernel::Lowering::Root")?,
     }
 
     write!(w, ", width: {} }}", kernel.width)
@@ -1587,6 +1587,7 @@ fn index_literal(w: &mut String, uses: &mut Uses, index: Index) -> fmt::Result {
         Index::Rotl(by) => write!(w, "kernel::Index::Rotl({by})"),
         Index::Rotr(by) => write!(w, "kernel::Index::Rotr({by})"),
         Index::Bit(at) => write!(w, "kernel::Index::Bit({at})"),
+        Index::Low(below) => write!(w, "kernel::Index::Low({below})"),
         Index::Slice {
             from,
             to,

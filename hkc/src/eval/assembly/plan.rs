@@ -68,13 +68,6 @@ impl Lowering<'_> {
                 None => (plan::Op::Stream, self.args(args, |_| field, None)?),
             },
             Op::Returned(call) => (plan::Op::Returned(call), (0, 0)),
-            Op::Computed(name) => match layout.computed(node) {
-                Some(entry) => (
-                    plan::Op::Computed(entry.kernel()),
-                    self.operands(args, entry)?,
-                ),
-                None => (divide(data, name)?, self.args(args, |_| None, None)?),
-            },
             Op::Prim(_) | Op::Select => match layout.entry(node) {
                 Some(entry) if !layout.asserted(node) => {
                     (plan::Op::Entry(entry.kernel()), self.operands(args, entry)?)
@@ -679,18 +672,6 @@ fn iterations(rows: stage::Rows) -> plan::Rows {
         stage::Rows::Every => plan::Rows::Every,
         stage::Rows::Marked(column) => plan::Rows::Marked(column),
         stage::Rows::Never => plan::Rows::Never,
-    }
-}
-
-fn divide(data: stage::Node, name: &'static str) -> Result<plan::Op> {
-    if data.args.1 != 2 {
-        return Err(Error::from(Fault::Miscount(name)).at(data.span));
-    }
-
-    match (data.ty, name) {
-        (Scalar::Word(_), "quot") => Ok(plan::Op::Divide { remainder: false }),
-        (Scalar::Word(_), "rem" | "mod") => Ok(plan::Op::Divide { remainder: true }),
-        _ => Err(Error::from(Fault::Lowering(name)).at(data.span)),
     }
 }
 
