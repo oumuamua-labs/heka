@@ -350,15 +350,14 @@ fn every_rule_rejects_its_program() {
             "test.hk:1:46: error: `+` leaves the range of u8: write `+%` to wrap\n",
         ),
         (
-            "(defcircuit c [^:secret ^u32 x] (let [h (hint (quot x 3))] (publish x)))",
+            "(defcircuit c [^:secret ^u32 x] (let [h ^:unsafe (hint (quot x 3))] (publish x)))",
             &[],
-            "test.hk:1:41: error: no constraint reads this `hint`\n",
+            "test.hk:1:50: error: no constraint reads this `hint`\n",
         ),
         (
-            "(defcircuit c [^:secret ^u32 x] (publish (quot x 3)))",
+            "(defcircuit c [^:secret ^u32 x] (let [h ^:unsafe (hint (as u32 7))] (publish x)))",
             &[],
-            "test.hk:1:33: error: `quot` has no constraint form: give its value to `hint` and \
-             constrain the result\n",
+            "test.hk:1:50: error: no constraint reads this `hint`\n",
         ),
         (
             "(defcircuit c [^:static n] (publish n))",
@@ -441,12 +440,6 @@ fn every_rule_rejects_its_program() {
             "(defcircuit c [^:secret ^u8 x] (publish (+ x 300)))",
             &[],
             "test.hk:1:41: error: 300 does not fit u8\n",
-        ),
-        (
-            "(defcircuit c [^:secret ^u32 x] (loop [^u32 q (quot x 3)] (publish q)))",
-            &[],
-            "test.hk:1:45: error: `quot` has no constraint form: give its value to `hint` and \
-             constrain the result\n",
         ),
         (
             "(defcircuit c [^:secret ^bit w] (let [x (if w 3 5)] (assert= (+ x 300) (as u8 7))))",
@@ -550,18 +543,6 @@ fn every_rule_rejects_its_program() {
             "test.hk:1:104: error: loop runs on rows inside an unrolled loop's body: an \
              unrolled loop holds no loop\n",
         ),
-        (
-            "(defcircuit c [^:secret ^u32 x ^:secret ^bit w] (publish (hint (if w (quot x 2) x))))",
-            &[],
-            "test.hk:1:64: error: `quot` has no constraint form: give its value to `hint` and \
-             constrain the result\n",
-        ),
-        (
-            "(defcircuit c [^:secret ^u32 x] (publish (commit (quot x 2))))",
-            &[],
-            "test.hk:1:42: error: `quot` has no constraint form: give its value to `hint` and \
-             constrain the result\n",
-        ),
     ]);
 }
 
@@ -605,9 +586,16 @@ fn lawful_programs_check_clean() {
         "(defcircuit c [^:secret ^[u32 4] ks ^:secret ^u32 x] (publish (loop [r 0 ^u32 a x] \
          (if (< r 8) (recur (inc r) (+% a (nth ks (rem r 4)))) a))))",
         "(defcircuit c [^:secret ^u32 x] \
-         (let [q (hint (quot x 3))] (assert= (* q 3) x) (publish q)))",
-        "(defcircuit c [^:secret ^u32 x] (publish (loop [i 0 ^u32 a (hint (quot x 3))] \
+         (let [q ^:unsafe (hint (quot x 3))] (assert= (* q 3) x) (publish q)))",
+        "(defcircuit c [^:secret ^u32 x] (publish (loop [i 0 ^u32 a ^:unsafe (hint (quot x 3))] \
          (if (< i 2) (recur (inc i) (+% a (as u32 1))) a))))",
+        "(defcircuit c [^:secret ^u32 x] (publish (quot x 3)))",
+        "(defcircuit c [^:secret ^u32 x] (loop [^u32 q (quot x 3)] (publish q)))",
+        "(defcircuit c [^:secret ^u32 x] (publish (commit (quot x 2))))",
+        "(defcircuit c [^:secret ^u32 x ^:secret ^bit w] \
+         (publish ^:unsafe (hint (if w (quot x 2) x))))",
+        "(defcircuit c [^:secret ^u32 x ^:secret ^gf64 f] \
+         (publish (rem x 7)) (publish (mod x 7)) (publish (sqrt f)))",
         "(defcircuit c [^:public ^u32 p ^:secret ^u32 x] (assert= (+% x (as u32 1)) p))",
         "(defcircuit c [^{:secret true} ^u32 x] (publish x))",
         "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (publish (if w (+% x 1) x)))",
