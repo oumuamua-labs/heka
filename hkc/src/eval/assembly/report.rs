@@ -2,20 +2,30 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::HashMap;
 use std::fmt;
 
 use heka_rt::field::Tower;
 use heka_rt::shape::range;
 
 use crate::eval::Interpreter;
-use crate::eval::layout::{Expansion, Holder};
+use crate::eval::layout::{Band, Expansion, Holder};
 use crate::eval::term::{Op, Scalar};
+use crate::eval::types::uint_name;
+use crate::source::Span;
 
 use super::Assembly;
 
-/// Every table of one assembly with its rows and bytes
-/// per row, its expander entries and values each holds,
-/// its roots and highest degree, its pins and its public slots.
+/// Values one hint form leaves free in a table,
+/// by type in the order its terms meet them.
+struct Form {
+    span: Span,
+    counts: Vec<(Scalar, u64)>,
+}
+
+/// Every table of one assembly with its rows and bytes per row,
+/// expander entries and values, roots and highest degree, pins,
+/// public slots and the values its hints leave free.
 pub struct Report<'a> {
     pub(super) assembly: &'a Assembly,
     pub(super) interp: &'a Interpreter,
@@ -90,6 +100,84 @@ impl Report<'_> {
                 _ => None,
             }
         })
+    }
+
+    fn free(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let assembly = self.assembly;
+        let layout = &assembly.layout;
+        let schedule = layout.schedule();
+        let staged = schedule.staged();
+
+        let mut spans = Vec::new();
+        let mut forms: Vec<Form> = Vec::new();
+        let mut index = HashMap::new();
+
+        for (table, sheet) in assembly.sheets.iter().enumerate() {
+            forms.clear();
+            index.clear();
+
+            for at in range(staged.tables()[table].nodes) {
+                let node = &staged.nodes()[at];
+                let id = at as u32;
+
+                if node.op != Op::Hint {
+                    continue;
+                }
+
+                let band = Band {
+                    scope: schedule.scope(id),
+                    rows: staged.guard(id),
+                    from: schedule.row(id),
+                    to: schedule.row(id),
+                };
+
+                spans.clear();
+                sheet.grid.spans(staged, band, &mut spans);
+
+                let count = match layout.commits(id) {
+                    true => spans.len() as u64 * u64::from(sheet.grid.height.blocks),
+                    false => 0,
+                };
+
+                let form = *index.entry(node.span).or_insert_with(|| {
+                    forms.push(Form {
+                        span: node.span,
+                        counts: Vec::new(),
+                    });
+
+                    forms.len() - 1
+                });
+
+                let counts = &mut forms[form].counts;
+                match counts.iter_mut().find(|(ty, _)| *ty == node.ty) {
+                    Some((_, total)) => *total += count,
+                    None => counts.push((node.ty, count)),
+                }
+            }
+
+            for form in &forms {
+                let position = assembly
+                    .positions
+                    .get(&form.span)
+                    .map_or("", String::as_str);
+
+                write!(f, "free {} {position}", sheet.name)?;
+
+                for &(ty, count) in &form.counts {
+                    write!(f, " {count} ")?;
+
+                    match ty {
+                        Scalar::Word(width) => f.write_str(&uint_name(width))?,
+                        Scalar::Field(tower) => f.write_str(tower.name())?,
+                        Scalar::Int(_) => f.write_str("integer")?,
+                    }
+                }
+
+                f.write_str("\n")?;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -184,7 +272,7 @@ impl fmt::Display for Report<'_> {
             }
         }
 
-        Ok(())
+        self.free(f)
     }
 }
 

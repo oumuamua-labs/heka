@@ -225,6 +225,18 @@ impl Assembly {
         chiplets
     }
 
+    /// Counts the hint terms of every table, one per
+    /// leaf of a hint form whatever rows it fills.
+    pub fn unsafe_hints(&self) -> usize {
+        self.layout
+            .schedule()
+            .staged()
+            .nodes()
+            .iter()
+            .filter(|node| node.op == Op::Hint)
+            .count()
+    }
+
     pub(super) fn params(&self) -> &[(Value, Seed)] {
         &self.signature.params
     }
