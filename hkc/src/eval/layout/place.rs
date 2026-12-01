@@ -370,7 +370,6 @@ pub(super) fn place(schedule: Schedule, demand: Demand) -> Layout {
         holders: placer.holders,
         selection: demand.selection,
         entries: demand.entries,
-        computed: demand.computed,
         needs: demand.needs,
         commits: demand.commits,
         asserted: demand.asserted,

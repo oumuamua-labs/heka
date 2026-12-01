@@ -369,7 +369,6 @@ pub struct Layout {
     holders: Vec<Holder>,
     selection: Selection,
     entries: Vec<Option<Entry>>,
-    computed: Vec<Option<Entry>>,
     needs: Vec<Need>,
     commits: Vec<bool>,
     asserted: Vec<bool>,
@@ -417,12 +416,6 @@ impl Layout {
 
     pub(super) fn entry(&self, node: u32) -> Option<Entry> {
         self.entries[node as usize]
-    }
-
-    /// Gives the entry composed hint-only node `node`
-    /// is filled through, which writes no constraint.
-    pub(super) fn computed(&self, node: u32) -> Option<Entry> {
-        self.computed[node as usize]
     }
 
     pub(super) fn need(&self, node: u32) -> Need {

@@ -19,14 +19,10 @@ use crate::eval::layout::{
 use crate::eval::prim::{self, Entry, Faces, Gating, Input, Need, Out, Roots, TermCount, Terms};
 use crate::eval::schedule::Schedule;
 use crate::eval::stage::{Constant, Rows, Staged, Table};
-use crate::eval::term::{Arg, DIVISIONS, Op, Phase, Scalar, SeedKind, TermId};
+use crate::eval::term::{Arg, Op, Phase, Scalar, SeedKind, TermId};
 
 pub(super) struct Demand {
     pub(super) entries: Vec<Option<Entry>>,
-
-    /// Entry each composed hint-only node is filled
-    /// through, which writes no constraint.
-    pub(super) computed: Vec<Option<Entry>>,
 
     pub(super) needs: Vec<Need>,
     pub(super) commits: Vec<bool>,
@@ -57,8 +53,8 @@ pub(super) struct Demand {
 
     readers: Vec<u32>,
 
-    /// Reads that copy each node into a root, hints,
-    /// computed nodes and loop exits copying nothing.
+    /// Reads that copy each node into a root,
+    /// hints and loop exits copying nothing.
     copies: Vec<u32>,
 
     /// Distributed form of each node's word face and of its widest bit.
@@ -94,7 +90,6 @@ impl Demand {
 
         let mut demand = Self {
             entries: vec![None; count],
-            computed: vec![None; count],
             needs: vec![Need::default(); count],
             commits: vec![false; count],
             whole: vec![false; count],
@@ -145,7 +140,6 @@ impl Demand {
             let op = match node.op {
                 _ if node.phase != Phase::Witness => continue,
                 Op::Prim(_) | Op::Select => node.op,
-                Op::Computed(name) if !DIVISIONS.contains(&name) => Op::Prim(name),
                 _ => continue,
             };
 
@@ -154,15 +148,12 @@ impl Demand {
             inputs.clear();
 
             for &arg in &staged.args()[range(node.args)] {
-                inputs.push(input(staged, arg));
+                inputs.push(input(staged, arg).ok_or_else(refused)?);
             }
 
             let entry = prim::entry(op, node.ty, &inputs).ok_or_else(refused)?;
 
-            match node.op {
-                Op::Computed(_) => self.computed[at] = Some(entry),
-                _ => self.entries[at] = Some(entry),
-            }
+            self.entries[at] = Some(entry);
         }
 
         Ok(())
@@ -181,7 +172,7 @@ impl Demand {
         };
 
         for node in &staged.nodes()[range(table.nodes)] {
-            let copied = !matches!(node.op, Op::Hint | Op::Computed(_));
+            let copied = node.op != Op::Hint;
             read(&args[range(node.args)], copied);
         }
 
@@ -1475,11 +1466,14 @@ impl Demand {
                 for (operand, &arg) in inputs.iter().take(entry.operands()).enumerate() {
                     let (word, bit) = self.face(arg);
                     let width = match input(staged, arg) {
-                        Input::Term(Scalar::Word(width)) | Input::Constant(Scalar::Word(width)) => {
-                            usize::from(width)
-                        }
-                        Input::Term(Scalar::Field(tower))
-                        | Input::Constant(Scalar::Field(tower)) => tower.bits() as usize,
+                        Some(
+                            Input::Term(Scalar::Word(width))
+                            | Input::Constant(Scalar::Word(width), _),
+                        ) => usize::from(width),
+                        Some(
+                            Input::Term(Scalar::Field(tower))
+                            | Input::Constant(Scalar::Field(tower), _),
+                        ) => tower.bits() as usize,
                         _ => usize::from(entry.operand_width(operand)),
                     };
 
@@ -1852,13 +1846,19 @@ impl<'a> Cover<'a> {
     }
 }
 
-fn input(staged: &Staged, arg: Arg) -> Input {
+fn input(staged: &Staged, arg: Arg) -> Option<Input> {
     match arg {
-        Arg::Term(term) => Input::Term(staged.nodes()[term.index()].ty),
+        Arg::Term(term) => Some(Input::Term(staged.nodes()[term.index()].ty)),
         Arg::Const(at) => match staged.consts()[at as usize] {
-            Constant::Int(value) => Input::Int(value.magnitude()),
-            Constant::Word(word) => Input::Constant(Scalar::Word(word.width())),
-            Constant::Field(field) => Input::Constant(Scalar::Field(field.tower())),
+            Constant::Int(value) => value.unsigned().map(Input::Int),
+            Constant::Word(word) => Some(Input::Constant(
+                Scalar::Word(word.width()),
+                [u128::from(word.bits()), 0],
+            )),
+            Constant::Field(field) => Some(Input::Constant(
+                Scalar::Field(field.tower()),
+                field.coordinates(),
+            )),
         },
     }
 }
