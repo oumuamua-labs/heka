@@ -1112,7 +1112,7 @@ fn top_level_macro_expands_to_do() {
 #[test]
 fn markers_and_predicates_answer_by_kind() {
     check(&[
-        ("(hint 5)", "5"),
+        ("^:unsafe (hint 5)", "5"),
         ("(commit [1 2])", "[1 2]"),
         ("[(nil? nil) (nil? 0)]", "[true false]"),
         ("[(some? 0) (some? nil)]", "[true false]"),
@@ -1626,6 +1626,52 @@ fn defnative_refusals() {
             "(defnative f [^[u64 25] s] -> [u64 25] {:rust heka_std::keccak::F1600})\n\
              (f (vec (repeat 24 0)))",
             "test.hk:2:1: error: expected 25 items, got 24\n",
+        ),
+    ]);
+}
+
+#[test]
+fn unsafe_mark_refusals() {
+    let unmarked = "error: `hint` leaves its value to the prover: mark the form \
+                    `^:unsafe (hint ...)`, or compute the value through a primitive that fixes it\n";
+    let stray = "error: `^:unsafe` marks a `hint` form and nothing else\n";
+
+    check(&[
+        ("(hint 5)", &format!("test.hk:1:1: {unmarked}")),
+        ("(inc (hint 5))", &format!("test.hk:1:6: {unmarked}")),
+        ("^:unsafe (+ 1 2)", &format!("test.hk:1:10: {stray}")),
+        ("(let [^:unsafe y 1] y)", &format!("test.hk:1:16: {stray}")),
+        ("(def ^:unsafe x 1)", &format!("test.hk:1:15: {stray}")),
+        ("(loop ^:unsafe [i 0] i)", &format!("test.hk:1:16: {stray}")),
+        (
+            "(if true 1 ^:unsafe (if false 2 3))",
+            &format!("test.hk:1:21: {stray}"),
+        ),
+        ("(let ^:unsafe [y 1] y)", &format!("test.hk:1:15: {stray}")),
+        ("(fn ^:unsafe f [x] x)", &format!("test.hk:1:14: {stray}")),
+        ("(fn ^:unsafe [x] x)", &format!("test.hk:1:14: {stray}")),
+        ("(^:unsafe let [x 1] x)", &format!("test.hk:1:11: {stray}")),
+        ("^:unsafe (when true 1)", &format!("test.hk:1:10: {stray}")),
+        ("'^:unsafe (hint 5)", &format!("test.hk:1:11: {stray}")),
+        (
+            "(defmacro m [] '^:unsafe (hint 5))",
+            &format!("test.hk:1:26: {stray}"),
+        ),
+        (
+            "(defmacro m [x] `(inc ^:unsafe (hint ~x)))",
+            &format!("test.hk:1:32: {stray}"),
+        ),
+        (
+            "^{:doc ^:unsafe (hint 5)} [1]",
+            &format!("test.hk:1:17: {stray}"),
+        ),
+        (
+            "(mapv hint [1 2])",
+            "test.hk:1:7: error: `hint` expects to head its own form\n",
+        ),
+        (
+            "^:unsafe (hint 1 2)",
+            "test.hk:1:10: error: `hint` expects one form\n",
         ),
     ]);
 }
