@@ -2,8 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod forge;
+
 use std::iter;
 
+use heka_rt::kernel::{Cell, Kernel, Lowering};
 use hekate_core::config::Config;
 use hekate_core::trace::{ColumnTrace, ColumnType, TraceColumn};
 use hekate_math::{Block8, Block16, Block128, Block256, HardwareField};
@@ -20,6 +23,8 @@ use hkc::eval::layout::{Expansion, Storage};
 use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::source::SourceMap;
+
+use forge::{division, scaled};
 
 const BLAKE3: &str = include_str!("programs/lib/blake3.hk");
 const FIB: &str = include_str!("programs/app/fib.hk");
@@ -144,7 +149,7 @@ const READERS: [(&str, &[&str]); 53] = [
     (
         "(defcircuit c [^:secret ^u32 x]\n\
            (publish x)\n\
-           (loop [i 0, ^u32 a x] (if (< i 2) (recur (inc i) (hint (+% a 1))) (publish a))))",
+           (loop [i 0, ^u32 a x] (if (< i 2) (recur (inc i) ^:unsafe (hint (+% a 1))) (publish a))))",
         &["(as u32 9)"],
     ),
     (
@@ -169,7 +174,7 @@ const READERS: [(&str, &[&str]); 53] = [
     (
         "(defcircuit c [^:secret ^u32 x]\n\
            (publish x)\n\
-           (loop [i 0, ^u32 a x] (if (< i 2) (recur (inc i) (+% a 1)) (publish (hint (+% a 1))))))",
+           (loop [i 0, ^u32 a x] (if (< i 2) (recur (inc i) (+% a 1)) (publish ^:unsafe (hint (+% a 1))))))",
         &["(as u32 9)"],
     ),
     (
@@ -512,7 +517,7 @@ const WIDES: [(&str, &[&str]); 8] = [
 ];
 
 /// Each kind of root against its degree.
-const ROOTS: [(&str, &[&str]); 17] = [
+const ROOTS: [(&str, &[&str]); 19] = [
     (
         "(defcircuit c [^:secret ^u32 x]\n\
            (publish x)\n\
@@ -556,12 +561,18 @@ const ROOTS: [(&str, &[&str]); 17] = [
         &["(as u32 9)", "(as u32 12)"],
     ),
     (
-        "(defcircuit c [^:secret ^u32 x]\n\
-           (let [q (hint (quot x 3)) r (hint (rem x 3))]\n\
-             (assert= (+% (*% q 3) r) x)\n\
-             (assert (< r 3))\n\
-             (publish x) (publish q) (publish r)))",
-        &["(as u32 100)"],
+        "(defcircuit c [^:secret ^u8 x]\n\
+           (publish x) (publish (quot x 3)) (publish (rem x 3)))",
+        &["(as u8 100)"],
+    ),
+    (
+        "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y]\n\
+           (publish x) (publish y) (publish (quot x y)))",
+        &["(as u32 100)", "(as u32 7)"],
+    ),
+    (
+        "(defcircuit c [^:secret ^gf8 x] (publish x) (publish (sqrt x)))",
+        &["(as gf8 9)"],
     ),
     (
         "(defcircuit c [^:secret ^bit b] (publish b) (assert b))",
@@ -570,14 +581,14 @@ const ROOTS: [(&str, &[&str]); 17] = [
     (
         "(defcircuit c [^:secret ^gf8 x ^:secret ^gf8 y]\n\
            (publish x) (publish y)\n\
-           (let [z (hint (* x y))] (assert= (* x y) z) (publish z)))",
+           (let [z ^:unsafe (hint (* x y))] (assert= (* x y) z) (publish z)))",
         &["(as gf8 3)", "(as gf8 5)"],
     ),
     (
         "(defcircuit c [^:secret ^gf8 x ^:secret ^gf8 y]\n\
            (publish x) (publish y)\n\
            (loop [i 0, ^gf8 a x]\n\
-             (if (< i 2) (do (assert= (* a y) (hint (* a y))) (recur (inc i) (+ a 1))) (publish a))))",
+             (if (< i 2) (do (assert= (* a y) ^:unsafe (hint (* a y))) (recur (inc i) (+ a 1))) (publish a))))",
         &["(as gf8 3)", "(as gf8 5)"],
     ),
     (
@@ -589,7 +600,7 @@ const ROOTS: [(&str, &[&str]); 17] = [
     (
         "(defcircuit c [^:secret ^gf8 x ^:secret ^gf8 y ^:secret ^gf8 z ^:secret ^gf8 w]\n\
            (publish x) (publish y) (publish z) (publish w)\n\
-           (let [p (hint (* (* (* x y) z) w))] (assert= (* (* (* x y) z) w) p) (publish p)))",
+           (let [p ^:unsafe (hint (* (* (* x y) z) w))] (assert= (* (* (* x y) z) w) p) (publish p)))",
         &["(as gf8 3)", "(as gf8 5)", "(as gf8 7)", "(as gf8 11)"],
     ),
     (
@@ -938,6 +949,28 @@ fn physical(expansions: &[Expansion], target: impl Fn(Expansion) -> bool) -> usi
     }
 
     panic!("no such expansion in {expansions:?}");
+}
+
+fn place(trace: &mut ColumnTrace, first: usize, kernel: Kernel, groups: &[[u128; 2]]) {
+    let bits = Storage::B32.bits() as usize;
+
+    let mut at = 0;
+    for (group, value) in kernel.cells().zip(groups) {
+        let width = match group {
+            Cell::Bits(width) => usize::from(width),
+            Cell::Field(_) => continue,
+        };
+
+        for bit in 0..width {
+            let (column, shift) = (first + (at + bit) / bits, (at + bit) % bits);
+            let kept = cell::b32_at(trace, column, 0) & !(1 << shift);
+            let set = (value[0] >> bit) as u32 & 1;
+
+            cell::set_b32(trace, column, 0, kept | set << shift);
+        }
+
+        at += width;
+    }
 }
 
 fn leaves(value: &Value, out: &mut Vec<Block256>) {
@@ -1362,31 +1395,23 @@ fn assertion_corpus() {
 
 #[test]
 fn zero_divisor_corpus() {
-    let divided = "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y]\n\
+    let divided = "(defcircuit c [^:secret ^u8 x ^:secret ^u8 y]\n\
                      (publish x) (publish y)\n\
-                     (let [q (hint (quot x y)) r (hint (rem x y)) m (hint (mod x y))]\n\
-                       (assert= (+ (* q y) r) x)\n\
-                       (publish q) (publish r) (publish m) (publish (hint (quot x 0)))))";
-    let checked = "(defcircuit c [^:secret ^u32 x ^:secret ^u32 y]\n\
-                     (publish x) (publish y)\n\
-                     (let [q (hint (quot x y)) r (hint (rem x y))]\n\
-                       (assert= (+ (* q y) r) x)\n\
-                       (assert (< r y))\n\
-                       (publish q) (publish r)))";
-    let inputs = ["(as u32 100)", "(as u32 0)"];
+                     (publish (quot x y)) (publish (rem x y)) (publish (mod x y))\n\
+                     (publish (quot x 0)))";
+    let inputs = ["(as u8 100)", "(as u8 0)"];
 
     corpus(divided, &inputs);
 
     let mut session = Session::new(&[("test.hk", divided)]);
-    let ones = u128::from(u32::MAX);
+    let ones = u128::from(u8::MAX);
 
     assert_eq!(
         session.witnessed("c", &[], &inputs),
         [100, 0, ones, 100, 100, ones].map(Block256::from)
     );
 
-    let mut session = Session::new(&[("test.hk", checked)]);
-    assert_ne!(session.forged("c", &inputs, |_| {}), []);
+    assert_eq!(session.forged("c", &inputs, |_| {}), []);
 }
 
 #[test]
@@ -1690,20 +1715,20 @@ fn secret_misfit_withheld() {
 }
 
 #[test]
-fn composed_hint_corpus() {
+fn composed_division_corpus() {
     corpus(
-        "(defcircuit c [^:secret ^u32 x]\n\
-           (publish (hint (rem (quot x 10) 10)))\n\
-           (publish (hint (+% (quot x 3) 1)))\n\
-           (publish (hint (= (rem x 2) 0))))",
-        &["1234"],
+        "(defcircuit c [^:secret ^u8 x]\n\
+           (publish (rem (quot x 10) 10))\n\
+           (publish (+% (quot x 3) 1))\n\
+           (publish (= (rem x 2) 0)))",
+        &["234"],
     );
 
     corpus(
-        "(defcircuit c [^:secret ^u32 x]\n\
-           (let [y (loop [j 0, ^u32 b x] (if (< j 2) (recur (inc j) (+% b 1)) b))]\n\
-             (publish (hint (rem (quot x 10) y)))))",
-        &["1234"],
+        "(defcircuit c [^:secret ^u8 x]\n\
+           (let [y (loop [j 0, ^u8 b x] (if (< j 2) (recur (inc j) (+% b 1)) b))]\n\
+             (publish (rem (quot x 10) y))))",
+        &["234"],
     );
 }
 
@@ -2088,6 +2113,133 @@ fn wide_call_forgery() {
     let forged = ProgramInstance::new(instance.num_rows(), publics);
     let fault = Fault {
         buses: &["user/f::ret"],
+        ..Fault::NONE
+    };
+
+    assert_rejected(
+        &program,
+        (&honest.0, &honest.1),
+        (&forged, &witness),
+        fault,
+        &config(),
+    );
+}
+
+#[test]
+fn quotient_forgery() {
+    let source = "(defcircuit c [^:secret ^u8 x ^:secret ^u8 y] (publish (quot x y)))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let assembly = session.assembly("c", &[]);
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+    let layout = session.interp.layout("c", &[]).unwrap();
+    let expansions = layout.expansions(0).unwrap();
+
+    // The quotient's bit cells open the seven-column arena, and its
+    // word follows the word of `x` and its field cell in the bytes.
+    let arena = physical(expansions, |expansion| {
+        expansion
+            == Expansion::ExpandBits {
+                count: 7,
+                storage: Storage::B32,
+            }
+    });
+
+    let word = 2 + physical(expansions, |expansion| {
+        expansion
+            == Expansion::PassThrough {
+                count: 3,
+                storage: Storage::B8,
+            }
+    });
+
+    let kernel = Kernel {
+        lowering: Lowering::Quotient { remainder: false },
+        width: 8,
+    };
+
+    // 13·7 + 9 = 100 keeps the sum and breaks r < y, and at y = 0
+    // the quotient 254 keeps r = x and breaks the rule of all ones.
+    for (y, q, r) in [(7u128, 13u128, 9u128), (0, 254, 100)] {
+        let divisor = y.to_string();
+        let inputs = ["100", divisor.as_str()];
+
+        let honest = session.statement(&assembly, &inputs);
+        let (instance, mut witness) = session.statement(&assembly, &inputs);
+
+        place(&mut witness.trace, arena, kernel, &division(8, y, q, r));
+        cell::set_b8(&mut witness.trace, word, 0, q as u8);
+
+        let mut publics = instance.public_inputs().to_vec();
+        publics[0] = Block256::from(q);
+
+        let forged = ProgramInstance::new(instance.num_rows(), publics);
+        let fault = Fault {
+            constraint_rows: &[(TableId::Main, 0, Some("quot test.hk:1:56"))],
+            ..Fault::NONE
+        };
+
+        assert_rejected(
+            &program,
+            (&honest.0, &honest.1),
+            (&forged, &witness),
+            fault,
+            &config(),
+        );
+    }
+}
+
+#[test]
+fn scaled_forgery() {
+    let source = "(defcircuit c [^:secret ^u8 x] (publish (quot x 3)))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let assembly = session.assembly("c", &[]);
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+    let layout = session.interp.layout("c", &[]).unwrap();
+    let expansions = layout.expansions(0).unwrap();
+
+    // The quotient's bit cells open the two-column arena,
+    // and its word follows the word of `x` in the bytes.
+    let arena = physical(expansions, |expansion| {
+        expansion
+            == Expansion::ExpandBits {
+                count: 2,
+                storage: Storage::B32,
+            }
+    });
+
+    let word = 1 + physical(expansions, |expansion| {
+        expansion
+            == Expansion::PassThrough {
+                count: 2,
+                storage: Storage::B8,
+            }
+    });
+
+    let kernel = Kernel {
+        lowering: Lowering::QuotientBy {
+            remainder: false,
+            divisor: 3,
+        },
+        width: 8,
+    };
+
+    let honest = session.statement(&assembly, &["100"]);
+    let (instance, mut witness) = session.statement(&assembly, &["100"]);
+
+    // 32·3 + 4 = 100 keeps the sum and breaks r < 3
+    place(&mut witness.trace, arena, kernel, &scaled(8, 3, 32, 4));
+    cell::set_b8(&mut witness.trace, word, 0, 32);
+
+    let mut publics = instance.public_inputs().to_vec();
+    publics[0] = Block256::from(32u128);
+
+    let forged = ProgramInstance::new(instance.num_rows(), publics);
+    let fault = Fault {
+        constraint_rows: &[(TableId::Main, 0, Some("quot test.hk:1:41"))],
         ..Fault::NONE
     };
 
