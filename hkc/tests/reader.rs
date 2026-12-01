@@ -601,6 +601,14 @@ fn bidi_controls_outside_escapes_rejected() {
     );
 }
 
+#[test]
+fn unsafe_mark_round_trips() {
+    let (mut sources, mut forest, _, forms) = read_ok("^:unsafe (hint x)");
+
+    assert_eq!(forest.display(forms[0]).to_string(), "^:unsafe (hint x)");
+    assert_round_trip(&mut sources, &mut forest, &forms);
+}
+
 proptest! {
     #[test]
     fn generated_data_round_trips(tree in tree()) {

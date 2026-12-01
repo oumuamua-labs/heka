@@ -302,6 +302,14 @@ fn negated_conditionals_and_comment_indent_as_bodies() {
     );
 }
 
+#[test]
+fn unsafe_mark_hugs_its_form() {
+    assert_formats(
+        "(publish ^ :unsafe (hint x))\n",
+        "(publish ^:unsafe (hint x))\n",
+    );
+}
+
 proptest! {
     #[test]
     fn scattered_layouts_keep_data_and_comments(

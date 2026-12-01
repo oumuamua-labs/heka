@@ -1236,7 +1236,7 @@ fn hinted_share_folds() {
         "(defcircuit ^{:budget {:terms-per-cell 1}} c\n\
            [^:secret ^gf64 a ^:secret ^gf64 b ^:secret ^gf64 c ^:secret ^gf64 d]\n\
            (let [s (+ (+ (* a b) (* c d)) (+ (+ (* a c) (* b d)) (* a d)))]\n\
-             (publish (* s a)) (publish (hint s))))",
+             (publish (* s a)) (publish ^:unsafe (hint s))))",
         "c",
     );
 
