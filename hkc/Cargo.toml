@@ -45,3 +45,4 @@ hekate-testkit = { workspace = true, features = ["blake3", "public"] }
 keccak.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+toml.workspace = true
