@@ -11,10 +11,10 @@ use heka_rt::field::Tower;
 use crate::eval::Interpreter;
 use crate::eval::check;
 use crate::eval::fault::{Fault, Result};
-use crate::eval::types::{Record, coerce};
+use crate::eval::types::{Record, Type, cast, coerce};
 use crate::eval::value::{
-    Field, Function, Lanes, Map, Meta, Repr, Seq, Set, Static, Value, Word, combine, depth_over,
-    invert_all, key_eq,
+    Field, Function, Kind, Lanes, Map, Meta, Repr, Seq, Set, Static, Value, Word, combine,
+    depth_over, invert_all, key_eq,
 };
 use crate::source::Span;
 use crate::syntax::forest::MAX_DEPTH;
@@ -494,7 +494,7 @@ fn conj(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
     }
 }
 
-fn concat(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+fn concat(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     let words = args
         .iter()
         .map(|arg| match arg.0 {
@@ -505,6 +505,35 @@ fn concat(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
 
     if let Some(words) = words.filter(|words| !words.is_empty()) {
         return join(&words);
+    }
+
+    let width = args.iter().try_fold(0u32, |total, arg| {
+        let kind = match &arg.0 {
+            Repr::Term(_) => check::resolved(interp, arg.clone()).kind(),
+            _ => arg.kind(),
+        };
+
+        match kind {
+            Some(Kind::Word(width)) => Some(total + u32::from(width)),
+            _ => None,
+        }
+    });
+
+    if let Some(width) = width
+        && !args.is_empty()
+    {
+        let width = u8::try_from(width)
+            .ok()
+            .filter(|width| *width <= 64)
+            .ok_or(Fault::WordWidth)?;
+
+        let ty = Value(Repr::Type(Type::Uint(width)));
+        let resolved = args
+            .iter()
+            .map(|arg| check::resolved(interp, arg.clone()))
+            .collect();
+
+        return cast(interp, &ty, Value::vector(resolved)?, span);
     }
 
     let mut items = Vec::new();

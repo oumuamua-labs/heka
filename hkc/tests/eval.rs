@@ -313,6 +313,10 @@ fn bit_ops_reindex_and_combine_bits() {
         ),
         ("(slice [(as u8 1) (as u8 2)] 4 12)", "(as u8 32)"),
         ("(concat (as u8 1) (as u8 2))", "(as u16 513)"),
+        (
+            "(concat (as u64 1) (as u8 1))",
+            "test.hk:1:1: error: word has 1 to 64 bits\n",
+        ),
         ("(words (as u64 0x100000002))", "[(as u32 2) (as u32 1)]"),
         (
             "(rotl 5 1)",

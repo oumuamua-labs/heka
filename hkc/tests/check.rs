@@ -604,6 +604,9 @@ fn lawful_programs_check_clean() {
         "(defcircuit c [^:secret ^gf256 y ^:secret ^gf128 x] (publish (* y (as gf256 x))))",
         "(defcircuit c [^:secret ^bit w ^:secret ^gf256 y] (publish (if w (+ y y) y)))",
         "(defcircuit c [^:secret ^gf256 y] (let [q (inv y)] (assert= (* q y) 1) (publish q)))",
+        "(defcircuit c [^:secret ^u8 lo ^:secret ^u8 hi] (publish (concat lo hi)))",
+        "(defcircuit c [^:secret ^u8 x] \
+         (let [h ^:unsafe (hint 5)] (assert= h (as u8 5)) (publish (concat h x))))",
     ]);
 }
 
