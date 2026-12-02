@@ -436,6 +436,11 @@ fn items_of(coll: &Value) -> &[Value] {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use crate::eval::{Interpreter, Limits};
+
     use super::*;
 
     const PRELUDE: [&str; 150] = [
@@ -591,6 +596,41 @@ mod tests {
         "zipmap",
     ];
 
+    const FORMS: [&str; 17] = [
+        "def",
+        "defcircuit",
+        "defmacro",
+        "defstruct",
+        "do",
+        "fn",
+        "for",
+        "hint",
+        "if",
+        "let",
+        "loop",
+        "ns",
+        "quote",
+        "recur",
+        "syntax-quote",
+        "unquote",
+        "unquote-splicing",
+    ];
+
+    const KEYS: [&str; 12] = [
+        ":budget",
+        ":mount",
+        ":private",
+        ":protocol",
+        ":public",
+        ":secret",
+        ":static",
+        ":store",
+        ":table",
+        ":unroll",
+        ":unsafe",
+        ":views",
+    ];
+
     #[test]
     fn prelude_names_are_pinned() {
         let tables = [
@@ -610,5 +650,52 @@ mod tests {
         names.sort_unstable();
 
         assert_eq!(names, PRELUDE);
+    }
+
+    #[test]
+    fn forms_are_special() {
+        let mut interp = Interpreter::new(Limits::default()).unwrap();
+        for name in FORMS {
+            let sym = interp.forest.intern(name).unwrap();
+            assert!(interp.known.special(sym), "{name}");
+        }
+    }
+
+    #[test]
+    fn entries_cover_language() {
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs");
+
+        let mut headings = Vec::new();
+        for page in fs::read_dir(docs).unwrap() {
+            let path = page.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "md") {
+                let text = fs::read_to_string(&path).unwrap();
+                headings.extend(
+                    text.lines()
+                        .filter_map(|line| line.strip_prefix("### `")?.strip_suffix('`'))
+                        .map(str::to_owned),
+                );
+            }
+        }
+
+        let entries: Vec<&str> = headings.iter().map(String::as_str).collect();
+        let names: Vec<&str> = PRELUDE.iter().chain(&FORMS).chain(&KEYS).copied().collect();
+
+        let missing: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| !entries.contains(name))
+            .collect();
+
+        let strays: Vec<&str> = entries
+            .iter()
+            .copied()
+            .filter(|entry| !names.contains(entry))
+            .collect();
+
+        assert_eq!(
+            (missing, strays, entries.len()),
+            (Vec::<&str>::new(), Vec::<&str>::new(), names.len())
+        );
     }
 }
