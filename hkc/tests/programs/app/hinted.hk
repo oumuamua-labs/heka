@@ -1,0 +1,22 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.hinted)
+
+(defcircuit thirds [^:secret ^u32 x]
+  (let [q ^:unsafe (hint (quot x 3))
+        r ^:unsafe (hint (rem x 3))]
+    (assert= (+ (* q 3) r) x)
+    (assert (< r 3))
+    (publish q)))
+
+(defcircuit halves [^:secret ^u32 x]
+  (loop [i 0, a x]
+    (if (< i 4)
+      (let [h ^:unsafe (hint (quot a 2))
+            b ^:unsafe (hint (rem a 2))]
+        (assert= (+ (* h 2) b) a)
+        (assert (< b 2))
+        (recur (inc i) h))
+      (publish a))))

@@ -8,18 +8,18 @@ publish = false
 [dependencies]
 heka-rt = { version = "=0.1.0", path = "../../../heka-rt" }
 heka-std = { version = "=0.1.0", path = "../../../heka-std" }
-hekate-core = { version = "=0.39.0", default-features = false, features = ["std", "blake3"] }
+hekate-core = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
 hekate-math = { version = "=0.13.0", default-features = false }
-hekate-program = { version = "=0.39.0", default-features = false, features = ["blake3"] }
+hekate-program = { version = "=0.40.0", default-features = false, features = ["blake3"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
 
 [dev-dependencies]
-hekate-crypto = { version = "=0.39.0", default-features = false, features = ["blake3"] }
-hekate-prover-sys = { version = "=0.39.0", default-features = false, features = ["blake3", "public"] }
-hekate-scribble = { version = "=0.39.0", default-features = false }
-hekate-sdk = { version = "=0.39.0", default-features = false, features = ["std", "blake3"] }
-hekate-testkit = { version = "=0.39.0", default-features = false, features = ["blake3", "public"] }
-hekate-verifier = { version = "=0.39.0", default-features = false, features = ["std"] }
+hekate-crypto = { version = "=0.40.0", default-features = false, features = ["blake3"] }
+hekate-prover-sys = { version = "=0.40.0", default-features = false, features = ["blake3", "public"] }
+hekate-scribble = { version = "=0.40.0", default-features = false }
+hekate-sdk = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
+hekate-testkit = { version = "=0.40.0", default-features = false, features = ["blake3", "public"] }
+hekate-verifier = { version = "=0.40.0", default-features = false, features = ["std"] }
 
 [package.metadata.heka]
 root = "."
@@ -64,12 +64,12 @@ name = "claim"
 circuit = "app.claim/claim"
 statics = ["2"]
 vectors = [[
-  "{:id 1 :balance 100 :salt [3 4]}",
-  "{:bits [0 1] :sibs [[1 2 3 4 5 6 7 8] [8 7 6 5 4 3 2 1]]}",
-  "(ns claim.root (:require [app.claim :as claim] [lib.merkle :as merkle])) (merkle/root (claim/leaf {:id 1 :balance 100 :salt [3 4]}) (as (merkle/Path 2) {:bits [0 1] :sibs [[1 2 3 4 5 6 7 8] [8 7 6 5 4 3 2 1]]}))",
-  "50",
-  "7",
-  "(ns claim.nf (:require [app.claim :as claim])) (claim/nullifier [3 4] 7)",
+    "{:id 1 :balance 100 :salt [3 4]}",
+    "{:bits [0 1] :sibs [[1 2 3 4 5 6 7 8] [8 7 6 5 4 3 2 1]]}",
+    "(ns claim.root (:require [app.claim :as claim] [lib.merkle :as merkle])) (merkle/root (claim/leaf {:id 1 :balance 100 :salt [3 4]}) (as (merkle/Path 2) {:bits [0 1] :sibs [[1 2 3 4 5 6 7 8] [8 7 6 5 4 3 2 1]]}))",
+    "50",
+    "7",
+    "(ns claim.nf (:require [app.claim :as claim])) (claim/nullifier [3 4] 7)",
 ]]
 
 [[package.metadata.heka.instance]]
@@ -107,5 +107,13 @@ statics = ["7", "3"]
 [[package.metadata.heka.instance]]
 name = "horner"
 circuit = "app.gf256/horner"
+
+[[package.metadata.heka.instance]]
+name = "thirds"
+circuit = "app.hinted/thirds"
+
+[[package.metadata.heka.instance]]
+name = "halves"
+circuit = "app.hinted/halves"
 
 [workspace]
