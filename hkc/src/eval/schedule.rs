@@ -418,9 +418,9 @@ impl Timeline {
         };
 
         let mut tallest: Vec<u32> = self.tables.iter().map(|height| height.height).collect();
-        for at in 0..tables.len() {
+        for (at, height) in self.tables.iter().enumerate() {
             let host = root(at);
-            tallest[host] = tallest[host].max(self.tables[at].height);
+            tallest[host] = tallest[host].max(height.height);
         }
 
         for at in 0..tables.len() {

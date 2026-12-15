@@ -26,17 +26,20 @@ impl fmt::Display for Certificate<'_> {
 
         for (table, seat) in seats(assembly).into_iter().enumerate() {
             let height = assembly.sheets[table].grid.height;
-            let rows = format_args!("{} {} {}", height.block, height.blocks, height.height);
+            let (block, blocks, rows) = (height.block, height.blocks, height.height);
 
             match seat {
                 Seat::Unplaced => writeln!(f, "[:table {table} nil]")?,
-                Seat::Native { at, count } => writeln!(f, "[:native {table} {at} {count} {rows}]")?,
+                Seat::Native { at, count } => {
+                    writeln!(f, "[:native {table} {at} {count} {block} {blocks} {rows}]")?
+                }
                 Seat::Placed { at, offsets } => {
                     let [columns, roots, fixed, bounds, endpoints] = offsets;
 
                     writeln!(
                         f,
-                        "[:table {table} {at} [{columns} {roots} {fixed} {bounds} {endpoints}] {rows}]"
+                        "[:table {table} {at} [{columns} {roots} {fixed} {bounds} {endpoints}] \
+                         {block} {blocks} {rows}]"
                     )?;
 
                     schedule(f, assembly, table)?;
