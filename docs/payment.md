@@ -178,8 +178,9 @@ vectors = [[
 ```
 
 Each string in a vector is Heka source for one argument of the circuit, here read from Alice's
-namespace. `hkc build` compiles the payment into the package's Rust and pins its program id in
-`heka.lock`, and `hkc test` tests that Rust against the pinned id.
+namespace. `hkc build` compiles the payment into the package's Rust, which exports its program id
+as `PROGRAM_ID`, and pins the id in `heka.lock`. `hkc test` holds the Rust to the pin, and a
+deployment passes `PROGRAM_ID` to hekate's verifier, which refuses a program that hashes otherwise.
 
 ```sh
 hkc build

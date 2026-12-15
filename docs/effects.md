@@ -100,7 +100,9 @@ guide.effects/cube: 1 rows of 16, 25 bytes per row
 `hint` gives a witness value that the prover computes from `e` while it fills the witness, and no
 constraint ties the value to `e`. Only the constraints that read it check it, and the circuit must
 check it enough to pin it down. A hint that nothing reads is refused, and `hkc report` lists every
-hint of a circuit as a free choice of the prover.
+hint of a circuit as a free choice of the prover. A hint under a witness test is refused: hint the
+value the test selects, `(hint (if c a b))`, before the `if`. A hint of a static integer is refused
+too: the prover fills words and field elements, and `as` gives the integer its type.
 
 ```clojure
 (defcircuit thirds [^:secret ^u8 x]

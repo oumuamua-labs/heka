@@ -133,7 +133,27 @@ note that names the secret it reads. Each rule below follows from this one.
 Checked arithmetic is refused under a witness test too, since its check would have to hold in the
 branch the test skips.
 
-The circuits below break these rules four ways, and each one is refused before any proof exists.
+The source computes static integers exactly, and the circuit computes every value at a word or
+field type. The two meet where a static integer becomes a circuit value: an `if` on a fixed or
+witness test that selects between static integers, a loop binding that starts at one, and a static
+vector read at a fixed index. Such a value takes the type of the word or field element it meets,
+or of its `as`, as a static integer does, and three rules keep the circuit's arithmetic equal to
+the source's.
+
+- A value that is a static integer on one path and a word or field element on another is refused:
+  an `if` with one arm of each, a loop binding whose start or `recur` value is a static integer
+  while it holds words or field elements, and a vector read at a fixed index that holds both.
+- Integer arithmetic on such a value is refused, before the value takes its type or after. The
+  source would compute the result exactly and the circuit at the type, and the two disagree at the
+  first overflow or shift. A loop counter steps by arithmetic, and a counter used with a `u8`
+  starts as one, `(as u8 0)`.
+- A `hint` of a static integer is refused, since the prover fills words and field elements alone.
+
+Give the integer its type where it starts, `(as u8 0)`. A typed binding, `^u8 acc`, needs nothing
+more, but the circuit commits it as a witness, and a counter that decides when its loop exits
+cannot be one.
+
+The circuits below break these rules seven ways, and each one is refused before any proof exists.
 
 ```clojure
 (defcircuit leak [^:secret ^bit c ^:secret ^u8 x]
@@ -164,6 +184,30 @@ The circuits below break these rules four ways, and each one is refused before a
 
 ;; run (known)
 ;! error: `publish` takes a witness value, got a static one: the verifier knows it already
+
+(defcircuit pick [^:secret ^bit c ^:secret ^u8 x]
+  (publish (if c x 146)))
+
+;; run (pick false 5)
+;! error: selecting `if` joins a static integer arm to a u8 one: give the integer its type, `(as u8 ...)`
+
+(defcircuit total [^:secret ^[u8 4] xs]
+  (publish (loop [i 0, acc 0]
+             (if (< i 4)
+               (recur (inc i) (+% acc (xs i)))
+               acc))))
+
+;; run (total [1 2 3 4])
+;! error: loop binding `acc` joins a static integer to u8: give the integer its type, `(as u8 ...)`
+
+(defcircuit flag [^:secret ^bit c ^:secret ^u8 x]
+  (let [r (if c 1 0)]
+    (assert (<= (+% r 255) 255))
+    (publish (+% x r))))
+
+;; run (flag false 5)
+;! error: source computes this integer exactly, and the circuit would compute it as u8: give the integer its type where it starts, `(as u8 ...)`
+;! note: the integer starts here
 ```
 
 Under these rules the rows of a proof, the tables it calls and the constraints that fire depend on

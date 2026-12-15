@@ -15,11 +15,16 @@ product follows the tower, and every element other than zero has an inverse. Thi
 `+` and `-` both give the XOR of their arguments' bits, and every element is its own negative. `*`
 multiplies in the tower, whose base GF(2^8) is the field of AES's bytes and whose every wider field
 is the one below it extended by a root of a quadratic, and `/` multiplies by the inverse. Each field
-holds the ones below it, and `as` moves an element into a wider field.
+holds the ones below it, and `as` moves an element into a wider field. Nothing wraps in a field:
+`+%`, `-%` and `*%` are `+`, `-` and `*`, `xor` and `bit-xor` are `+`, and `inc` and `dec` both add
+the element 1.
 
 ```clojure
 [(+ (as gf8 3) (as gf8 5)) (- (as gf8 3) (as gf8 5))]
 ;=> [(as gf8 0x6) (as gf8 0x6)]
+
+[(xor (as gf8 3) (as gf8 5)) (*% (as gf8 2) (as gf8 2)) (inc (as gf8 3)) (dec (as gf8 3))]
+;=> [(as gf8 0x6) (as gf8 0x4) (as gf8 0x2) (as gf8 0x2)]
 
 (* (as gf8 2) (as gf8 2))
 ;=> (as gf8 0x4)
