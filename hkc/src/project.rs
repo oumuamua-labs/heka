@@ -119,6 +119,7 @@ impl Project {
             packages,
             workspace_members,
             resolve,
+            target_directory,
         } = metadata(manifest)?;
 
         let index: HashMap<&str, usize> = packages
@@ -211,7 +212,7 @@ impl Project {
         let (roots, owners) = found.into_iter().unzip();
 
         let target = match root {
-            Some(root) => Some(target(&packages[root])?),
+            Some(root) => Some(target(&packages[root], &target_directory)?),
             None => None,
         };
 
@@ -557,6 +558,8 @@ pub struct Instance {
 pub struct Target {
     dir: PathBuf,
     out: PathBuf,
+    target_directory: PathBuf,
+    artifacts: PathBuf,
     edition: String,
     instances: Vec<Instance>,
     library: Option<(String, PathBuf)>,
@@ -579,6 +582,18 @@ impl Target {
     /// Returns the directory the emitted Rust goes to.
     pub fn out(&self) -> &Path {
         &self.out
+    }
+
+    /// Returns the target directory cargo resolves for the
+    /// package, a configured `build.target-dir` included.
+    pub fn target_directory(&self) -> &Path {
+        &self.target_directory
+    }
+
+    /// Returns the directory in cargo's target directory that
+    /// takes each instance's staged graph, preimage and certificate.
+    pub fn artifacts(&self) -> &Path {
+        &self.artifacts
     }
 
     /// Returns the instances in manifest order, their names distinct.
@@ -626,6 +641,7 @@ struct Metadata {
     packages: Vec<Package>,
     workspace_members: Vec<String>,
     resolve: Resolve,
+    target_directory: PathBuf,
 }
 
 /// A package of the graph, dev and build dependencies included.
@@ -902,7 +918,7 @@ fn package_root(package: &Package) -> Result<Option<PathBuf>, Diagnostic> {
     }
 }
 
-fn target(package: &Package) -> Result<Target, Diagnostic> {
+fn target(package: &Package, target_directory: &Path) -> Result<Target, Diagnostic> {
     let fail =
         |message: String| Diagnostic::error(None, format!("package `{}`: {message}", package.name));
 
@@ -978,6 +994,8 @@ fn target(package: &Package) -> Result<Target, Diagnostic> {
     Ok(Target {
         dir: dir.to_path_buf(),
         out: dir.join(out),
+        target_directory: target_directory.to_path_buf(),
+        artifacts: target_directory.join("heka").join(&package.name),
         edition: package.edition.clone(),
         instances,
         library,

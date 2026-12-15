@@ -46,6 +46,7 @@ fn accepted(
 fn proves(
     name: &str,
     pinned: &str,
+    exported: &ProgramId,
     natives: &[usize],
     program: &CircuitProgram<F>,
     (instance, witness): &Statement,
@@ -57,12 +58,16 @@ fn proves(
         "{name}: the package hashes with another hasher than heka.lock records"
     );
 
-    let id = id(pinned);
+    assert_eq!(
+        *exported,
+        id(pinned),
+        "{name}: PROGRAM_ID is another id than heka.lock pins"
+    );
 
     assert_eq!(
         program_id::<F, _>(program).unwrap(),
-        id,
-        "{name}: program() gives another id than heka.lock pins"
+        *exported,
+        "{name}: program() gives another id than PROGRAM_ID"
     );
 
     for zero_knowledge in [true, false] {
@@ -80,7 +85,7 @@ fn proves(
 
         let mut transcript = Transcript::<DefaultHasher>::new(LABEL);
         HekateVerifier::<F, DefaultHasher>::verify(
-            &id,
+            exported,
             program,
             claimed,
             &proof,
@@ -276,7 +281,8 @@ pub(super) fn test(
     if let Some((pinned, natives)) = pinned {
         let _ = writeln!(
             text,
-            "proves({name:?}, {pinned:?}, &{natives:?}, &program, &statement, &claimed);"
+            "proves({name:?}, {pinned:?}, &{path}::PROGRAM_ID, &{natives:?}, &program, \
+             &statement, &claimed);"
         );
     }
 

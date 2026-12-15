@@ -12,7 +12,7 @@ use std::process::{self, ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use hkc::diag::Diagnostic;
-use hkc::emit::{self, Change, File};
+use hkc::emit::{self, Change, File, Recheck};
 use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
 use hkc::fmt::format;
@@ -20,6 +20,19 @@ use hkc::project::{Project, Static};
 use hkc::source::SourceMap;
 use hkc::test::{self, Options};
 use tempfile::NamedTempFile;
+
+const TEST_PROFILE: [&str; 10] = [
+    "--config",
+    "profile.hkc-test.inherits = \"release\"",
+    "--config",
+    "profile.hkc-test.overflow-checks = true",
+    "--config",
+    "profile.hkc-test.lto = false",
+    "--config",
+    "profile.hkc-test.codegen-units = 16",
+    "--profile",
+    "hkc-test",
+];
 
 #[derive(Parser)]
 #[command(name = "hkc", version, about)]
@@ -69,7 +82,9 @@ enum Command {
     /// Writes the Rust of each listed instance
     /// and `heka.lock` pinning their ids.
     Build {
-        /// Writes nothing and fails when any file would change.
+        /// Writes nothing into the package or its artifacts,
+        /// reruns heka-check on every instance, records each
+        /// acceptance, and fails when any file would change.
         #[arg(long)]
         check: bool,
 
@@ -92,7 +107,8 @@ enum Command {
     },
 
     /// Runs each listed instance through the evaluator, its compiled
-    /// witness and preflight, then proves, scribbles and forges it.
+    /// witness, preflight and, given `--stage-run`, the Lean run of
+    /// its staged graph, then proves, scribbles and forges it.
     Test {
         /// Instance to test, every listed one when none is named.
         #[arg(long, value_name = "NAME")]
@@ -105,6 +121,11 @@ enum Command {
         /// Seed each instance's drawn vectors mix with its name.
         #[arg(long, default_value_t = 0)]
         seed: u64,
+
+        /// `stage-run`, the Lean run of the staged graph, which
+        /// must accept and publish as the evaluator on every vector.
+        #[arg(long, value_name = "PATH")]
+        stage_run: Option<PathBuf>,
 
         /// Cargo manifest of package whose instances are tested.
         #[arg(long, default_value = "Cargo.toml")]
@@ -159,12 +180,14 @@ fn main() -> ExitCode {
             instance,
             vectors,
             seed,
+            stage_run,
             manifest_path,
         } => test(
             &Options {
                 instances: instance,
                 vectors,
                 seed,
+                stage_run,
             },
             &manifest_path,
         ),
@@ -230,13 +253,13 @@ fn format_file(path: &Path, check: bool) -> Result<bool, String> {
     }
 
     if !check {
-        write(path, &text).map_err(|error| format!("error: {name}: {error}\n"))?;
+        write(path, text.as_bytes()).map_err(|error| format!("error: {name}: {error}\n"))?;
     }
 
     Ok(true)
 }
 
-fn write(path: &Path, text: &str) -> io::Result<()> {
+fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let target = match fs::canonicalize(path) {
         Ok(target) => target,
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
@@ -260,7 +283,7 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
 
     let mut temp = temporary(directory)?;
 
-    temp.write_all(text.as_bytes())?;
+    temp.write_all(bytes)?;
 
     if let Some(permissions) = kept {
         temp.as_file().set_permissions(permissions)?;
@@ -452,17 +475,28 @@ fn pass_text(
 }
 
 fn build(check: bool, repin: &[String], manifest: &Path) -> ExitCode {
+    let recheck = match check {
+        true => Recheck::Every,
+        false => Recheck::Unaccepted,
+    };
+
     let changes = Project::discover(manifest)
         .map_err(|diagnostic| diagnostic.display(&SourceMap::default()).to_string())
-        .and_then(|project| emit::changes(&project, repin));
+        .and_then(|project| emit::plan(&project, repin))
+        .and_then(|plan| plan.gate(recheck));
 
-    let changes = match changes {
-        Ok(changes) => changes,
+    let (changes, artifacts) = match changes {
+        Ok(gated) => gated,
         Err(message) => {
             eprint!("{message}");
             return ExitCode::FAILURE;
         }
     };
+
+    if !check && let Err(message) = artifacts.write() {
+        eprint!("{message}");
+        return ExitCode::FAILURE;
+    }
 
     let mut stdout = io::stdout().lock();
     let mut failed = false;
@@ -480,7 +514,7 @@ fn build(check: bool, repin: &[String], manifest: &Path) -> ExitCode {
         }
 
         let made = match change {
-            Change::Write(File { path, text }) => write(path, text),
+            Change::Write(File { path, bytes }) => write(path, bytes),
             Change::Remove(path) if path.is_dir() => fs::remove_dir(path),
             Change::Remove(path) => fs::remove_file(path),
         };
@@ -510,9 +544,13 @@ fn test(options: &Options, manifest: &Path) -> ExitCode {
         }
     };
 
-    let current = fs::read_to_string(&harness.path).is_ok_and(|text| text == harness.text);
+    if options.stage_run.is_none() {
+        eprintln!("note: without `--stage-run`, hkc test skips the Lean run of the staged graph");
+    }
 
-    if !current && let Err(error) = write(&harness.path, &harness.text) {
+    let current = fs::read(&harness.path).is_ok_and(|bytes| bytes == harness.bytes);
+
+    if !current && let Err(error) = write(&harness.path, &harness.bytes) {
         eprintln!("error: {}: {error}", harness.path.display());
         return ExitCode::FAILURE;
     }
@@ -521,6 +559,7 @@ fn test(options: &Options, manifest: &Path) -> ExitCode {
 
     let ran = process::Command::new(cargo)
         .arg("test")
+        .args(TEST_PROFILE)
         .arg("--manifest-path")
         .arg(manifest)
         .args(["--test", "heka", "--", "--test-threads=1", "--nocapture"])

@@ -2,10 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const LOOSE: &str = "(defn f [x]\n(g x))\n";
@@ -152,7 +155,7 @@ fn harnessed(manifest: &str, files: &[(&str, &str)]) -> TempDir {
 
     let mut manifest = format!("{}\n[dev-dependencies]\n", runtime(manifest));
     for name in HARNESS {
-        stub(&dir, name, "0.39.0");
+        stub(&dir, name, "0.0.0");
 
         let _ = writeln!(manifest, "{name} = {{ path = \"stubs/{name}\" }}");
     }
@@ -190,12 +193,103 @@ fn hkc(dir: &TempDir, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hkc"))
         .args(args)
         .current_dir(dir.path())
+        .env("HOME", dir.path().join("home"))
+        .env("HEKA_CHECK", checker())
         .output()
         .unwrap()
 }
 
+fn checker() -> PathBuf {
+    env::var_os("HEKA_CHECK")
+        .map(PathBuf::from)
+        .expect("hkc's tests name the local heka-check build in HEKA_CHECK")
+}
+
+fn hkc_with_checker(dir: &TempDir, args: &[&str], checker: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hkc"))
+        .args(args)
+        .current_dir(dir.path())
+        .env("HOME", dir.path().join("home"))
+        .env("HEKA_CHECK", checker)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn downloading(dir: &TempDir, source: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shims = dir.path().join("shims");
+    let calls = dir.path().join("curl-calls");
+    let curl = shims.join("curl");
+
+    fs::create_dir(&shims).unwrap();
+    fs::write(
+        &curl,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\n\
+             while [ $# -gt 0 ]; do\n  [ \"$1\" = --output ] && out=\"$2\"\n  shift\ndone\n\
+             cp '{}' \"$out\"\n",
+            calls.display(),
+            source.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        shims.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+
+    (path, calls)
+}
+
+#[cfg(unix)]
+fn hkc_downloading(dir: &TempDir, args: &[&str], path: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hkc"))
+        .args(args)
+        .current_dir(dir.path())
+        .env("HOME", dir.path().join("home"))
+        .env_remove("HEKA_CHECK")
+        .env("PATH", path)
+        .output()
+        .unwrap()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn contents(dir: &TempDir, name: &str) -> String {
     fs::read_to_string(dir.path().join(name)).unwrap()
+}
+
+fn artifacts(dir: &TempDir) -> PathBuf {
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let target = metadata["target_directory"].as_str().unwrap();
+    let package = metadata["packages"][0]["name"].as_str().unwrap();
+
+    Path::new(target).join("heka").join(package)
+}
+
+fn artifact(dir: &TempDir, name: &str) -> Vec<u8> {
+    fs::read(artifacts(dir).join(name)).unwrap()
 }
 
 fn stdout(output: &Output) -> &str {
@@ -347,9 +441,11 @@ fn ir_prints_staged_fib_as_heka_data() {
 
     assert!(output.status.success(), "{}", stderr(&output));
 
-    let (files, records) = stdout(&output).split_once('\n').unwrap();
+    let (version, rest) = stdout(&output).split_once('\n').unwrap();
+    let (files, records) = rest.split_once('\n').unwrap();
 
-    assert!(files.ends_with("/hk/app/fib.hk\"]]"), "{files}");
+    assert_eq!(version, "[:version 1]");
+    assert_eq!(files, "[:files [\"app/fib.hk\"]]");
     assert_eq!(records, FIB_RECORDS);
 }
 
@@ -476,6 +572,326 @@ fn build_check_flags_stale_lock() {
 }
 
 #[test]
+fn build_writes_preimage_lock_pins() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let preimage = artifact(&dir, "fib_10.preimage");
+    let pinned = format!("program-id = \"{}\"", blake3::hash(&preimage).to_hex());
+
+    assert!(preimage.starts_with(b"hekate-program-id-v2"));
+    assert!(
+        contents(&dir, "heka.lock").contains(&pinned),
+        "{}",
+        contents(&dir, "heka.lock")
+    );
+    assert!(artifact(&dir, "fib_10.stage").starts_with(b"[:version 1]\n"));
+    assert!(!dir.path().join("src/heka/fib_10.stage").exists());
+}
+
+#[test]
+fn build_exports_pinned_program_id() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let module = contents(&dir, "src/heka/fib_10.rs");
+    let Some((_, exported)) =
+        module.split_once("pub const PROGRAM_ID: hekate_program::digest::ProgramId = [")
+    else {
+        panic!("fib_10.rs exports no PROGRAM_ID:\n{module}");
+    };
+
+    let bytes: Vec<u8> = exported
+        .split(']')
+        .next()
+        .unwrap()
+        .split(',')
+        .map(str::trim)
+        .filter(|byte| !byte.is_empty())
+        .map(|byte| u8::from_str_radix(byte.trim_start_matches("0x"), 16).unwrap())
+        .collect();
+
+    assert_eq!(
+        bytes,
+        blake3::hash(&artifact(&dir, "fib_10.preimage")).as_bytes()
+    );
+}
+
+#[test]
+fn build_lock_records_acceptance() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let recorded = format!(
+        "stage = \"{}\"\ncertificate = \"{}\"\nstatement = \"{}\"\nchecker = \"{}\"\n",
+        sha256(&artifact(&dir, "fib_10.stage")),
+        sha256(&artifact(&dir, "fib_10.certificate")),
+        sha256(include_bytes!("../../formal/fingerprints.txt")),
+        sha256(include_bytes!("../checker.txt"))
+    );
+
+    assert!(
+        contents(&dir, "heka.lock").contains(&recorded),
+        "{}",
+        contents(&dir, "heka.lock")
+    );
+}
+
+#[test]
+fn build_refuses_missing_checker() {
+    let dir = fib_project(INSTANCES);
+    let refused = hkc_with_checker(&dir, &["build"], &dir.path().join("absent"));
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("cannot read heka-check at"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!dir.path().join("heka.lock").exists());
+    assert!(!dir.path().join("src/heka").exists());
+}
+
+#[test]
+fn build_refuses_unpinned_checker() {
+    let dir = fib_project(INSTANCES);
+    let impostor = Path::new(env!("CARGO_BIN_EXE_hkc"));
+    let refused = hkc_with_checker(&dir, &["build"], impostor);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains(&format!("{}, which hashes to ", impostor.display())),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!dir.path().join("heka.lock").exists());
+    assert!(!dir.path().join("src/heka").exists());
+}
+
+#[test]
+fn build_skips_checker_on_instances_this_machine_accepted() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let absent = dir.path().join("absent");
+    let rebuilt = hkc_with_checker(&dir, &["build"], &absent);
+
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+
+    fs::remove_dir_all(dir.path().join("home")).unwrap();
+
+    let refused = hkc_with_checker(&dir, &["build"], &absent);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("cannot read heka-check at"),
+        "{}",
+        stderr(&refused)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn build_runs_checker_it_hashed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fib_project(INSTANCES);
+
+    fs::copy(checker(), dir.path().join("heka-check")).unwrap();
+
+    let decoys = dir.path().join("decoys");
+    let ran = dir.path().join("decoy-ran");
+    let decoy = decoys.join("heka-check");
+
+    fs::create_dir(&decoys).unwrap();
+    fs::write(&decoy, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        decoys.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+    let built = Command::new(env!("CARGO_BIN_EXE_hkc"))
+        .args(["build"])
+        .current_dir(dir.path())
+        .env("HOME", dir.path().join("home"))
+        .env("HEKA_CHECK", "heka-check")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(
+        !ran.exists(),
+        "hkc ran the heka-check on PATH, not the file it hashed"
+    );
+}
+
+#[test]
+fn build_holds_named_checker_to_pin_beside_kept_build() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let kept = dir.path().join("home/.cache/hkc").join(format!(
+        "heka-check-{}",
+        sha256(&fs::read(checker()).unwrap())
+    ));
+
+    assert_eq!(fs::read(&kept).unwrap(), fs::read(checker()).unwrap());
+
+    let impostor = Path::new(env!("CARGO_BIN_EXE_hkc"));
+    let refused = hkc_with_checker(&dir, &["build", "--check"], impostor);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains(&format!("{}, which hashes to ", impostor.display())),
+        "{}",
+        stderr(&refused)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn build_refuses_download_hashing_off_pin() {
+    let dir = fib_project(INSTANCES);
+    let forged = dir.path().join("forged");
+
+    fs::write(&forged, b"no heka-check").unwrap();
+
+    let (path, _) = downloading(&dir, &forged);
+    let refused = hkc_downloading(&dir, &["build"], &path);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("hashes to ") && stderr(&refused).contains("and hkc pins "),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        fs::read_dir(dir.path().join("home/.cache/hkc"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!dir.path().join("heka.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn build_downloads_pinned_checker_once() {
+    let dir = fib_project(INSTANCES);
+    let (path, calls) = downloading(&dir, &checker());
+    let built = hkc_downloading(&dir, &["build"], &path);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let rechecked = hkc_downloading(&dir, &["build", "--check"], &path);
+
+    assert!(rechecked.status.success(), "{}", stderr(&rechecked));
+    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn build_replaces_link_at_artifact_without_following_it() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let victim = dir.path().join("victim");
+    let stage = artifacts(&dir).join("fib_10.stage");
+
+    fs::write(&victim, "kept\n").unwrap();
+    fs::remove_file(&stage).unwrap();
+    std::os::unix::fs::symlink(&victim, &stage).unwrap();
+
+    let rebuilt = hkc(&dir, &["build"]);
+
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "kept\n");
+    assert!(fs::symlink_metadata(&stage).unwrap().is_file());
+    assert!(fs::read(&stage).unwrap().starts_with(b"[:version 1]\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn build_refuses_link_toward_artifacts() {
+    let dir = fib_project(INSTANCES);
+    let outside = dir.path().join("outside");
+    let artifacts = artifacts(&dir);
+
+    fs::create_dir(&outside).unwrap();
+    fs::create_dir_all(artifacts.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &artifacts).unwrap();
+
+    let refused = hkc(&dir, &["build"]);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("is a link or a file"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!dir.path().join("heka.lock").exists());
+}
+
+#[test]
+fn build_check_reruns_checker_on_every_entry() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let rechecked = hkc_with_checker(&dir, &["build", "--check"], &dir.path().join("absent"));
+
+    assert!(!rechecked.status.success());
+    assert!(
+        stderr(&rechecked).contains("cannot read heka-check at"),
+        "{}",
+        stderr(&rechecked)
+    );
+    assert_eq!(stdout(&rechecked), "");
+}
+
+#[test]
+fn build_writes_fib_certificate() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert_eq!(
+        String::from_utf8(artifact(&dir, "fib_10.certificate")).unwrap(),
+        "[:version 1]\n\
+         [:table 0 0 [0 0 0 0 0] 11 1 16]\n\
+         [:loop 0 0 1 11]\n\
+         [:rows [0 0 0]]\n\
+         [:face 0 96 0 32]\n\
+         [:face 1 97 32 32]\n\
+         [:need 2 :word]\n\
+         [:cells 2 nil 64 31]\n\
+         [:gate 0 98]\n\
+         [:tail 95 1]\n\
+         [:roots :entry (node 2) :always 31]\n\
+         [:roots :tail (tail 0) :always 1]\n\
+         [:roots :transition (step 0 0) (bit 0) 1]\n\
+         [:roots :transition (step 1 0) (bit 0) 1]\n"
+    );
+}
+
+#[test]
 fn build_names_failing_instance() {
     let dir = fib_project(
         "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
@@ -529,6 +945,10 @@ fn build_removes_dropped_instance() {
     assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
     assert!(!heka.join("fib_11.rs").exists());
     assert!(heka.join("notes.rs").is_file());
+    assert!(!artifacts(&dir).join("fib_11.stage").exists());
+    assert!(!artifacts(&dir).join("fib_11.preimage").exists());
+    assert!(!artifacts(&dir).join("fib_11.certificate").exists());
+    assert!(artifacts(&dir).join("fib_10.stage").is_file());
     assert_eq!(stdout(&hkc(&dir, &["build", "--check"])), "");
 }
 
@@ -1083,9 +1503,11 @@ fn ir_reads_instance() {
 
     assert!(output.status.success(), "{}", stderr(&output));
 
-    let (files, records) = stdout(&output).split_once('\n').unwrap();
+    let (version, rest) = stdout(&output).split_once('\n').unwrap();
+    let (files, records) = rest.split_once('\n').unwrap();
 
-    assert!(files.ends_with("/hk/app/fib.hk\"]]"), "{files}");
+    assert_eq!(version, "[:version 1]");
+    assert_eq!(files, "[:files [\"app/fib.hk\"]]");
     assert_eq!(records, FIB_RECORDS);
 
     let unknown = hkc(&dir, &["ir", "--pass", "stage", "--instance", "fib_11"]);
