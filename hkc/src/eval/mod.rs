@@ -70,6 +70,9 @@ pub struct Run {
 
     /// The values `publish` recorded, in order.
     pub published: Vec<Value>,
+
+    /// The values each `hint` took, in the order the run reached them.
+    pub hinted: Vec<Value>,
 }
 
 /// Why a circuit run stopped short.
@@ -77,7 +80,11 @@ pub struct Run {
 pub enum RunError {
     /// An `assert` or `assert=` failed, checked word arithmetic overflowed
     /// or a divisor was zero: the statement is false on these inputs.
-    Assertion(Diagnostic),
+    /// `hinted` holds the values each `hint` took before it stopped.
+    Assertion {
+        diagnostic: Diagnostic,
+        hinted: Vec<Value>,
+    },
 
     /// The program could not run: a type error, a bound or a limit.
     Error(Diagnostic),
@@ -308,6 +315,7 @@ pub struct Interpreter {
     meter: Meter,
     gensyms: u64,
     published: Option<Vec<Value>>,
+    hinted: Vec<Value>,
     trace: Vec<Span>,
     detail: Vec<String>,
     notes: Vec<(Span, String)>,
@@ -347,6 +355,7 @@ impl Interpreter {
             meter: Meter::new(&limits),
             gensyms: 0,
             published: None,
+            hinted: Vec::new(),
             trace: Vec::new(),
             detail: Vec::new(),
             notes: Vec::new(),
@@ -417,17 +426,23 @@ impl Interpreter {
 
         self.published = Some(Vec::new());
 
+        self.hinted.clear();
         self.trace.clear();
         self.detail.clear();
         self.notes.clear();
 
         let result = machine::run(self, name, statics, inputs);
         let published = self.published.take().unwrap_or_default();
+        let hinted = mem::take(&mut self.hinted);
 
         self.current = self.user;
 
         match result {
-            Ok(value) => Ok(Run { value, published }),
+            Ok(value) => Ok(Run {
+                value,
+                published,
+                hinted,
+            }),
             Err(error)
                 if matches!(
                     error.fault,
@@ -437,7 +452,10 @@ impl Interpreter {
                         | Fault::DivideByZero
                 ) =>
             {
-                Err(RunError::Assertion(fault::diagnostic(self, error)))
+                Err(RunError::Assertion {
+                    diagnostic: fault::diagnostic(self, error),
+                    hinted,
+                })
             }
             Err(error) => Err(RunError::Error(fault::diagnostic(self, error))),
         }

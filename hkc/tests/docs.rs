@@ -211,11 +211,11 @@ impl Page {
         ) {
             (Ok(run), true) => self.published(item, &run.published),
             (Ok(_), false) => {}
-            (Err(RunError::Assertion(diagnostic) | RunError::Error(diagnostic)), false) => {
+            (Err(RunError::Assertion { diagnostic, .. } | RunError::Error(diagnostic)), false) => {
                 let shown = diagnostic.display(&self.sources).to_string();
                 return self.refused(item, &shown);
             }
-            (Err(RunError::Assertion(diagnostic) | RunError::Error(diagnostic)), true) => {
+            (Err(RunError::Assertion { diagnostic, .. } | RunError::Error(diagnostic)), true) => {
                 self.fail(item.line, diagnostic.display(&self.sources))
             }
         }

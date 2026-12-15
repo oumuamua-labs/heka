@@ -741,7 +741,7 @@ fn failed_assertion_ends_run_as_false_statement() {
     assert_eq!(run.published.len(), 1);
     assert!(matches!(
         session.interp.run("check", &[], &[four]),
-        Err(RunError::Assertion(_))
+        Err(RunError::Assertion { .. })
     ));
     assert!(matches!(
         session.interp.run("check", &[], &[text]),
@@ -1355,7 +1355,7 @@ fn checked_word_arithmetic_rejects_overflow() {
 
     assert!(matches!(
         session.interp.run("bump", &[], &[top]),
-        Err(RunError::Assertion(_))
+        Err(RunError::Assertion { .. })
     ));
 }
 
@@ -1579,7 +1579,7 @@ fn zero_divisor_ends_run_as_false_statement() {
 
     assert!(matches!(
         session.interp.run("c", &[], &[zero]),
-        Err(RunError::Assertion(_))
+        Err(RunError::Assertion { .. })
     ));
 }
 

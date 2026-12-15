@@ -61,6 +61,49 @@ impl Value {
         }
     }
 
+    /// Appends the value's leaves in slot order:
+    /// the items of a list or a vector and the
+    /// fields of a record in turn, any other whole.
+    pub(crate) fn leaves<'v>(&'v self, out: &mut Vec<&'v Value>) {
+        match &self.0 {
+            Repr::Vector(seq) | Repr::List(seq) => {
+                for item in seq.items() {
+                    item.leaves(out);
+                }
+            }
+            Repr::Record(record) => {
+                for field in record.fields() {
+                    field.leaves(out);
+                }
+            }
+            _ => out.push(self),
+        }
+    }
+
+    /// Appends the value's numbers in the order a check makes hints
+    /// of them: list and vector items, record fields and map values.
+    pub(crate) fn numbers<'v>(&'v self, out: &mut Vec<&'v Value>) {
+        match &self.0 {
+            Repr::Int(_) | Repr::Word(_) | Repr::Field(_) | Repr::Term(_) => out.push(self),
+            Repr::Vector(seq) | Repr::List(seq) => {
+                for item in seq.items() {
+                    item.numbers(out);
+                }
+            }
+            Repr::Record(record) => {
+                for field in record.fields() {
+                    field.numbers(out);
+                }
+            }
+            Repr::Map(map) => {
+                for (_, entry) in map.entries() {
+                    entry.numbers(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn bit(on: bool) -> Self {
         Self(Repr::Word(Word::new(1, u64::from(on))))
     }

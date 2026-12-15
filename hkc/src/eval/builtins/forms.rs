@@ -140,7 +140,11 @@ impl Expanding {
 pub(super) fn hint(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
     match interp.check.is_some() {
         true => check::ops::hint(interp, &args[0], span),
-        false => Ok(args[0].clone()),
+        false => {
+            interp.hinted.push(args[0].clone());
+
+            Ok(args[0].clone())
+        }
     }
 }
 
@@ -269,7 +273,7 @@ fn macroexpand(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<S
 }
 
 fn assert(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
-    check::exposed(interp, "assert")?;
+    check::exposed(interp, Fault::UnderWitness("assert"))?;
 
     let message = match args.get(1) {
         None => None,
@@ -302,7 +306,7 @@ fn assert(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value>
 }
 
 fn assert_equal(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value> {
-    check::exposed(interp, "assert=")?;
+    check::exposed(interp, Fault::UnderWitness("assert="))?;
 
     let same = equal(interp, &args[0], &args[1], span)?;
 
