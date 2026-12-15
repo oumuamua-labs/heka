@@ -25,7 +25,7 @@ jobs:
 
       - name: License headers
         run: |
-          bad=$(git ls-files '*.rs' '*.hk' \
+          bad=$(git ls-files '*.rs' '*.hk' '*.lean' \
             | while read -r f; do
                 head -10 "$f" | grep -q 'SPDX-License-Identifier: MIT OR Apache-2.0' \
                   && head -10 "$f" | grep -q 'SPDX-FileCopyrightText' || echo "$f"
@@ -54,9 +54,115 @@ jobs:
       - run: cargo audit
       - run: cargo deny --locked check
 
+  checker:
+    name: Build heka-check and stage-run
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: heka/formal
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: heka
+      - uses: actions/checkout@v5
+        with:
+          repository: oumuamua-labs/hekate
+          ref: v0.40.0
+          path: hekate
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.4.0/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Fetch Mathlib's build
+        run: lake exe cache get
+      - name: Build heka-check and stage-run
+        run: lake build heka-check stage-run
+      - name: Pack both
+        run: tar -cf "$RUNNER_TEMP/lean.tar" -C heka/.lake/build/bin heka-check stage-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lean
+          path: ${{ runner.temp }}/lean.tar
+          if-no-files-found: error
+
+  gate:
+    name: The formal gate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: heka
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: heka
+      - uses: actions/checkout@v5
+        with:
+          repository: oumuamua-labs/hekate
+          ref: v0.40.0
+          path: hekate
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            heka
+            heka/hkc/tests/programs
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.4.0/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Fetch Mathlib's build
+        working-directory: heka/formal
+        run: lake exe cache get
+      - name: Build heka-check
+        working-directory: heka/formal
+        run: lake build heka-check
+      - name: Fetch heka's crates
+        run: cargo fetch --locked
+      - name: Install hkc
+        run: cargo install --locked --path hkc
+      - name: Build the suite the gate runs on
+        run: |
+          cargo generate-lockfile --manifest-path hkc/tests/programs/Cargo.toml
+          HEKA_CHECK="$PWD/formal/heka/.lake/build/bin/heka-check" \
+            hkc build --manifest-path hkc/tests/programs/Cargo.toml
+          git diff --exit-code hkc/tests/programs/heka.lock
+      - name: Run the gate
+        working-directory: heka/formal
+        run: bash check.sh
+
+  reproduce-macos:
+    name: Reproduce heka-check's macOS pin
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: heka/formal
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: heka
+      - uses: actions/checkout@v5
+        with:
+          repository: oumuamua-labs/hekate
+          ref: v0.40.0
+          path: hekate
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.4.0/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Fetch Mathlib's build
+        run: lake exe cache get
+      - name: Build heka-check twice and hold it to its pin
+        run: bash tools/reproducible.sh
+
   test:
     name: Clippy + nextest
     runs-on: ubuntu-24.04-arm
+    needs: checker
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -72,6 +178,14 @@ jobs:
         run: cargo clippy --workspace --all-features --locked -- -D warnings
       - name: Clippy on the fuzz targets
         run: cargo clippy --manifest-path hkc/fuzz/Cargo.toml --all-targets --locked -- -D warnings
+      - uses: actions/download-artifact@v4
+        with:
+          name: lean
+          path: ${{ runner.temp }}
+      - name: Unpack heka-check
+        run: |
+          tar -xf "$RUNNER_TEMP/lean.tar" -C "$RUNNER_TEMP" heka-check
+          echo "HEKA_CHECK=$RUNNER_TEMP/heka-check" >> "$GITHUB_ENV"
       - name: Nextest
         run: cargo nextest run --workspace --locked --cargo-profile quick
       - name: Heka layout
@@ -80,24 +194,44 @@ jobs:
   suite:
     name: hkc test over the program suite
     runs-on: ubuntu-24.04-arm
+    needs: checker
+    defaults:
+      run:
+        working-directory: heka
     steps:
       - uses: actions/checkout@v5
+        with:
+          path: heka
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            .
-            hkc/tests/programs
+            heka
+            heka/hkc/tests/programs
+      - uses: actions/download-artifact@v4
+        with:
+          name: lean
+          path: ${{ runner.temp }}
+      - name: Unpack heka-check and stage-run
+        run: |
+          tar -xf "$RUNNER_TEMP/lean.tar" -C "$RUNNER_TEMP"
+          echo "HEKA_CHECK=$RUNNER_TEMP/heka-check" >> "$GITHUB_ENV"
       - name: Install hkc
         run: cargo install --locked --path hkc
       - name: Lock the suite
         run: cargo generate-lockfile --manifest-path hkc/tests/programs/Cargo.toml
       - name: Build the suite
         run: hkc build --manifest-path hkc/tests/programs/Cargo.toml
+      - name: Check the suite's build
+        run: |
+          git diff --exit-code hkc/tests/programs/heka.lock
+          hkc build --check --manifest-path hkc/tests/programs/Cargo.toml
       - name: Test the suite
-        run: hkc test --manifest-path hkc/tests/programs/Cargo.toml
+        run: >-
+          hkc test --manifest-path hkc/tests/programs/Cargo.toml
+          --stage-run "$RUNNER_TEMP/stage-run"
 
   msrv:
     name: Check on the minimum Rust version
@@ -108,8 +242,9 @@ jobs:
       - run: cargo check --workspace --all-features --locked
 
   fuzz:
-    name: Fuzz the reader, the formatter and the evaluator
+    name: Fuzz the reader, the formatter, the evaluator and the fourth way
     runs-on: ubuntu-24.04-arm
+    needs: checker
     env:
       RUSTFLAGS: ""
     steps:
@@ -118,6 +253,14 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
+      - uses: actions/download-artifact@v4
+        with:
+          name: lean
+          path: ${{ runner.temp }}
+      - name: Unpack stage-run
+        run: |
+          tar -xf "$RUNNER_TEMP/lean.tar" -C "$RUNNER_TEMP" stage-run
+          echo "HEKA_STAGE_RUN=$RUNNER_TEMP/stage-run" >> "$GITHUB_ENV"
       - name: Fuzz the reader
         working-directory: hkc
         run: cargo fuzz run reader -- -runs=200000
@@ -127,3 +270,6 @@ jobs:
       - name: Fuzz the evaluator
         working-directory: hkc
         run: cargo fuzz run eval -- -runs=200000
+      - name: Fuzz the fourth way
+        working-directory: hkc
+        run: cargo fuzz run fourth -- -max_total_time=300
