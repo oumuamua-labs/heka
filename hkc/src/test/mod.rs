@@ -5,8 +5,9 @@
 mod harness;
 
 use std::fs;
-use std::io;
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use heka_rt::field::Tower;
 
@@ -39,13 +40,19 @@ pub struct Options {
 
     /// Seed each instance's drawn vectors mix with its name.
     pub seed: u64,
+
+    /// `stage-run`, the Lean run of the staged graph, which must
+    /// accept and publish as the evaluator on every vector.
+    pub stage_run: Option<PathBuf>,
 }
 
-/// Vector of one instance, its inputs as their types, and the
-/// values `run` published, none where the evaluator refuses it.
-struct Case {
+/// Vector of one instance, its inputs as their types, the values
+/// its hints took, and the values `run` published, none where the
+/// evaluator refuses it.
+pub struct Case {
     data: String,
     inputs: Vec<Value>,
+    hinted: Vec<Value>,
     published: Option<Vec<Value>>,
 }
 
@@ -53,8 +60,9 @@ struct Case {
 /// the instances `options` picks, every vector run by the evaluator.
 ///
 /// # Errors
-/// Package or harness file `hkc test` refuses, instance failing to
-/// compile, or vector the evaluator cannot run or refuses on every one.
+/// Package or harness file `hkc test` refuses, instance failing
+/// to compile, vector the evaluator cannot run, evaluator
+/// refusing every vector, or `stage-run` departing from it.
 pub fn harness(project: &Project, options: &Options) -> Result<File, String> {
     let Some(target) = project.target() else {
         return Err(String::from(
@@ -64,14 +72,17 @@ pub fn harness(project: &Project, options: &Options) -> Result<File, String> {
 
     let manifest = target.dir().join("Cargo.toml");
 
-    let changed = emit::changes(project, &[])?;
-    if !changed.is_empty() {
+    let plan = emit::plan(project, &[])?;
+
+    let mut pending = plan.pending().peekable();
+
+    if pending.peek().is_some() {
         let mut message = String::from(
             "error: `hkc build` would change these files, and `hkc test` tests them as written:\n",
         );
 
-        for change in &changed {
-            message.push_str(&format!("  {}\n", change.path().display()));
+        for path in pending {
+            message.push_str(&format!("  {}\n", path.display()));
         }
 
         return Err(message);
@@ -155,7 +166,155 @@ pub fn harness(project: &Project, options: &Options) -> Result<File, String> {
         }
     }
 
-    Ok(File { path, text })
+    Ok(File {
+        path,
+        bytes: text.into_bytes(),
+    })
+}
+
+/// Runs `vector`, one Heka source string per non-static
+/// parameter of `circuit`, through the evaluator.
+///
+/// # Errors
+/// Vector that does not load, does not fit the
+/// parameters, or that the evaluator cannot run.
+pub fn case(
+    interp: &mut Interpreter,
+    sources: &mut SourceMap,
+    assembly: &Assembly,
+    circuit: &str,
+    statics: &[Value],
+    at: usize,
+    vector: &[String],
+) -> Result<Case, String> {
+    let quoted: Vec<String> = vector.iter().map(|text| emit::quoted(text)).collect();
+    let data = format!("[{}]", quoted.join(", "));
+
+    let mut values = Vec::with_capacity(vector.len());
+    for (index, text) in vector.iter().enumerate() {
+        let name = format!("vector {at}, input {index}");
+        let value = sources
+            .load(&name, text.as_bytes().to_vec())
+            .and_then(|file| interp.load(sources, file))
+            .map_err(|error| format!("{}note: in vector {data}\n", error.display(sources)))?;
+
+        values.push(value);
+    }
+
+    let inputs = assembly
+        .coerce(interp, &values)
+        .map_err(|error| format!("{}note: in vector {data}\n", error.display(sources)))?;
+
+    let (published, hinted) = match interp.run(circuit, statics, &inputs) {
+        Ok(run) => (Some(run.published), run.hinted),
+        Err(RunError::Assertion { hinted, .. }) => (None, hinted),
+        Err(RunError::Error(error)) => {
+            return Err(format!(
+                "{}note: the evaluator cannot run vector {data}\n",
+                error.display(sources)
+            ));
+        }
+    };
+
+    Ok(Case {
+        data,
+        inputs,
+        hinted,
+        published,
+    })
+}
+
+/// Runs each vector through `stage-run` on the staged graph
+/// and holds every outcome to the evaluator's, byte for byte.
+///
+/// # Errors
+/// `stage-run` fails, refuses its input, or disagrees.
+pub fn fourth_way(
+    interp: &Interpreter,
+    sources: &SourceMap,
+    assembly: &Assembly,
+    cases: &[Case],
+    lean: &Path,
+) -> Result<(), String> {
+    let shown = |diagnostic: Diagnostic| diagnostic.display(sources).to_string();
+
+    let mut input = assembly.staged().render(interp, sources).map_err(shown)?;
+    input.push('\n');
+
+    let mut expected = String::new();
+    let mut leaves = Vec::new();
+
+    for case in cases {
+        print_leaves(interp, &case.inputs, Value::leaves, &mut leaves, &mut input)
+            .map_err(shown)?;
+
+        input.push(' ');
+
+        print_leaves(
+            interp,
+            &case.hinted,
+            Value::numbers,
+            &mut leaves,
+            &mut input,
+        )
+        .map_err(shown)?;
+
+        input.push('\n');
+
+        let Some(published) = &case.published else {
+            expected.push_str("[:refuse]\n");
+            continue;
+        };
+
+        let publics = assembly.public_inputs(&case.inputs).ok_or_else(|| {
+            format!(
+                "error: vector {} holds other than one value per parameter\n",
+                case.data
+            )
+        })?;
+
+        expected.push_str("[:accept ");
+        print_leaves(
+            interp,
+            publics.chain(published),
+            Value::numbers,
+            &mut leaves,
+            &mut expected,
+        )
+        .map_err(shown)?;
+        expected.push_str("]\n");
+    }
+
+    let printed = run_lean(lean, &input)?;
+
+    let mut outcomes = printed.lines();
+    for (case, expected) in cases.iter().zip(expected.lines()) {
+        match outcomes.next() {
+            Some(got) if got == expected => {}
+            Some(got) => {
+                return Err(format!(
+                    "error: on vector {} the Lean run of the staged graph gives\n  {got}\n\
+                     where the evaluator gives\n  {expected}\n",
+                    case.data
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "error: {} stops before vector {}\n",
+                    lean.display(),
+                    case.data
+                ));
+            }
+        }
+    }
+
+    match outcomes.next() {
+        Some(extra) => Err(format!(
+            "error: {} gives an outcome past the last vector: {extra}\n",
+            lean.display()
+        )),
+        None => Ok(()),
+    }
 }
 
 fn module(target: &Target, manifest: &Path) -> Result<String, String> {
@@ -271,7 +430,7 @@ fn instance_tests(
             &mut interp,
             &mut sources,
             &assembly,
-            instance,
+            &instance.circuit,
             &statics,
             at,
             vector,
@@ -285,6 +444,10 @@ fn instance_tests(
              give the instance `vectors` it accepts\n",
         ));
     };
+
+    if let Some(lean) = &options.stage_run {
+        fourth_way(&interp, &sources, &assembly, &cases, lean)?;
+    }
 
     let rust = assembly
         .rust(&interp)
@@ -314,49 +477,63 @@ fn instance_tests(
     Ok(tests)
 }
 
-fn case(
-    interp: &mut Interpreter,
-    sources: &mut SourceMap,
-    assembly: &Assembly,
-    instance: &Instance,
-    statics: &[Value],
-    at: usize,
-    vector: &[String],
-) -> Result<Case, String> {
-    let quoted: Vec<String> = vector.iter().map(|text| emit::quoted(text)).collect();
-    let data = format!("[{}]", quoted.join(", "));
+fn print_leaves<'v>(
+    interp: &Interpreter,
+    values: impl IntoIterator<Item = &'v Value>,
+    walk: fn(&'v Value, &mut Vec<&'v Value>),
+    leaves: &mut Vec<&'v Value>,
+    out: &mut String,
+) -> Result<(), Diagnostic> {
+    leaves.clear();
 
-    let mut values = Vec::with_capacity(vector.len());
-    for (index, text) in vector.iter().enumerate() {
-        let name = format!("vector {at}, input {index}");
-        let value = sources
-            .load(&name, text.as_bytes().to_vec())
-            .and_then(|file| interp.load(sources, file))
-            .map_err(|error| format!("{}note: in vector {data}\n", error.display(sources)))?;
-
-        values.push(value);
+    for value in values {
+        walk(value, leaves);
     }
 
-    let inputs = assembly
-        .coerce(interp, &values)
-        .map_err(|error| format!("{}note: in vector {data}\n", error.display(sources)))?;
+    out.push('[');
 
-    let published = match interp.run(&instance.circuit, statics, &inputs) {
-        Ok(run) => Some(run.published),
-        Err(RunError::Assertion(_)) => None,
-        Err(RunError::Error(error)) => {
-            return Err(format!(
-                "{}note: the evaluator cannot run vector {data}\n",
-                error.display(sources)
-            ));
+    for (at, leaf) in leaves.iter().enumerate() {
+        if at > 0 {
+            out.push(' ');
         }
-    };
 
-    Ok(Case {
-        data,
-        inputs,
-        published,
-    })
+        out.push_str(&interp.print(leaf)?);
+    }
+
+    out.push(']');
+
+    Ok(())
+}
+
+fn run_lean(lean: &Path, input: &str) -> Result<String, String> {
+    let failed = |error: io::Error| format!("error: cannot run {}: {error}\n", lean.display());
+
+    let mut child = Command::new(lean)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+
+    let written = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
+
+    let output = child.wait_with_output().map_err(failed)?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "error: {} refuses its input: {}",
+            lean.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    written.map_err(failed)?;
+
+    String::from_utf8(output.stdout)
+        .map_err(|_| format!("error: {} prints other than UTF-8\n", lean.display()))
 }
 
 fn misfit(found: Misfit, data: &str) -> String {

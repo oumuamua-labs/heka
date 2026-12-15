@@ -129,14 +129,14 @@ impl SourceMap {
         &file.name[file.label_start..]
     }
 
-    /// Returns the one file added under `name`,
+    /// Returns the one file labeled `label`,
     /// `None` where none or several are.
-    pub fn file(&self, name: &str) -> Option<FileId> {
+    pub fn labeled(&self, label: &str) -> Option<FileId> {
         let mut found = self
             .files
             .iter()
             .enumerate()
-            .filter(|(_, file)| &*file.name == name)
+            .filter(|(_, file)| &file.name[file.label_start..] == label)
             .map(|(at, _)| FileId(at as u32));
 
         match (found.next(), found.next()) {
