@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+# SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+name = "formal"
+
+[[require]]
+name = "hekate"
+path = "../../hekate/formal"
+
+[[require]]
+name = "hekate-keccak"
+path = "../../hekate/hekate-keccak/formal"
+
+[[require]]
+name = "statement"
+path = "statement"
+
+[[require]]
+name = "heka"
+path = "heka"

@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+# SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# The source of each crate a theorem's constraint shapes or a statement's meanings cite:
+# hkc, heka-rt and heka-std at the same commit, and hekate's crates
+# where cargo builds them for heka's workspace, a local patch included.
+
+[crates]
+hkc = { path = "../hkc" }
+heka_rt = { path = "../heka-rt" }
+heka_std = { path = "../heka-std" }
+hekate_gadgets = { package = "hekate-gadgets", workspace = ".." }

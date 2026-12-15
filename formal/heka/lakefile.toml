@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+# SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+name = "heka"
+version = "0.1.0"
+defaultTargets = ["Heka"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[[require]]
+name = "hekate"
+path = "../../../hekate/formal"
+
+[[require]]
+name = "hekate-keccak"
+path = "../../../hekate/hekate-keccak/formal"
+
+[[require]]
+name = "statement"
+path = "../statement"
+
+[[lean_lib]]
+name = "Heka"
+globs = ["Heka.*"]
+
+[[lean_exe]]
+name = "stage-run"
+root = "StageRun"
+
+[[lean_exe]]
+name = "heka-check"
+root = "Main"
+
+[[lean_exe]]
+name = "heka-mutants"
+root = "HekaTests.Mutants"

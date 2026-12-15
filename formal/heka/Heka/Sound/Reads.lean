@@ -1,0 +1,310 @@
+-- SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+-- SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+module
+
+public import Heka.Sound.Live
+public import Heka.Sound.Seat
+
+/-!
+# Reads
+
+A node's step reads its operands, and each read must find the value G's run reads. G's run agrees
+with the trace at a point of its block (`Agrees`) when every node before it that a reader there
+finds live, in the frame where G's run reads it (`Frames.locate`), holds in the run a fitting value
+of its type, which its faces hold on its own row of that frame.
+
+Where the run agrees, a read that a live node makes of a node before it holds on the row of the
+read (`read_hold`). Liveness records the read with its row and finds the node live where it is
+read (`liveness_closed`). A committed node's placement, its faces in the node pass
+(`faces_committed`), carries the value to that row by its copies (`copied_hold`), while an
+uncommitted node is read on its own row alone. Every node argument of a live builtin, select,
+gather or commit then holds on the node's own row (`args_hold`), as each node's step takes it.
+-/
+
+@[expose] public section
+
+namespace Heka.Sound
+
+open Statement Hekate Heka.Check
+
+section Faces
+
+/-- `facesHold` accepted, for a face record: a node of the table, reading no fixed column, its bit
+faces none or one per bit of its value. -/
+theorem facesHold_face {env : Env} {t : Table} {o : Certificate.Offsets}
+    (h : facesHold env t o = .ok ()) {p : Certificate.Place} (hp : p ∈ env.body.faces) :
+    ∃ node, env.table.nodes[p.index - env.base.nodes]? = some node ∧
+      (∀ c, node.op ≠ .column c) ∧ (p.count = 0 ∨ p.count = scalarBits node.ty) := by
+  unfold facesHold at h
+  obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp h
+  have hx := forIn_each (by yields) hloop p hp
+  simp only at hx
+  split at hx
+  · rename_i node hnode
+    obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
+    obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp hx
+    rw [require_ok] at h1 h2
+    refine ⟨node, hnode, fun c hc => ?_, ?_⟩
+    · rw [hc] at h1
+      simp at h1
+    · simp only [Bool.or_eq_true, beq_iff_eq] at h2
+      exact h2
+  · cases hx
+
+/-- A node `nodeFaces` reads committed, reading no fixed column: its faces are its placement. -/
+theorem nodeFaces_own {env : Env} {o : Certificate.Offsets} {pre : Array Faces}
+    {node : Graph.Node} {k : ℕ} {face : Faces} {entry : Option Lowered}
+    (h : nodeFaces env o pre node k = .ok (face, entry)) (hcol : ∀ c, node.op ≠ .column c)
+    {p : Certificate.Place}
+    (hfind : env.body.faces.find? (·.index == env.base.nodes + k) = some p) :
+    face = placed o p node.ty false := by
+  have key : ∃ x, face = (ownFaces env o (env.base.nodes + k) node.ty).getD x := by
+    by_cases hlow : (∃ name, node.op = .prim name) ∨ node.op = .select
+    · cases hna : asserted env (env.base.nodes + k) with
+      | false =>
+        obtain ⟨_, _, _, -, -, -, -, -, -, -, -, -, hface, -⟩ := nodeFaces_lowered h hlow hna
+        exact ⟨_, hface⟩
+      | true =>
+        unfold nodeFaces at h
+        rcases hlow with ⟨name, hn⟩ | hn <;>
+          simp only [hn, hna, Bool.or_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq,
+            Prod.mk.injEq] at h <;>
+          exact ⟨_, h.1.symm⟩
+    · unfold nodeFaces at h
+      cases hop : node.op with
+      | column c => exact absurd hop (hcol c)
+      | gather =>
+        simp only [hop] at h
+        obtain ⟨out, -, h⟩ := bind_ok.mp h
+        simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+        exact ⟨_, h.1.symm⟩
+      | commit =>
+        simp only [hop] at h
+        split at h
+        · obtain ⟨w, -, h⟩ := bind_ok.mp h
+          simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          exact ⟨_, h.1.symm⟩
+        · cases h
+      | prim name => exact absurd (.inl ⟨name, hop⟩) hlow
+      | select => exact absurd (.inr hop) hlow
+      | _ =>
+        simp only [hop, Bool.false_or, Bool.not_false, Bool.true_or, ↓reduceIte, pure,
+          Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+        exact ⟨_, h.1.symm⟩
+  obtain ⟨x, rfl⟩ := key
+  simp [ownFaces, hfind]
+
+/-- A committed node's faces in the node pass: its placement. -/
+theorem faces_committed {env : Env} {t : Table} {o : Certificate.Offsets} {faces : Array Faces}
+    {entries : Array (Option Lowered)} (hpass : nodePass env o = .ok (faces, entries))
+    (hfh : facesHold env t o = .ok ()) {k : ℕ} (hk : k < env.table.nodes.length)
+    {p : Certificate.Place} (hp : p ∈ env.body.faces) (hpk : p.index = env.base.nodes + k)
+    (hfind : env.body.faces.find? (·.index == env.base.nodes + k) = some p) :
+    faces.getD k default = placed o p env.table.nodes[k].ty false := by
+  obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hpass
+  obtain ⟨node, hnode, hcol, -⟩ := facesHold_face hfh hp
+  rw [hpk, Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk, Option.some.injEq] at hnode
+  subst hnode
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), Option.getD_some]
+  exact nodeFaces_own (hsteps k (by omega) (by omega) hk) hcol hfind
+
+end Faces
+
+section Reads
+
+/-- The node a read names, where `target` finds one: its index and the frame G's run reads it in,
+where it runs. -/
+theorem target_spec {env : Env} {rd : Read} {k p : ℕ}
+    (h : env.target rd = .ok (some (k, p))) :
+    ∃ m, rd.arg = .node m ∧ k = m - env.base.nodes ∧ env.base.nodes ≤ m ∧
+      m < env.base.nodes + env.table.nodes.length ∧
+      env.frames.locate env.table env.base rd.scope rd.frame ((env.scopes[k]?).getD none) =
+        some p ∧ env.runs k p = true := by
+  unfold Env.target at h
+  split at h
+  · cases h
+  · rename_i m hm
+    obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
+    rw [require_ok] at h1
+    simp only [inRange, Bool.and_eq_true, decide_eq_true_eq] at h1
+    simp only at h
+    split at h
+    · rename_i q hq
+      obtain ⟨⟨⟩, h2, h⟩ := bind_ok.mp h
+      rw [require_ok] at h2
+      simp only [pure, Except.pure, Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact ⟨m, hm, rfl, h1.1, h1.2, hq, h2⟩
+    · cases h
+
+/-- A read of a node that `target` accepts names the node and a frame. -/
+theorem target_some {env : Env} {rd : Read} {m : ℕ} (hm : rd.arg = .node m)
+    {t : Option (ℕ × ℕ)} (h : env.target rd = .ok t) : ∃ k p, t = some (k, p) := by
+  unfold Env.target at h
+  rw [hm] at h
+  simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  split at h
+  · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+    simp only [pure, Except.pure, Except.ok.injEq] at h
+    exact ⟨_, _, h.symm⟩
+  · cases h
+
+/-- G's run agrees with the trace at frame `q` of scope `sc` of block `blk`, before node `n` of
+the table: every node before `n` a reader there finds live, in the frame G's run reads it in,
+holds in the run a value of its type that fits it, which its faces hold on its own row of that
+frame. -/
+def Agrees (env : Env) (lv : Liveness) (faces : Array Faces) (VT : ℕ → ℕ → GF256)
+    (height B blk : ℕ) (pl : Graph.Placed) (r : Graph.Run) (sc : Option ℕ) (q n : ℕ) : Prop :=
+  ∀ k, k < n → ∀ p,
+    env.frames.locate env.table env.base sc q ((env.scopes[k]?).getD none) = some p →
+    isLive lv.live k p = true →
+    ∃ v, r.value pl (env.base.nodes + k) = some v ∧
+      v.scalar = ((env.table.nodes[k]?).map (·.ty)).getD (.int 0) ∧ Fits v ∧
+      Hold (rowView VT height
+        (blk * B + (env.frameRow ((env.scopes[k]?).getD none) p + env.row k)))
+        (faces.getD k default) v
+
+/-- A read a live node makes of a node before it, at a frame where G's run agrees with the trace:
+G's run holds a value of the read node's type, fitting it, which its faces hold on the row the
+read is on, carried there by its copies where it is committed. -/
+theorem read_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+    {h : Certificate.Height} {n : ℕ} {P : ℕ → ℕ → GF256} {nv : ℕ} {pub : List GF256}
+    {faces : Array Faces} {entries : Array (Option Lowered)} (hP : t.Holds P nv pub)
+    (hshapes : (t.fixed.all fun f => !(f.shape matches .lastRow | .custom _)) = true)
+    (hfit : h.blocks * h.block ≤ 2 ^ nv) (hpass : nodePass env o = .ok (faces, entries))
+    (hfh : facesHold env t o = .ok ()) (hcop : copies env lv t o h n env.body = .ok ())
+    (hroots : roots env lv t o (arena t.ast rootCap) = .ok ())
+    (hinc : increasing (env.body.faces.map (·.index)) = true)
+    (hrange : ∀ p ∈ env.body.faces, env.base.nodes ≤ p.index ∧
+      p.index < env.base.nodes + env.table.nodes.length)
+    (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
+    (hsome : ∀ p ∈ env.body.faces, ∀ node,
+      env.table.nodes[p.index - env.base.nodes]? = some node → ∀ R, R < 2 ^ nv →
+        ∃ val : Graph.Value, val.scalar = node.ty ∧ Fits val ∧
+          Hold (rowView (t.virtualTrace P) (2 ^ nv) R) (placed o p node.ty false) val)
+    {blk : ℕ} (hblk : blk < h.blocks) {pl : Graph.Placed} {r : Graph.Run} {sc : Option ℕ}
+    {q m : ℕ} (hag : Agrees env lv faces (t.virtualTrace P) (2 ^ nv) h.block blk pl r sc q m)
+    {rd : Read} (hsc : rd.scope = sc) (hq : rd.frame = q) {k p : ℕ}
+    (ht : env.target rd = .ok (some (k, p))) (hkm : k < m)
+    (hlive : isLive lv.live k p = true) (hrec : (k, p, rd.row) ∈ lv.reads.toList) :
+    ∃ v, r.value pl (env.base.nodes + k) = some v ∧
+      v.scalar = ((env.table.nodes[k]?).map (·.ty)).getD (.int 0) ∧ Fits v ∧
+      Hold (rowView (t.virtualTrace P) (2 ^ nv) (blk * h.block + rd.row)) (faces.getD k default)
+        v := by
+  obtain ⟨mm, -, hk, h1, h2, hloc, -⟩ := target_spec ht
+  rw [hsc, hq] at hloc
+  obtain ⟨v, hv, hvs, hvf, hold⟩ := hag k hkm p hloc hlive
+  refine ⟨v, hv, hvs, hvf, ?_⟩
+  have hklen : k < env.table.nodes.length := by omega
+  obtain ⟨hface, hnone⟩ := copies_read hcop hrec
+  by_cases hc : ∃ p' ∈ env.body.faces, p'.index - env.base.nodes = k
+  · obtain ⟨p', hp', hp'k⟩ := hc
+    have hp'idx : p'.index = env.base.nodes + k := by
+      have := (hrange p' hp').1
+      omega
+    have hfind : env.body.faces.find? (·.index == env.base.nodes + k) = some p' := by
+      rw [← hp'idx]
+      exact find_index hinc hp'
+    have hfaces := faces_committed hpass hfh hklen hp' hp'idx hfind
+    have hty : ((env.table.nodes[k]?).map (·.ty)).getD (.int 0) = env.table.nodes[k].ty := by
+      simp [List.getElem?_eq_getElem hklen]
+    rw [hfaces, ← hty] at hold ⊢
+    refine copied_hold hP hshapes hfit hcop hroots (fun p hp => (hrange p hp).1) hrec hklen
+      hfind (hcount p' hp') hblk hvf (fun R hR => ?_) hold
+    obtain ⟨val, hs, hf, hh⟩ := hsome p' hp' env.table.nodes[k]
+      (by rw [hp'idx, Nat.add_sub_cancel_left, List.getElem?_eq_getElem hklen]) R hR
+    refine ⟨val, ?_, hf, ?_⟩
+    · rw [hs, hvs, hty]
+    · rw [hty]
+      exact hh
+  · rw [hnone fun p hp hpk => hc ⟨p, hp, hpk⟩]
+    exact hold
+
+/-- The reads a builtin, a select, a gather or a commit makes live in a frame: each argument on
+the node's own row of the frame. -/
+theorem stepReads_args {env : Env} {k p : ℕ} (hk : k < env.table.nodes.length)
+    (hop : (∃ name, env.table.nodes[k].op = .prim name) ∨ env.table.nodes[k].op = .select ∨
+      env.table.nodes[k].op = .gather ∨ env.table.nodes[k].op = .commit)
+    {it : Iteration} (hit : env.frames.at ((env.scopes[k]?).getD none) p = some it) :
+    env.stepReads k p = .ok (env.table.nodes[k].args.map fun a =>
+      ⟨(env.scopes[k]?).getD none, p, it.row + env.row k, a⟩) := by
+  unfold Env.stepReads
+  simp only [List.getElem?_eq_getElem hk, hit]
+  rcases hop with ⟨name, h⟩ | h | h | h <;> simp only [h] <;> rfl
+
+/-- Every node argument of a builtin, a select, a gather or a commit live in a frame where G's
+run agrees with the trace: G's run holds a value of the argument's type, fitting it, which its
+faces hold on the node's own row of the frame. -/
+theorem args_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+    {h : Certificate.Height} {n : ℕ} {P : ℕ → ℕ → GF256} {nv : ℕ} {pub : List GF256}
+    {faces : Array Faces} {entries : Array (Option Lowered)} (hP : t.Holds P nv pub)
+    (hshapes : (t.fixed.all fun f => !(f.shape matches .lastRow | .custom _)) = true)
+    (hfit : h.blocks * h.block ≤ 2 ^ nv) (hpass : nodePass env o = .ok (faces, entries))
+    (hfh : facesHold env t o = .ok ()) (hcop : copies env lv t o h n env.body = .ok ())
+    (hroots : roots env lv t o (arena t.ast rootCap) = .ok ())
+    (hlv : liveness env = .ok lv)
+    (hinc : increasing (env.body.faces.map (·.index)) = true)
+    (hrange : ∀ p ∈ env.body.faces, env.base.nodes ≤ p.index ∧
+      p.index < env.base.nodes + env.table.nodes.length)
+    (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
+    (hsome : ∀ p ∈ env.body.faces, ∀ node,
+      env.table.nodes[p.index - env.base.nodes]? = some node → ∀ R, R < 2 ^ nv →
+        ∃ val : Graph.Value, val.scalar = node.ty ∧ Fits val ∧
+          Hold (rowView (t.virtualTrace P) (2 ^ nv) R) (placed o p node.ty false) val)
+    {blk : ℕ} (hblk : blk < h.blocks) {pl : Graph.Placed} {r : Graph.Run} {k q : ℕ}
+    (hk : k < env.table.nodes.length)
+    (hop : (∃ name, env.table.nodes[k].op = .prim name) ∨ env.table.nodes[k].op = .select ∨
+      env.table.nodes[k].op = .gather ∨ env.table.nodes[k].op = .commit)
+    (hord : ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args →
+      env.base.nodes ≤ m ∧ m < env.base.nodes + k)
+    (hag : Agrees env lv faces (t.virtualTrace P) (2 ^ nv) h.block blk pl r
+      ((env.scopes[k]?).getD none) q k)
+    (hlive : isLive lv.live k q = true) :
+    ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args → ∃ v, r.value pl m = some v ∧
+      v.scalar = ((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0) ∧ Fits v ∧
+      Hold (rowView (t.virtualTrace P) (2 ^ nv)
+        (blk * h.block + (env.frameRow ((env.scopes[k]?).getD none) q + env.row k)))
+        (faces.getD (m - env.base.nodes) default) v := by
+  intro m hm
+  obtain ⟨_, -, hruns, -, hreads⟩ := liveness_closed hlv
+  have hrk := hruns k q hlive
+  obtain ⟨it, hit⟩ : ∃ it, env.frames.at ((env.scopes[k]?).getD none) q = some it := by
+    unfold Env.runs at hrk
+    split at hrk
+    · rename_i it hit
+      exact ⟨it, hit⟩
+    · cases hrk
+  obtain ⟨rs, hrs, hall⟩ := hreads k q hlive
+  rw [stepReads_args hk hop hit, Except.ok.injEq] at hrs
+  subst hrs
+  obtain ⟨t', ht', hrec⟩ := hall _ (List.mem_map_of_mem hm)
+  obtain ⟨h1, h2⟩ := hord m hm
+  cases t' with
+  | none =>
+    unfold Env.target at ht'
+    obtain ⟨⟨⟩, -, ht'⟩ := bind_ok.mp ht'
+    simp only at ht'
+    split at ht'
+    · obtain ⟨⟨⟩, -, ht'⟩ := bind_ok.mp ht'
+      cases ht'
+    · cases ht'
+  | some kq =>
+    obtain ⟨k', q'⟩ := kq
+    obtain ⟨hl', hr'⟩ := hrec k' q' rfl
+    obtain ⟨mm, hmm, hk', -, -, -, -⟩ := target_spec ht'
+    simp only [Graph.Arg.node.injEq] at hmm
+    subst hmm
+    subst hk'
+    obtain ⟨v, hv, hvs, hvf, hhold⟩ := read_hold hP hshapes hfit hpass hfh hcop hroots hinc hrange
+      hcount hsome hblk hag rfl rfl ht' (by omega) hl' hr'
+    rw [Nat.add_sub_cancel' h1] at hv
+    refine ⟨v, hv, hvs, hvf, ?_⟩
+    simp only [Env.frameRow, hit, Option.map_some, Option.getD_some]
+    exact hhold
+
+end Reads
+
+end Heka.Sound

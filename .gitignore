@@ -2,6 +2,8 @@
 .idea
 .DS_Store
 .claude
+.lake/
+__pycache__/
 /.cargo/config.toml
 /hkc/fuzz/target
 /hkc/fuzz/corpus

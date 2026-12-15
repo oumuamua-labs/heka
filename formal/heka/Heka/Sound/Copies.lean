@@ -1,0 +1,571 @@
+-- SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+-- SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+
+module
+
+public import Heka.Sound.Local
+public import Heka.Sound.Program
+
+/-!
+# Copies
+
+A committed value is often read live on a later row than its own, and the step that reads it needs
+the value on that row. Copy roots carry it there. On a row where the copies' gate is set, the root
+equates the placement's word on the next row with its word on this one, and the placement on the
+next row then holds the value it held on this one (`copy_step`). Row by row, the value is carried
+from its own row to the row it is read on (`copy_carries`).
+
+The checker supplies the premises. `copies` accepted gives each live read of a committed value its
+own row at or before the read (`copies_read`). `carried` sets the copies' gate on every row in
+between, in every block (`carried_rows`). `roots` accepted makes the copy roots vanish on every row
+(`copy_template`, `gated_vanish`), and a fixed control bit reads its shape at any height
+(`pinned_value`). Together these give `copied_hold`, which carries the value to every row it is
+read on.
+-/
+
+@[expose] public section
+
+namespace Heka.Sound
+
+open Statement Hekate Heka.Check
+
+section Shift
+
+/-- A cell of the next row, read on a row below the last, is the cell read on the row after. -/
+theorem column_next (VT : ℕ → ℕ → GF256) {height r : ℕ} (hr : r + 1 < height)
+    (o : Certificate.Offsets) (c : ℕ) :
+    eval (rowView VT height r) (column o c true) =
+      eval (rowView VT height (r + 1)) (column o c false) := by
+  rw [(eval_column VT height (r + 1) o c).1]
+  obtain ⟨e, -⟩ := cell_eval (rowView VT height r) (o.columns + c) true
+  rw [column, e, rowView, assign_cell (ProgramCell.read VT height r) ⟨o.columns + c, true⟩]
+  simp [ProgramCell.read, Nat.ne_of_lt hr]
+
+theorem whole_next (VT : ℕ → ℕ → GF256) {height r : ℕ} (hr : r + 1 < height)
+    (o : Certificate.Offsets) (w : ℕ) (ty : Graph.Scalar) :
+    eval (rowView VT height r) (whole o w ty true) =
+      eval (rowView VT height (r + 1)) (whole o w ty false) := by
+  have h128 : 2 ^ 128 < 2 ^ Coords.width GF256 := two_pow_lt_width (by norm_num)
+  have pc : ∀ c next, Proper (column o c next).terms :=
+    fun c next => (cell_eval (fun _ => 0) _ next).2
+  unfold whole
+  split
+  · obtain ⟨s1, ps1⟩ := scale_eval (rowView VT height r) h128 (pc (w + 1) true)
+    obtain ⟨a1, -⟩ := add_eval (rowView VT height r) (pc w true) ps1
+    obtain ⟨s2, ps2⟩ := scale_eval (rowView VT height (r + 1)) h128 (pc (w + 1) false)
+    obtain ⟨a2, -⟩ := add_eval (rowView VT height (r + 1)) (pc w false) ps2
+    rw [a1, a2, s1, s2, column_next VT hr, column_next VT hr]
+  · exact column_next VT hr o w
+
+/-- A placement's word on the next row, read on a row below the last, is its word read on the row
+after. -/
+theorem wordOf_next (VT : ℕ → ℕ → GF256) {height r : ℕ} (hr : r + 1 < height)
+    (o : Certificate.Offsets) (p : Certificate.Place) (ty : Graph.Scalar) (hc : p.count ≤ 256) :
+    eval (rowView VT height r) (placed o p ty true).wordOf =
+      eval (rowView VT height (r + 1)) (placed o p ty false).wordOf := by
+  cases hw : p.word with
+  | some w =>
+    simp only [Faces.wordOf, placed, hw, Option.map_some, Option.getD_some]
+    exact whole_next VT hr o w ty
+  | none =>
+    simp only [Faces.wordOf, placed, hw, Option.map_none, Option.getD_none]
+    let bits (next : Bool) := (List.range p.count).map fun k => column o (p.first + k) next
+    have hlen : ∀ next, (bits next).length ≤ 256 := by simp [bits, hc]
+    have hpr : ∀ next, ∀ b ∈ bits next, Proper b.terms := by
+      intro next b hb
+      simp only [bits, List.mem_map, List.mem_range] at hb
+      obtain ⟨k, -, rfl⟩ := hb
+      exact (cell_eval (fun _ => 0) _ next).2
+    obtain ⟨e1, -⟩ := eval_pack (rowView VT height r) _ (hlen true) (hpr true)
+    obtain ⟨e2, -⟩ := eval_pack (rowView VT height (r + 1)) _ (hlen false) (hpr false)
+    rw [e1, e2]
+    simp only [bits, List.length_map, List.length_range]
+    apply pack_congr
+    intro k hk
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hk,
+      Option.map_some, Option.getD_some]
+    exact column_next VT hr o _
+
+/-- A placement's word, from its whole column or its bits packed, is in normal form. -/
+theorem placed_proper (o : Certificate.Offsets) (p : Certificate.Place) (ty : Graph.Scalar)
+    (next : Bool) (hc : p.count ≤ 256) : Proper (placed o p ty next).wordOf.terms := by
+  have pc : ∀ c next, Proper (column o c next).terms :=
+    fun c next => (cell_eval (fun _ => 0) _ next).2
+  cases hw : p.word with
+  | some w =>
+    simp only [Faces.wordOf, placed, hw, Option.map_some, Option.getD_some]
+    unfold whole
+    split
+    · exact (add_eval (fun _ => 0) (pc w next)
+        (scale_eval (fun _ => 0) (two_pow_lt_width (by norm_num)) (pc (w + 1) next)).2).2
+    · exact pc w next
+  | none =>
+    simp only [Faces.wordOf, placed, hw, Option.map_none, Option.getD_none]
+    refine (eval_pack (fun _ => 0) _ (by simp [hc]) fun b hb => ?_).2
+    simp only [List.mem_map, List.mem_range] at hb
+    obtain ⟨k, -, rfl⟩ := hb
+    exact pc _ next
+
+end Shift
+
+section Carry
+
+/-- A copy root vanishing on row `R` below the last carries a placement's value to row `R + 1`,
+where the placement holds a value of the same type. -/
+theorem copy_step (VT : ℕ → ℕ → GF256) {height R : ℕ} (hR : R + 1 < height)
+    {o : Certificate.Offsets} {p : Certificate.Place} {ty : Graph.Scalar} (hc : p.count ≤ 256)
+    (hroot : eval (rowView VT height R)
+      ((placed o p ty true).wordOf + (placed o p ty false).wordOf) = 0)
+    {val val' : Graph.Value} (hv : Fits val) (hv' : Fits val') (hs : val'.scalar = val.scalar)
+    (hold : Hold (rowView VT height R) (placed o p ty false) val)
+    (hold' : Hold (rowView VT height (R + 1)) (placed o p ty false) val') :
+    Hold (rowView VT height (R + 1)) (placed o p ty false) val := by
+  refine committed_hold _ hold' hv' hv hs fun hne => ?_
+  obtain ⟨ew, pw⟩ := eval_wordOf _ hold hv hne
+  obtain ⟨ea, -⟩ := add_eval (rowView VT height R) (placed_proper o p ty true hc) pw
+  rw [ea] at hroot
+  rw [← wordOf_next VT hR o p ty hc, ← ew]
+  exact CharTwo.add_eq_zero.mp hroot
+
+/-- Copy roots vanishing on every row from `start` up to the one before `stop` carry a
+placement's value from row `start` to row `stop`, where on each row after `start` the placement
+holds some value of the same type. -/
+theorem copy_carries (VT : ℕ → ℕ → GF256) {height : ℕ} {o : Certificate.Offsets}
+    {p : Certificate.Place} {ty : Graph.Scalar} (hc : p.count ≤ 256) {start stop : ℕ}
+    (hstop : stop < height) (hle : start ≤ stop)
+    (hroot : ∀ R, start ≤ R → R < stop → eval (rowView VT height R)
+      ((placed o p ty true).wordOf + (placed o p ty false).wordOf) = 0)
+    {val : Graph.Value} (hv : Fits val)
+    (hsome : ∀ R, start < R → R ≤ stop → ∃ val' : Graph.Value, val'.scalar = val.scalar ∧
+      Fits val' ∧ Hold (rowView VT height R) (placed o p ty false) val')
+    (hold : Hold (rowView VT height start) (placed o p ty false) val) :
+    Hold (rowView VT height stop) (placed o p ty false) val := by
+  induction stop, hle using Nat.le_induction with
+  | base => exact hold
+  | succ m hm ih =>
+    have ihm := ih (by omega) (fun R h1 h2 => hroot R h1 (by omega))
+      (fun R h1 h2 => hsome R h1 (by omega))
+    obtain ⟨val', hs, hv', hold'⟩ := hsome (m + 1) (by omega) le_rfl
+    exact copy_step VT hstop hc (hroot m hm (by omega)) hv hv' hs ihm hold'
+
+end Carry
+
+section Accepted
+
+/-- A flag a fold of `setIfInBounds` leaves set was set before it or by one of its elements. -/
+theorem setIfInBounds_marks {α : Type} (f : α → ℕ) :
+    ∀ (xs : List α) (a : Array Bool) (k : ℕ),
+      ((xs.foldl (fun a x => a.setIfInBounds (f x) true) a)[k]?).getD false = true →
+        (a[k]?).getD false = true ∨ ∃ x ∈ xs, f x = k
+  | [], a, k, h => .inl h
+  | x :: xs, a, k, h => by
+    rcases setIfInBounds_marks f xs _ k h with h | ⟨y, hy, hk⟩
+    · by_cases hx : f x = k
+      · exact .inr ⟨x, List.mem_cons_self, hx⟩
+      · left
+        simp only at h
+        rw [Array.getElem?_setIfInBounds] at h
+        simpa [hx] using h
+    · exact .inr ⟨y, List.mem_cons_of_mem _ hy, hk⟩
+
+/-- A fold of `setIfInBounds` sets every flag in bounds that one of its elements names. -/
+theorem setIfInBounds_marked {α : Type} (f : α → ℕ) :
+    ∀ (xs : List α) (a : Array Bool) (k : ℕ), k < a.size → (∃ x ∈ xs, f x = k) →
+      ((xs.foldl (fun a x => a.setIfInBounds (f x) true) a)[k]?).getD false = true
+  | [], a, k, _, ⟨x, hx, _⟩ => by cases hx
+  | x :: xs, a, k, hk, ⟨y, hy, hyk⟩ => by
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp hy with rfl | hy
+    · have keep : ∀ (zs : List α) (b : Array Bool), k < b.size → b[k]? = some true →
+          ((zs.foldl (fun a x => a.setIfInBounds (f x) true) b)[k]?).getD false = true := by
+        intro zs
+        induction zs with
+        | nil => intro b _ hb; simp [hb]
+        | cons z zs ih =>
+          intro b hb hbk
+          simp only [List.foldl_cons]
+          refine ih _ (by simpa using hb) ?_
+          rw [Array.getElem?_setIfInBounds]
+          split <;> simp_all
+      refine keep xs _ (by simpa using hk) ?_
+      rw [Array.getElem?_setIfInBounds]
+      simp [hyk, hk]
+    · exact setIfInBounds_marked f xs _ k (by simpa using hk) ⟨y, hy, hyk⟩
+
+/-- Copy gates set root by root, each step changing a node's gate only to the gate of a copy root
+of that node: the gate a node ends with is its initial one or one of its copy roots'. -/
+theorem gates_from {base : ℕ} {G : Type}
+    {step : Array (Option G) → Certificate.Roots → Array (Option G)}
+    {gateOf : Certificate.Roots → G}
+    (hstep : ∀ a r k, ((step a r)[k]?).join ≠ (a[k]?).join →
+      r.kind = .copy ∧ ∃ m, r.demand = .node m ∧ m - base = k ∧
+        ((step a r)[k]?).join = some (gateOf r)) :
+    ∀ (rs : List Certificate.Roots) (a : Array (Option G)) (k : ℕ) (g : G),
+      ((rs.foldl step a)[k]?).join = some g →
+        (a[k]?).join = some g ∨ ∃ r ∈ rs, r.kind = .copy ∧ ∃ m, r.demand = .node m ∧
+          m - base = k ∧ gateOf r = g
+  | [], a, k, g, h => .inl h
+  | r :: rs, a, k, g, h => by
+    rcases gates_from hstep rs (step a r) k g h with h | ⟨r', hr', hc, m, hd, hk, hg⟩
+    · by_cases hne : ((step a r)[k]?).join = (a[k]?).join
+      · exact .inl (hne ▸ h)
+      · obtain ⟨hc, m, hd, hk, hgate⟩ := hstep a r k hne
+        rw [hgate, Option.some.injEq] at h
+        exact .inr ⟨r, List.mem_cons_self, hc, m, hd, hk, h⟩
+    · exact .inr ⟨r', List.mem_cons_of_mem _ hr', hc, m, hd, hk, hg⟩
+
+/-- A frame's last read row, where `copies` finds a read on `row` covered: the frame is in bounds
+and its last read row is at or past `row`. -/
+theorem cover_some {A : Array (Array (Option ℕ))} {k q row : ℕ}
+    (h : (Option.map (fun y => decide (row ≤ y)) ((A[k]?.bind fun a => a[q]?).join)).getD false =
+      true) :
+    ∃ arr, A[k]? = some arr ∧ ∃ last, arr[q]? = some (some last) ∧ row ≤ last := by
+  cases hk : A[k]? with
+  | none => simp [hk] at h
+  | some arr =>
+    rw [hk] at h
+    cases hq : arr[q]? with
+    | none => simp [hq] at h
+    | some x =>
+      cases x with
+      | none => simp [hq] at h
+      | some last =>
+        simp only [hq, Option.bind_some, Option.join_some, Option.map_some, Option.getD_some,
+          decide_eq_true_eq] at h
+        exact ⟨arr, rfl, last, hq, h⟩
+
+/-- `copies` accepted, for a live read of node `k` in frame `q` on row `row`: where C gives `k` a
+face record, the read is on or after its own row, and past it `carried` holds the copy roots of
+`k`, under the gate they are given, from its own row up to a row at or past `row`; where C gives
+none, the read is on its own row. -/
+theorem copies_read {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+    {h : Certificate.Height} {n : ℕ} {b : Certificate.Body}
+    (hcop : copies env lv t o h n b = .ok ()) {k q row : ℕ}
+    (hread : (k, q, row) ∈ lv.reads.toList) :
+    ((∃ p ∈ b.faces, p.index - env.base.nodes = k) → k < env.table.nodes.length →
+      env.frameRow ((env.scopes[k]?).getD none) q + env.row k ≤ row ∧
+      (env.frameRow ((env.scopes[k]?).getD none) q + env.row k < row → ∃ last gate, row ≤ last ∧
+        carried env t o h n b gate k (env.frameRow ((env.scopes[k]?).getD none) q + env.row k)
+          last = .ok () ∧
+        ∀ g, gate = some g → ∃ r ∈ b.roots, r.kind = .copy ∧ ∃ m, r.demand = .node m ∧
+          m - env.base.nodes = k ∧ r.gate = g)) ∧
+    ((∀ p ∈ b.faces, p.index - env.base.nodes ≠ k) →
+      row = env.frameRow ((env.scopes[k]?).getD none) q + env.row k) := by
+  unfold copies at hcop
+  simp only at hcop
+  obtain ⟨⟨⟩, hreads, hlast⟩ := bind_ok.mp hcop
+  rw [← Array.forIn_toList] at hreads
+  have hx := forIn_each (by yields) hreads _ hread
+  simp only at hx
+  refine ⟨fun hface hk => ?_, fun hnone => ?_⟩
+  · have hmark := setIfInBounds_marked (fun p : Certificate.Place => p.index - env.base.nodes)
+      b.faces (Array.replicate env.table.nodes.length false) k (by simpa using hk) hface
+    simp only [hmark, ↓reduceIte] at hx
+    obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
+    obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp hx
+    rw [require_ok, decide_eq_true_eq] at h1
+    rw [require_ok] at h2
+    obtain ⟨arr, harr, last, hq, hrow⟩ := cover_some h2
+    refine ⟨h1, fun hlt => ?_⟩
+    obtain ⟨⟨⟩, hl, -⟩ := bind_ok.mp hlast
+    rw [← Array.forIn_toList, Array.toList_zipIdx] at hl
+    have hy := forIn_each (by yields) hl _ (mem_zipIdx_of_getElem? harr)
+    obtain ⟨⟨⟩, hin, -⟩ := bind_ok.mp hy
+    rw [← Array.forIn_toList, Array.toList_zipIdx] at hin
+    have hz := forIn_each (by yields) hin _ (mem_zipIdx_of_getElem? hq)
+    simp only at hz
+    split at hz
+    · obtain ⟨⟨⟩, hc, -⟩ := bind_ok.mp hz
+      refine ⟨last, _, hrow, hc, fun g hg => ?_⟩
+      have hfrom := gates_from (base := env.base.nodes) (gateOf := Certificate.Roots.gate)
+        ?hstep b.roots _ k g hg
+      case hstep =>
+        intro a r j hne
+        generalize hkind : r.kind = kind at hne ⊢
+        generalize hdem : r.demand = dem at hne ⊢
+        cases kind <;> cases dem
+        all_goals (try exact absurd rfl hne)
+        simp only at hne ⊢
+        rw [Array.getElem?_setIfInBounds] at hne ⊢
+        split at hne
+        · rename_i hc
+          split at hne
+          · rename_i hlt
+            refine ⟨trivial, _, rfl, hc, ?_⟩
+            rw [hc] at hlt
+            simp [hc, hlt]
+          · rename_i hge
+            rw [hc] at hge
+            rw [Array.getElem?_eq_none (by omega)] at hne
+            exact absurd rfl hne
+        · exact absurd rfl hne
+      rcases hfrom with h0 | hr
+      · rw [Array.getElem?_replicate] at h0
+        split at h0 <;> simp at h0
+      · exact hr
+    · omega
+  · have hfalse : ((List.foldl (fun a p => a.setIfInBounds (p.index - env.base.nodes) true)
+        (Array.replicate env.table.nodes.length false) b.faces)[k]?).getD false = false := by
+      by_contra hc
+      rw [Bool.not_eq_false] at hc
+      rcases setIfInBounds_marks (fun p : Certificate.Place => p.index - env.base.nodes)
+        b.faces _ k hc with h0 | ⟨p, hp, hpk⟩
+      · rw [Array.getElem?_replicate] at h0
+        split at h0 <;> simp at h0
+      · exact hnone p hp hpk
+    rw [hfalse] at hx
+    simp only [Bool.false_eq_true, ↓reduceIte] at hx
+    obtain ⟨⟨⟩, h1, -⟩ := bind_ok.mp hx
+    rw [require_ok, beq_iff_eq] at h1
+    exact h1
+
+/-- `carried` accepted: the last row read is inside the block, and the copies' gate is always on,
+or a selector whose fixed control bit is set on every row from the node's own up to the one before
+the last read, in every block. -/
+theorem carried_rows {env : Env} {t : Table} {o : Certificate.Offsets} {h : Certificate.Height}
+    {n : ℕ} {b : Certificate.Body} {gate : Option Certificate.Gate} {k own read : ℕ}
+    (hc : carried env t o h n b gate k own read = .ok ()) :
+    read < h.block ∧ (gate = some .always ∨ ∃ s s' control shape, gate = some (.bit s) ∧
+      b.gates.find? (·.1 == s) = some (s', control) ∧ t.pin (o.columns + control) = some shape ∧
+      ∀ r, own ≤ r → r < read → ∀ blk, blk < h.blocks →
+        shape.valueAtRow (blk * h.block + r) n ≠ 0) := by
+  unfold carried at hc
+  simp only at hc
+  obtain ⟨⟨⟩, hlt, hc⟩ := bind_ok.mp hc
+  rw [require_ok, decide_eq_true_eq] at hlt
+  refine ⟨hlt, ?_⟩
+  rcases gate with _ | _ | _ | s | _ | _
+  · cases hc
+  · exact .inl rfl
+  · cases hc
+  · simp only at hc
+    cases hfind : b.gates.find? (·.1 == s) with
+    | none =>
+      rw [hfind] at hc
+      cases hc
+    | some sc =>
+      obtain ⟨s', control⟩ := sc
+      rw [hfind] at hc
+      simp only at hc
+      cases hpin : t.pin (o.columns + control) with
+      | none =>
+        rw [hpin] at hc
+        cases hc
+      | some shape =>
+        rw [hpin] at hc
+        simp only at hc
+        obtain ⟨⟨⟩, hc, -⟩ := bind_ok.mp hc
+        refine .inr ⟨s, s', control, shape, rfl, hfind, hpin, fun r h1 h2 blk hblk => ?_⟩
+        have hr := forIn_each (by yields) hc r (by rw [List.mem_range'_1]; omega)
+        obtain ⟨⟨⟩, hr, -⟩ := bind_ok.mp hr
+        have hb := forIn_each (by yields) hr blk (List.mem_range.mpr hblk)
+        obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hb
+        rw [require_ok, bne_iff_ne] at hreq
+        exact hreq
+  · cases hc
+  · cases hc
+
+end Accepted
+
+section Roots
+
+/-- A gated group of one root vanishing on a row its gate sets: the root itself vanishes there. -/
+theorem gated_vanish {env : Env} {o : Certificate.Offsets} {g : Certificate.Gate} {x : Poly}
+    {ws : List Poly} (hg : gatedBy env o g [x] = .ok ws) (hx : Proper x.terms) {V : ℕ → GF256}
+    (hws : ∀ p ∈ ws, eval V p = 0)
+    (hon : ∀ s c, g = .bit s → Check.control env o s = .ok c → eval V c ≠ 0) :
+    eval V x = 0 := by
+  unfold gatedBy at hg
+  split at hg
+  · simp only [pure, Except.pure, Except.ok.injEq] at hg
+    subst hg
+    exact hws x List.mem_cons_self
+  · rename_i s
+    obtain ⟨c, hc, hg⟩ := bind_ok.mp hg
+    simp only [pure, Except.pure, Except.ok.injEq, List.map_cons, List.map_nil] at hg
+    subst hg
+    have hpc : Proper c.terms := by
+      unfold Check.control at hc
+      split at hc
+      · simp only [pure, Except.pure, Except.ok.injEq] at hc
+        subst hc
+        exact (cell_eval V _ false).2
+      · cases hc
+    obtain ⟨e, -⟩ := mul_eval V hpc hx
+    have h0 := hws _ List.mem_cons_self
+    rw [e] at h0
+    exact (mul_eq_zero.mp h0).resolve_left (hon s c rfl hc)
+  · cases hg
+
+/-- A gated group of roots vanishing on a row its gate sets: each of its
+roots vanishes there. -/
+theorem gated_vanish_all {env : Env} {o : Certificate.Offsets} {g : Certificate.Gate}
+    {xs ws : List Poly} (hg : gatedBy env o g xs = .ok ws) (hx : ∀ x ∈ xs, Proper x.terms)
+    {V : ℕ → GF256} (hws : ∀ p ∈ ws, eval V p = 0)
+    (hon : ∀ s c, g = .bit s → Check.control env o s = .ok c → eval V c ≠ 0) :
+    ∀ x ∈ xs, eval V x = 0 := by
+  intro x hxm
+  unfold gatedBy at hg
+  split at hg
+  · simp only [pure, Except.pure, Except.ok.injEq] at hg
+    subst hg
+    exact hws x hxm
+  · rename_i s
+    obtain ⟨c, hc, hg⟩ := bind_ok.mp hg
+    simp only [pure, Except.pure, Except.ok.injEq] at hg
+    subst hg
+    have hpc : Proper c.terms := by
+      unfold Check.control at hc
+      split at hc
+      · simp only [pure, Except.pure, Except.ok.injEq] at hc
+        subst hc
+        exact (cell_eval V _ false).2
+      · cases hc
+    obtain ⟨e, -⟩ := mul_eval V hpc (hx x hxm)
+    have h0 := hws _ (List.mem_map_of_mem hxm)
+    rw [e] at h0
+    exact (mul_eq_zero.mp h0).resolve_left (hon s c rfl hc)
+  · cases hg
+
+/-- The control bit of a selector: the column C places it on. -/
+theorem control_column {env : Env} {o : Certificate.Offsets} {s : ℕ} {c : Poly}
+    (h : Check.control env o s = .ok c) :
+    ∃ s' col, env.body.gates.find? (·.1 == s) = some (s', col) ∧ c = column o col false := by
+  unfold Check.control at h
+  split at h
+  · rename_i s' col hfind
+    simp only [pure, Except.pure, Except.ok.injEq] at h
+    exact ⟨s', col, hfind, h.symm⟩
+  · cases h
+
+/-- The template of a group of copy roots: its node's word on the next row against its word on
+this row, under the group's gate. -/
+theorem copy_template {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
+    {entries : Array (Option Lowered)} {r : Certificate.Roots} {m : ℕ}
+    (hk : r.kind = .copy) (hd : r.demand = .node m) {wants : List (List Poly)}
+    (h : groupTemplates env o faces entries r = .ok wants) :
+    ∃ p, env.body.faces.find? (·.index == m) = some p ∧ ∃ ws, wants = [ws] ∧
+      gatedBy env o r.gate
+        [(placed o p (((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0))
+            true).wordOf +
+          (placed o p (((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0))
+            false).wordOf] = .ok ws := by
+  unfold groupTemplates at h
+  simp only [hk, hd] at h
+  cases hfind : List.find? (fun x => x.index == m) env.body.faces with
+  | none =>
+    rw [hfind] at h
+    cases h
+  | some p =>
+    rw [hfind] at h
+    simp only [pure, Except.pure, bind, Except.bind] at h
+    split at h
+    · cases h
+    · rename_i ws hws
+      simp only [Except.ok.injEq] at h
+      exact ⟨p, rfl, ws, h.symm, hws⟩
+
+/-- A column Π fixes holds its shape's value on every row, the same at every height. -/
+theorem pinned_value {t : Table} {VT : ℕ → ℕ → GF256} {nv : ℕ}
+    (hfix : List.Forall (fun f => f.Holds VT nv) t.fixed)
+    (hshapes : (t.fixed.all fun f => !(f.shape matches .lastRow | .custom _)) = true)
+    {c : ℕ} {shape : FixedShape} (hpin : t.pin c = some shape) {r : ℕ} (hr : r < 2 ^ nv)
+    (n : ℕ) : VT c r = shape.valueAtRow r n := by
+  unfold Table.pin at hpin
+  obtain ⟨f, hf, rfl⟩ := Option.map_eq_some_iff.mp hpin
+  have hmem := List.mem_of_find?_eq_some hf
+  have hcol : f.col = c := by simpa using List.find?_some hf
+  have hval := (List.forall_iff_forall_mem.mp hfix) f hmem r hr
+  have hkind := List.all_eq_true.mp hshapes f hmem
+  rw [hcol] at hval
+  rw [hval]
+  obtain ⟨col, shape⟩ := f
+  cases shape with
+  | lastRow => simp at hkind
+  | custom bits => simp at hkind
+  | _ => exact valueAtRow_height rfl r nv n
+
+end Roots
+
+section Copied
+
+/-- A committed value read live on a later row than its own: its copies carry it there. Its
+placement holds the value on its own row of a block, and some value of its type on every row of
+the trace; with `copies` and `roots` accepted, it holds the value on the row it is read on. -/
+theorem copied_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+    {h : Certificate.Height} {n : ℕ} {P : ℕ → ℕ → GF256} {nv : ℕ} {pub : List GF256}
+    (hP : t.Holds P nv pub)
+    (hshapes : (t.fixed.all fun f => !(f.shape matches .lastRow | .custom _)) = true)
+    (hfit : h.blocks * h.block ≤ 2 ^ nv)
+    (hcop : copies env lv t o h n env.body = .ok ())
+    (hroots : roots env lv t o (arena t.ast rootCap) = .ok ())
+    (hbase : ∀ p ∈ env.body.faces, env.base.nodes ≤ p.index)
+    {k q row : ℕ} (hread : (k, q, row) ∈ lv.reads.toList) (hk : k < env.table.nodes.length)
+    {p : Certificate.Place}
+    (hfind : env.body.faces.find? (·.index == env.base.nodes + k) = some p)
+    (hc : p.count ≤ 256) {blk : ℕ} (hblk : blk < h.blocks) {val : Graph.Value} (hv : Fits val)
+    (hsome : ∀ R, R < 2 ^ nv → ∃ val' : Graph.Value, val'.scalar = val.scalar ∧ Fits val' ∧
+      Hold (rowView (t.virtualTrace P) (2 ^ nv) R)
+        (placed o p (((env.table.nodes[k]?).map (·.ty)).getD (.int 0)) false) val')
+    (hold : Hold (rowView (t.virtualTrace P) (2 ^ nv)
+      (blk * h.block + (env.frameRow ((env.scopes[k]?).getD none) q + env.row k)))
+      (placed o p (((env.table.nodes[k]?).map (·.ty)).getD (.int 0)) false) val) :
+    Hold (rowView (t.virtualTrace P) (2 ^ nv) (blk * h.block + row))
+      (placed o p (((env.table.nodes[k]?).map (·.ty)).getD (.int 0)) false) val := by
+  set VT := t.virtualTrace P
+  set ty := ((env.table.nodes[k]?).map (·.ty)).getD (.int 0)
+  have hpmem := List.mem_of_find?_eq_some hfind
+  have hpidx : p.index = env.base.nodes + k := by simpa using List.find?_some hfind
+  obtain ⟨hface, -⟩ := copies_read hcop hread
+  obtain ⟨hle, hpast⟩ := hface ⟨p, hpmem, by omega⟩ hk
+  rcases Nat.eq_or_lt_of_le hle with heq | hlt
+  · rw [← heq]
+    exact hold
+  obtain ⟨last, gate, hrow, hcar, horigin⟩ := hpast hlt
+  obtain ⟨hlast, hgate⟩ := carried_rows hcar
+  have hsome_gate : ∃ g, gate = some g := by
+    rcases hgate with hg | ⟨s, -, -, -, hg, -⟩
+    · exact ⟨_, hg⟩
+    · exact ⟨_, hg⟩
+  obtain ⟨g, rfl⟩ := hsome_gate
+  obtain ⟨r, hr, hkind, m, hdem, hmk, hrg⟩ := horigin g rfl
+  obtain ⟨faces, entries, -, -, hgroups, -, -⟩ := roots_hold hroots hP.2.1
+  obtain ⟨wants, hwants, w, hw, -, hvan⟩ :=
+    hgroups r hr (fun m' hk' _ => by rw [hkind] at hk'; cases hk')
+  obtain ⟨p', hfind', ws, rfl, hgated⟩ := copy_template hkind hdem hwants
+  rw [List.mem_singleton] at hw
+  subst hw
+  have hm : m = env.base.nodes + k := by
+    have := hbase p' (List.mem_of_find?_eq_some hfind')
+    have hp'idx : p'.index = m := by simpa using List.find?_some hfind'
+    omega
+  subst hm
+  rw [hfind] at hfind'
+  cases hfind'
+  rw [Nat.add_sub_cancel_left, hrg] at hgated
+  have hstop : blk * h.block + row < 2 ^ nv := by
+    have : blk * h.block + h.block ≤ h.blocks * h.block := by
+      rw [← Nat.succ_mul]
+      exact Nat.mul_le_mul_right _ hblk
+    omega
+  have hxp : Proper ((placed o p ty true).wordOf + (placed o p ty false).wordOf).terms :=
+    (add_eval (fun _ => 0) (placed_proper o p ty true hc) (placed_proper o p ty false hc)).2
+  refine copy_carries VT hc hstop (by omega) (fun R h1 h2 => ?_) hv
+    (fun R h1 h2 => hsome R (by omega)) hold
+  refine gated_vanish hgated hxp (fun x hx => hvan R (by omega) x hx) (fun s c hs hctl => ?_)
+  subst hs
+  rcases hgate with hg | ⟨s', s'', control, shape, hg, hgfind, hpin, hon⟩
+  · cases hg
+  · cases hg
+    obtain ⟨s3, col, hcfind, rfl⟩ := control_column hctl
+    rw [hgfind, Option.some.injEq, Prod.mk.injEq] at hcfind
+    obtain ⟨-, rfl⟩ := hcfind
+    rw [(eval_column VT (2 ^ nv) R o control).1,
+      pinned_value (VT := VT) hP.2.2.2 hshapes hpin (by omega) n]
+    have := hon (R - blk * h.block) (by omega) (by omega) blk hblk
+    rwa [show blk * h.block + (R - blk * h.block) = R by omega] at this
+
+end Copied
+
+end Heka.Sound
