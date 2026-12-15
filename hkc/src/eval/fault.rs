@@ -419,6 +419,10 @@ pub(crate) enum Fault {
     /// A witness integer no width reaches, by the binding that holds it.
     OpenWidth(Option<Sym>),
 
+    /// A value the source computes as an exact integer,
+    /// which the circuit would compute at this type.
+    Exact { ty: Tag, start: Option<Span> },
+
     /// A `hint` no constraint reads.
     UnreadHint,
 
@@ -431,11 +435,29 @@ pub(crate) enum Fault {
     /// A loop binding whose shape changes between iterations.
     Grows(Option<Sym>),
 
+    /// A loop binding with no type that holds values of this type,
+    /// whose start or a `recur` value is a static integer.
+    UntypedState(Option<Sym>, Tag),
+
     /// A loop whose every arm recurs.
     NoExit,
 
     /// The arms of a selecting `if`, of two shapes.
     ArmShapes,
+
+    /// A static integer arm of a selecting `if`
+    /// beside an arm of this type.
+    UntypedArm(Tag),
+
+    /// A `hint` under a witness condition.
+    HintUnderWitness,
+
+    /// A `hint` of a static integer.
+    IntegerHint,
+
+    /// A static integer item of a column `nth`, `get` or a call
+    /// reads at a fixed index, beside items of this type.
+    UntypedItem(&'static str, Tag),
 
     /// A value with no circuit form in an arm of a selecting `if`.
     Unselectable(Tag),
@@ -507,6 +529,13 @@ pub(crate) type Result<T> = core::result::Result<T, Error>;
 /// through and the values a failed check saw.
 pub(crate) fn diagnostic(interp: &Interpreter, error: Error) -> Diagnostic {
     let mut diagnostic = Diagnostic::error(error.span, message(interp, error.fault));
+
+    if let Fault::Exact {
+        start: Some(start), ..
+    } = error.fault
+    {
+        diagnostic = diagnostic.with_note(start, "the integer starts here");
+    }
 
     if let Some(span) = error.span {
         for detail in &interp.detail {
@@ -869,6 +898,14 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::OpenWidth(None) => {
             String::from("width of this value cannot be inferred: give it a type")
         }
+        Fault::Exact { ty, .. } => {
+            let ty = type_word(interp, ty);
+
+            format!(
+                "source computes this integer exactly, and the circuit would compute it \
+                 as {ty}: give the integer its type where it starts, `(as {ty} ...)`"
+            )
+        }
         Fault::UnreadHint => String::from("no constraint reads this `hint`"),
         Fault::UnmarkedHint => String::from(
             "`hint` leaves its value to the prover: mark the form `^:unsafe (hint ...)`, \
@@ -886,6 +923,40 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         ),
         Fault::NoExit => String::from("loop never exits: every arm of its body recurs"),
         Fault::ArmShapes => String::from("arms of a selecting `if` differ in shape"),
+        Fault::UntypedArm(tag) => {
+            let ty = type_word(interp, tag);
+
+            format!(
+                "selecting `if` joins a static integer arm to a {ty} one: \
+                 give the integer its type, `(as {ty} ...)`"
+            )
+        }
+        Fault::HintUnderWitness => String::from(
+            "`hint` under a witness condition: take the hint before the `if`, `(hint (if c a b))`",
+        ),
+        Fault::IntegerHint => String::from(
+            "`hint` takes words and field elements: give the static integer its type with `as`",
+        ),
+        Fault::UntypedItem(op, tag) => {
+            let ty = type_word(interp, tag);
+
+            format!(
+                "`{op}` reads a fixed index of items joining a static integer to {ty}: \
+                 give the integer its type, `(as {ty} ...)`"
+            )
+        }
+        Fault::UntypedState(sym, tag) => {
+            let ty = type_word(interp, tag);
+            let binding = match sym {
+                Some(sym) => format!("loop binding `{}`", name(sym)),
+                None => String::from("loop binding"),
+            };
+
+            format!(
+                "{binding} joins a static integer to {ty}: give the integer its type, \
+                 `(as {ty} ...)`"
+            )
+        }
         Fault::Unselectable(tag) => format!(
             "selecting `if` cannot choose {}: its arms hold bits, words, \
              field elements and their collections",

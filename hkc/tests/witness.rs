@@ -372,7 +372,7 @@ const READERS: [(&str, &[&str]); 53] = [
     (
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
            (loop [i 0, ^u32 a 0]\n\
-             (if (< i 4) (recur (inc i) (+% (+% a a) (if (> i 0) (nth xs (- i 1)) 0))) (publish a))))",
+             (if (< i 4) (recur (inc i) (+% (+% a a) (if (> i 0) (nth xs (- i 1)) (as u32 0)))) (publish a))))",
         &["[1 2 3 4]"],
     ),
     (
@@ -394,14 +394,14 @@ const READERS: [(&str, &[&str]); 53] = [
     (
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
            (loop [i 0, ^u32 a 0]\n\
-             (if (< i 3) (recur (inc i) (+% (+% a a) (if (= (mod i 2) 0) (nth xs (+ i 0)) 0))) (publish a))))",
+             (if (< i 3) (recur (inc i) (+% (+% a a) (if (= (mod i 2) 0) (nth xs (+ i 0)) (as u32 0)))) (publish a))))",
         &["[1 2 3 4]"],
     ),
     (
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
-           (loop [i 0, ^u32 a 0]\n\
+           (loop [i (as u8 0), ^u32 a 0]\n\
              (if (< i 2)\n\
-               (recur (inc i) (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) (+% (+% b b) (nth xs (as u8 (+ i j))))) b)))\n\
+               (recur (inc i) (loop [j (as u8 0), ^u32 b a] (if (< j 2) (recur (inc j) (+% (+% b b) (nth xs (as u8 (+ i j))))) b)))\n\
                (publish a))))",
         &["[1 2 3 4]"],
     ),
@@ -1412,6 +1412,18 @@ fn zero_divisor_corpus() {
     );
 
     assert_eq!(session.forged("c", &inputs, |_| {}), []);
+}
+
+#[test]
+fn unread_check_refuses() {
+    let source = "(defcircuit c [^:secret ^gf8 x]\n\
+                    (let [y (inv x)]\n\
+                      (publish x)))";
+
+    corpus(source, &["(as gf8 3)"]);
+
+    let mut session = Session::new(&[("test.hk", source)]);
+    assert_ne!(session.forged("c", &["(as gf8 0)"], |_| {}), [], "{source}");
 }
 
 #[test]

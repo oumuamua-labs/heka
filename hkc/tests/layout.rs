@@ -559,7 +559,7 @@ fn nested_loop_run_selector_takes_control_bit() {
 fn untyped_pinned_accumulator_settles_as_witness() {
     let text = laid_out(
         "(defcircuit c [^:secret ^u32 x]\n\
-           (loop [i 0, ^{:store b32} acc 0] (if (< i 4) (recur (inc i) (+% acc x)) (publish acc))))",
+           (loop [i 0, ^{:store b32} acc (as u32 0)] (if (< i 4) (recur (inc i) (+% acc x)) (publish acc))))",
         "c",
     );
 
@@ -679,9 +679,9 @@ fn fixed_bus_key_keeps_its_own_column() {
 fn gather_takes_one_hot_index_and_commits_when_published() {
     let text = laid_out(
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
-           (loop [i 0, ^u32 acc 0]\n\
+           (loop [i (as u8 0), ^u32 acc 0]\n\
              (if (< i 2)\n\
-               (recur (inc i) (loop [j 0, ^u32 b acc] (if (< j 2) (recur (inc j) (publish (nth xs (as u8 (+ i j))))) b)))\n\
+               (recur (inc i) (loop [j (as u8 0), ^u32 b acc] (if (< j 2) (recur (inc j) (publish (nth xs (as u8 (+ i j))))) b)))\n\
                (publish acc))))",
         "c",
     );
@@ -730,9 +730,9 @@ fn values_read_one_way_take_one_entry() {
 fn committed_gather_past_degree_budget_commits_its_heaviest_element() {
     let text = laid_out(
         "(defcircuit c [^:secret ^gf64 x]\n\
-           (loop [i 0, ^gf64 a x]\n\
+           (loop [i (as u8 0), ^gf64 a x]\n\
              (if (< i 2)\n\
-               (recur (inc i) (loop [j 0, ^gf64 b a] (if (< j 2) (recur (inc j) (publish (nth [(* (* b b) b) (* b b) b x] (as u8 (+ i j))))) b)))\n\
+               (recur (inc i) (loop [j (as u8 0), ^gf64 b a] (if (< j 2) (recur (inc j) (publish (nth [(* (* b b) b) (* b b) b x] (as u8 (+ i j))))) b)))\n\
                (publish a))))",
         "c",
     );

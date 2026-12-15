@@ -14,7 +14,7 @@
   (publish ((sponge/sponge keccak/f1600 {:rate 17 :width 25 :out 4}) blocks)))
 
 (defcircuit flat [^:secret ^[u64 34] lanes]
-  (publish (loop [i 0, s (vec (repeat 25 0))]
+  (publish (loop [i 0, s (vec (repeat 25 (as u64 0)))]
              (if (< i 2)
                (let [block (mapv (fn [j] (lanes (+ (* 17 i) j))) (range 17))
                      absorbed (vec (concat (map xor (take 17 s) block) (drop 17 s)))]

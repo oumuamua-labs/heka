@@ -34,7 +34,7 @@
 (defn ^:table compress
   [^[u32 8] h, ^[u32 16] m, ^u64 t, ^u32 len, ^u32 flags]
   (loop [r 0
-         v (vec (concat h (take 4 IV) [(slice t 0 32) (slice t 32 64) len flags]))
+         ^[u32 16] v (vec (concat h (take 4 IV) [(slice t 0 32) (slice t 32 64) len flags]))
          m m]
     (if (< r 7)
       (recur (inc r) (round v m) (mapv m PERM))

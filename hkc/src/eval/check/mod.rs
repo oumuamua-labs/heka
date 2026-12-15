@@ -296,6 +296,10 @@ impl Check {
         span: Span,
         operands: &[&Value],
     ) -> Result<Term> {
+        if let (Op::Prim(_), Scalar::Int(var)) = (op, ty) {
+            self.graph.compute(var)?;
+        }
+
         let mut lead: Option<(Phase, Seed)> = None;
         let mut args = mem::take(&mut self.scratch);
 
@@ -737,6 +741,18 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
 
     let mut live = Live::new(check.graph.len());
     let mut work = mem::take(&mut check.sinks);
+    let mut inputs = Vec::new();
+
+    for id in check.graph.ids() {
+        if check.graph.data(id).phase == Phase::Witness
+            && check
+                .graph
+                .entry(id, &mut inputs)
+                .is_some_and(prim::Entry::checks)
+        {
+            work.push(id);
+        }
+    }
 
     while let Some(id) = work.pop() {
         if !live.insert(id) {
@@ -811,8 +827,6 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
             return Err(Error::from(Fault::OpenWidth(name)).at(data.span));
         }
     }
-
-    let mut inputs = Vec::new();
 
     let exposed = check.exposed.iter().find_map(|&(id, test)| {
         let data = check.graph.data(id);
@@ -924,9 +938,9 @@ pub(crate) fn leave_arm(interp: &mut Interpreter) -> Vec<Call> {
     }
 }
 
-/// Refuses `op` under a witness condition, with a note
-/// naming the witness value the condition reads.
-pub(crate) fn exposed(interp: &mut Interpreter, op: &'static str) -> Result<()> {
+/// Refuses with `fault` under a witness condition, with a
+/// note naming the witness value the condition reads.
+pub(crate) fn exposed(interp: &mut Interpreter, fault: Fault) -> Result<()> {
     match interp
         .check
         .as_deref()
@@ -935,7 +949,7 @@ pub(crate) fn exposed(interp: &mut Interpreter, op: &'static str) -> Result<()> 
         Some(test) => {
             note(interp, test);
 
-            Err(Fault::UnderWitness(op).into())
+            Err(fault.into())
         }
         None => Ok(()),
     }
@@ -1888,7 +1902,7 @@ fn start_passes(interp: &mut Interpreter, index: usize) -> Result<Vec<Value>> {
 
     let check = check.as_deref_mut().ok_or_else(idle)?;
 
-    let Check { graph, loops, .. } = check;
+    let loops = &mut check.loops;
 
     let (table, span) = (loops[index].table, loops[index].span);
 
@@ -1924,7 +1938,7 @@ fn start_passes(interp: &mut Interpreter, index: usize) -> Result<Vec<Value>> {
 
             leaves.push(Leaf {
                 phase,
-                kind: kind_of(graph, leaf),
+                kind: leaf.kind().unwrap_or(Kind::Int),
             });
 
             Ok(())
@@ -2028,7 +2042,7 @@ fn states(
 
                     Ok(())
                 }
-                (None, _, _) => join_kind(&check.graph, known.kind, value).map(drop),
+                (None, _, _) => join_kind(known.kind, value).map(drop),
             };
 
             held.map_err(|error| error.at(binding.span))?;
@@ -2126,7 +2140,7 @@ fn settle(interp: &mut Interpreter, index: usize) -> Result<bool> {
                     states[leaf],
                     start,
                     value,
-                    binding.span,
+                    binding,
                 )
                 .map_err(|error| error.at(binding.span))?;
 
@@ -2155,11 +2169,11 @@ fn join_leaf(
     state: Option<TermId>,
     start: &Value,
     value: &Value,
-    span: Span,
+    binding: &Binding,
 ) -> Result<bool> {
     let mut moved = false;
 
-    let kind = join_kind(graph, known.kind, value)?;
+    let kind = join_kind(known.kind, value)?;
 
     if kind != known.kind {
         known.kind = kind;
@@ -2173,7 +2187,7 @@ fn join_leaf(
                 pending.push(Pending {
                     var,
                     need: Need::Fits(*int),
-                    span,
+                    span: binding.span,
                 });
             }
         }
@@ -2197,6 +2211,13 @@ fn join_leaf(
             .term()
             .map_or(Phase::Fixed, |term| term.phase.max(Phase::Fixed));
         moved = true;
+    }
+
+    let bare = matches!(start.0, Repr::Int(_)) || matches!(value.0, Repr::Int(_));
+    let typed = matches!(known.kind, Kind::Word(_) | Kind::Field(_));
+
+    if binding.ty.is_none() && bare && typed {
+        return Err(Fault::UntypedState(binding.name, known.kind.tag()).into());
     }
 
     Ok(moved)
@@ -2289,7 +2310,7 @@ fn report(interp: &mut Interpreter, index: usize, exit: &Value) -> Result<()> {
 
     each_leaf(meter, exit, &mut |leaf| {
         leaves.push(check.graph.arg(leaf)?);
-        kinds.push(kind_of(&check.graph, leaf));
+        kinds.push(leaf.kind().unwrap_or(Kind::Int));
 
         Ok(())
     })?;
@@ -2389,11 +2410,24 @@ fn merge(interp: &mut Interpreter, test: Term, a: &Value, b: &Value, span: Span)
 }
 
 fn choose(interp: &mut Interpreter, test: Term, a: &Value, b: &Value, span: Span) -> Result<Value> {
+    let typed = |value: &Value| match value.kind() {
+        Some(kind @ (Kind::Word(_) | Kind::Field(_))) => Some(kind.tag()),
+        _ => None,
+    };
+
+    let joined = match (&a.0, &b.0) {
+        (Repr::Int(_), Repr::Int(_)) => None,
+        (Repr::Int(_), _) => typed(b),
+        (_, Repr::Int(_)) => typed(a),
+        _ => None,
+    };
+
+    if let Some(tag) = joined {
+        return Err(Fault::UntypedArm(tag).into());
+    }
+
     if a.term().is_none() && b.term().is_none() && equal_numbers(a, b) {
-        return match a.0 {
-            Repr::Int(_) => Ok(b.clone()),
-            _ => Ok(a.clone()),
-        };
+        return Ok(a.clone());
     }
 
     let kind = pair("if", a, b)?.kind();
@@ -2469,16 +2503,7 @@ fn refuses_term(fault: Fault) -> bool {
     )
 }
 
-fn kind_of(graph: &Graph, value: &Value) -> Kind {
-    match &value.0 {
-        Repr::Word(word) => Kind::Word(word.width()),
-        Repr::Field(field) => Kind::Field(field.tower()),
-        Repr::Term(term) => Kind::of(graph.resolve(term.ty)),
-        _ => Kind::Int,
-    }
-}
-
-fn join_kind(graph: &Graph, kind: Kind, value: &Value) -> Result<Kind> {
+fn join_kind(kind: Kind, value: &Value) -> Result<Kind> {
     match (&value.0, kind) {
         (Repr::Int(int), Kind::Word(width)) if Word::from_static(width, *int).is_none() => {
             return Err(Fault::DoesNotFit {
@@ -2497,7 +2522,7 @@ fn join_kind(graph: &Graph, kind: Kind, value: &Value) -> Result<Kind> {
         _ => {}
     }
 
-    match (kind, kind_of(graph, value)) {
+    match (kind, value.kind().unwrap_or(Kind::Int)) {
         (Kind::Int, other) | (other, Kind::Int) => Ok(other),
         (a, b) if a == b => Ok(a),
         (a, b) => Err(Fault::Mismatch {

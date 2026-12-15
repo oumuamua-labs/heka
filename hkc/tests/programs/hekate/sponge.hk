@@ -6,7 +6,7 @@
 
 (defn sponge [perm {:keys [rate width out]}]
   (fn [blocks]
-    (loop [i 0, s (vec (repeat width 0))]
+    (loop [i 0, s (vec (repeat width (as u64 0)))]
       (if (< i (count blocks))
         (let [absorbed (vec (concat (map xor (take rate s) (blocks i)) (drop rate s)))]
           (recur (inc i) (perm absorbed)))

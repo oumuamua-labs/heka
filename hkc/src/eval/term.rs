@@ -8,7 +8,7 @@ use heka_rt::shape::Pack;
 use crate::source::Span;
 use crate::syntax::forest::Sym;
 
-use super::fault::{Fault, Result};
+use super::fault::{Error, Fault, Result};
 use super::prim::{self, Entry, Input};
 use super::value::{Kind, Repr, Value};
 
@@ -191,8 +191,8 @@ pub(crate) struct TermData {
 /// A width variable of the graph.
 #[derive(Clone, Copy, Debug)]
 enum Width {
-    /// Unknown, the root of a set of this many variables.
-    Open(u32),
+    /// Unknown, the root of a set of variables.
+    Open { size: u32, computed: bool },
 
     /// A word of this width.
     Word(u8),
@@ -321,7 +321,10 @@ impl Graph {
     pub(crate) fn width(&mut self) -> Result<u32> {
         let var = u32::try_from(self.widths.len()).map_err(|_| Fault::Full)?;
 
-        self.widths.push(Width::Open(1));
+        self.widths.push(Width::Open {
+            size: 1,
+            computed: false,
+        });
 
         Ok(var)
     }
@@ -354,17 +357,42 @@ impl Graph {
             Scalar::Field(tower) => Width::Field(tower),
         };
 
-        match self.resolve(Scalar::Int(root)) {
-            Scalar::Int(_) => {
+        match (self.widths[root as usize], self.resolve(Scalar::Int(root))) {
+            (Width::Open { computed: true, .. }, _) => Err(self.exact(root, ty)),
+            (_, Scalar::Int(_)) => {
                 self.set(root, known);
                 Ok(())
             }
-            have if have == ty => Ok(()),
-            have => Err(Fault::Mismatch {
+            (_, have) if have == ty => Ok(()),
+            (_, have) => Err(Fault::Mismatch {
                 expected: Kind::of(have).tag(),
                 got: Kind::of(ty).tag(),
             }
             .into()),
+        }
+    }
+
+    /// Records that integer arithmetic computes on the set
+    /// of `var`, refusing the set once it has taken a type.
+    pub(crate) fn compute(&mut self, var: u32) -> Result<()> {
+        let root = self.root(var);
+        match self.widths[root as usize] {
+            Width::Open {
+                computed: false,
+                size,
+            } => {
+                self.set(
+                    root,
+                    Width::Open {
+                        size,
+                        computed: true,
+                    },
+                );
+
+                Ok(())
+            }
+            Width::Open { .. } => Ok(()),
+            _ => Err(self.exact(root, self.resolve(Scalar::Int(root)))),
         }
     }
 
@@ -376,18 +404,33 @@ impl Graph {
         }
 
         match (self.widths[a as usize], self.widths[b as usize]) {
-            (Width::Open(x), Width::Open(y)) => {
+            (
+                Width::Open {
+                    size: x,
+                    computed: p,
+                },
+                Width::Open {
+                    size: y,
+                    computed: q,
+                },
+            ) => {
                 let (child, root) = match x < y {
                     true => (a, b),
                     false => (b, a),
                 };
 
                 self.set(child, Width::Link(root));
-                self.set(root, Width::Open(x.saturating_add(y)));
+                self.set(
+                    root,
+                    Width::Open {
+                        size: x.saturating_add(y),
+                        computed: p || q,
+                    },
+                );
 
                 Ok(())
             }
-            (Width::Open(_), _) => self.fix(a, self.resolve(Scalar::Int(b))),
+            (Width::Open { .. }, _) => self.fix(a, self.resolve(Scalar::Int(b))),
             _ => self.fix(b, self.resolve(Scalar::Int(a))),
         }
     }
@@ -427,5 +470,18 @@ impl Graph {
         self.trail.push((var, self.widths[var as usize]));
 
         self.widths[var as usize] = width;
+    }
+
+    fn exact(&self, root: u32, ty: Scalar) -> Error {
+        let start = self.terms.iter().find_map(|data| match data.ty {
+            Scalar::Int(var) if self.root(var) == root => Some(data.span),
+            _ => None,
+        });
+
+        Fault::Exact {
+            ty: Kind::of(ty).tag(),
+            start,
+        }
+        .into()
     }
 }

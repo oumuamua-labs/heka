@@ -399,7 +399,7 @@ fn call_in_nested_loop_emits_on_each_run() {
 }
 
 #[test]
-fn table_past_two_to_the_thirty_one_rows_is_refused_at_its_call() {
+fn table_past_two_to_thirty_one_rows_is_refused_at_its_call() {
     assert_eq!(
         scheduled(
             "(defn ^:table g [^u32 x] (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) (+% a 1)) a)))\n\

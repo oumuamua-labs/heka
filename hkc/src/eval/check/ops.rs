@@ -168,7 +168,7 @@ pub(crate) fn stream(
 /// must be witness, the verifier knowing any other,
 /// and each one becomes a sink a constraint reads.
 pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Result<Value> {
-    exposed(interp, "publish")?;
+    exposed(interp, Fault::UnderWitness("publish"))?;
 
     if !value.holds_term() {
         return Err(Fault::Known(Phase::Static).into());
@@ -216,14 +216,19 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Re
 /// Gives each number in `value` a witness term the prover fills
 /// from it, which the check refuses at its end if no constraint reads.
 pub(crate) fn hint(interp: &mut Interpreter, value: &Value, span: Span) -> Result<Value> {
+    exposed(interp, Fault::HintUnderWitness)?;
+
     rebuild(interp, value, &mut |interp, leaf| {
         let check = interp.check.as_deref_mut().ok_or_else(idle)?;
 
         let ty = match &leaf.0 {
+            Repr::Term(Term {
+                ty: Scalar::Int(_), ..
+            }) => return Err(Fault::IntegerHint.into()),
             Repr::Term(term) => term.ty,
             Repr::Word(word) => Scalar::Word(word.width()),
             Repr::Field(field) => Scalar::Field(field.tower()),
-            _ => Scalar::Int(check.graph.width()?),
+            _ => return Err(Fault::IntegerHint.into()),
         };
 
         let arg = check.graph.arg(leaf)?;
@@ -292,6 +297,12 @@ fn column_type<'a>(
     let Some((widest, kind)) = joined else {
         return Err(Fault::Index { index: 0, count: 0 }.into());
     };
+
+    if matches!(kind, Kind::Word(_) | Kind::Field(_))
+        && column.clone().any(|value| matches!(value.0, Repr::Int(_)))
+    {
+        return Err(Fault::UntypedItem(op, kind.tag()).into());
+    }
 
     for value in column.clone() {
         pair(op, widest, value)?;

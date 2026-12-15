@@ -313,6 +313,121 @@ fn every_rule_rejects_its_program() {
              test.hk:1:30: note: witness: it reads `w`, secret parameter\n",
         ),
         (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (publish (if w x 146)))",
+            &[],
+            "test.hk:1:57: error: selecting `if` joins a static integer arm to a u8 one: give \
+             the integer its type, `(as u8 ...)`\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^u8 x] (let [z (if (= x (as u8 0)) 0 (as u8 0))] \
+             (publish (+% z x))))",
+            &[],
+            "test.hk:1:40: error: selecting `if` joins a static integer arm to a u8 one: give \
+             the integer its type, `(as u8 ...)`\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^u8 x] (loop [i 0, ^u8 acc x] (if (< i 2) \
+             (let [y (nth [x 200] i)] (assert (< (+% y 100) 250)) (recur (inc i) acc)) \
+             (publish acc))))",
+            &[],
+            "test.hk:1:75: error: `nth` reads a fixed index of items joining a static integer \
+             to u8: give the integer its type, `(as u8 ...)`\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^u8 x ^:secret ^u8 w] (let [y (if (= w (as u8 0)) \
+             ^:unsafe (hint (+% x (as u8 1))) ^:unsafe (hint x))] (assert (< y (as u8 200))) \
+             (publish y)))",
+            &[],
+            "test.hk:1:84: error: `hint` under a witness condition: take the hint before the \
+             `if`, `(hint (if c a b))`\n\
+             test.hk:1:59: note: witness: it reads `w`, secret parameter\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^u8 x] (publish (loop [i 0 a 0] (if (< i 2) \
+             (recur (inc i) (+% a x)) a))))",
+            &[],
+            "test.hk:1:52: error: loop binding `a` joins a static integer to u8: give the \
+             integer its type, `(as u8 ...)`\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (let [r (if w 1 0)] \
+             (assert (<= (+% r 255) 255)) (publish (+% x r))))",
+            &[],
+            "test.hk:1:106: error: source computes this integer exactly, and the circuit would \
+             compute it as u8: give the integer its type where it starts, `(as u8 ...)`\n\
+             test.hk:1:56: note: the integer starts here\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (let [r (if w 1 0)] \
+             (assert (<= (+% r 255) 255)) (publish (+% x (as u8 r)))))",
+            &[],
+            "test.hk:1:112: error: source computes this integer exactly, and the circuit would \
+             compute it as u8: give the integer its type where it starts, `(as u8 ...)`\n\
+             test.hk:1:56: note: the integer starts here\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (let [r (if w 1 0)] \
+             (publish (+% x r)) (assert (<= (+% r 255) 255))))",
+            &[],
+            "test.hk:1:99: error: source computes this integer exactly, and the circuit would \
+             compute it as u8: give the integer its type where it starts, `(as u8 ...)`\n\
+             test.hk:1:56: note: the integer starts here\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (let [r (if w 1 0)] \
+             (publish (+% x r)) (publish (+% x (loop [k 0 c r] \
+             (if (< k 2) (recur (inc k) (+% c 255)) c))))))",
+            &[],
+            "test.hk:1:145: error: source computes this integer exactly, and the circuit would \
+             compute it as u8: give the integer its type where it starts, `(as u8 ...)`\n\
+             test.hk:1:56: note: the integer starts here\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^gf64 x] (publish (loop [i 0 ^gf64 a x] (if (< i 3) \
+             (recur (inc i) (* a (as gf64 (as u64 (+ i 2))))) a))))",
+            &[],
+            "test.hk:1:106: error: source computes this integer exactly, and the circuit would \
+             compute it as u64: give the integer its type where it starts, `(as u64 ...)`\n\
+             test.hk:1:50: note: the integer starts here\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^u32 h] (publish (loop [i 0 ^u32 a h] (if (< i 2) \
+             (recur (inc i) (+% a (+% (nth [1 0xFFFFFFFF] i) 1))) a))))",
+            &[],
+            "test.hk:1:90: error: source computes this integer exactly, and the circuit would \
+             compute it as u32: give the integer its type where it starts, `(as u32 ...)`\n\
+             test.hk:1:100: note: the integer starts here\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^u8 x] \
+             (let [h ^:unsafe (hint 5)] (assert= h (as u8 5)) (publish (concat h x))))",
+            &[],
+            "test.hk:1:49: error: `hint` takes words and field elements: give the static integer \
+             its type with `as`\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] \
+             (let [h ^:unsafe (hint (if w 1 0))] (publish (+% x h))))",
+            &[],
+            "test.hk:1:65: error: `hint` takes words and field elements: give the static integer \
+             its type with `as`\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (let [s (if w 1 0)] \
+             (publish (+% x s)) (publish (concat s x))))",
+            &[],
+            "test.hk:1:96: error: `concat` takes collection, got witness integer\n\
+             test.hk:1:56: note: witness: it reads `w`, secret parameter\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^gf8 y] (let [z (if w y (inv y))] (publish y)))",
+            &[],
+            "test.hk:1:65: error: `inv` under a witness condition: the circuit computes both \
+             arms, and its check would hold in the arm the condition skips; compute it before \
+             the `if`\n\
+             test.hk:1:30: note: witness: it reads `w`, secret parameter\n",
+        ),
+        (
             "(defcircuit c [^:secret ^u32 i] (publish ([1 2 3] i)))",
             &[],
             "test.hk:1:42: error: vector index must be static or fixed, got witness u32: \
@@ -444,7 +559,14 @@ fn every_rule_rejects_its_program() {
         (
             "(defcircuit c [^:secret ^bit w] (let [x (if w 3 5)] (assert= (+ x 300) (as u8 7))))",
             &[],
-            "test.hk:1:62: error: 300 does not fit u8\n",
+            "test.hk:1:53: error: source computes this integer exactly, and the circuit would \
+             compute it as u8: give the integer its type where it starts, `(as u8 ...)`\n\
+             test.hk:1:41: note: the integer starts here\n",
+        ),
+        (
+            "(defcircuit c [^:secret ^bit w ^:secret ^u8 z] (publish (+% z (if w 3 300))))",
+            &[],
+            "test.hk:1:63: error: 300 does not fit u8\n",
         ),
         (
             "(defcircuit c [^:secret ^gf128 y ^:secret ^bit w ^:secret ^u32 z] \
@@ -485,7 +607,8 @@ fn every_rule_rejects_its_program() {
             "(defcircuit c [^:secret ^u8 x] (publish (loop [i 0 a 300] \
              (if (< i 3) (recur (inc i) (+% x (as u8 1))) a))))",
             &[],
-            "test.hk:1:52: error: 300 does not fit u8\n",
+            "test.hk:1:52: error: loop binding `a` joins a static integer to u8: give the \
+             integer its type, `(as u8 ...)`\n",
         ),
         (
             "(defcircuit c [^:secret ^[u32 4] xs] (publish (loop [ys xs ^u32 acc 0] \
@@ -496,9 +619,9 @@ fn every_rule_rejects_its_program() {
         ),
         (
             "(defcircuit c [^:secret ^bit w ^:secret ^u64 y] \
-             (let [r (if w 1 (as u32 1))] (publish (+ y r))))",
+             (let [r (if w (as u32 1) (as u32 1))] (publish (+ y r))))",
             &[],
-            "test.hk:1:87: error: expected witness u64, got u32\n\
+            "test.hk:1:96: error: expected witness u64, got u32\n\
              test.hk:1:46: note: witness: it reads `y`, secret parameter\n",
         ),
         (
@@ -605,8 +728,11 @@ fn lawful_programs_check_clean() {
         "(defcircuit c [^:secret ^bit w ^:secret ^gf256 y] (publish (if w (+ y y) y)))",
         "(defcircuit c [^:secret ^gf256 y] (let [q (inv y)] (assert= (* q y) 1) (publish q)))",
         "(defcircuit c [^:secret ^u8 lo ^:secret ^u8 hi] (publish (concat lo hi)))",
-        "(defcircuit c [^:secret ^u8 x] \
-         (let [h ^:unsafe (hint 5)] (assert= h (as u8 5)) (publish (concat h x))))",
+        "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (publish (+% x (if w 1 0))))",
+        "(defcircuit c [^:secret ^bit w ^:secret ^u8 x] (let [r (if w (as u8 1) (as u8 0))] \
+         (assert (<= (+% r 255) 255)) (publish (+% x r))))",
+        "(defcircuit c [^:secret ^gf64 x] (publish (loop [i (as u64 0) ^gf64 a x] \
+         (if (< i 3) (recur (inc i) (* a (as gf64 (+ i 2)))) a))))",
     ]);
 }
 

@@ -507,16 +507,9 @@ fn concat(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value>
         return join(&words);
     }
 
-    let width = args.iter().try_fold(0u32, |total, arg| {
-        let kind = match &arg.0 {
-            Repr::Term(_) => check::resolved(interp, arg.clone()).kind(),
-            _ => arg.kind(),
-        };
-
-        match kind {
-            Some(Kind::Word(width)) => Some(total + u32::from(width)),
-            _ => None,
-        }
+    let width = args.iter().try_fold(0u32, |total, arg| match arg.kind() {
+        Some(Kind::Word(width)) => Some(total + u32::from(width)),
+        _ => None,
     });
 
     if let Some(width) = width
@@ -528,12 +521,8 @@ fn concat(interp: &mut Interpreter, args: &[Value], span: Span) -> Result<Value>
             .ok_or(Fault::WordWidth)?;
 
         let ty = Value(Repr::Type(Type::Uint(width)));
-        let resolved = args
-            .iter()
-            .map(|arg| check::resolved(interp, arg.clone()))
-            .collect();
 
-        return cast(interp, &ty, Value::vector(resolved)?, span);
+        return cast(interp, &ty, Value::vector(args.to_vec())?, span);
     }
 
     let mut items = Vec::new();
