@@ -22,20 +22,20 @@ authors = [
 heka-rt = { version = "=0.1.0", path = "heka-rt" }
 heka-std = { version = "=0.1.0", path = "heka-std" }
 hekate-math = { version = "=0.13.0", default-features = false }
-hekate-crypto = { version = "=0.39.0", default-features = false }
-hekate-core = { version = "=0.39.0", default-features = false }
-hekate-program = { version = "=0.39.0", default-features = false }
-hekate-verifier = { version = "=0.39.0", default-features = false }
-hekate-sdk = { version = "=0.39.0", default-features = false }
-hekate-gadgets = { version = "=0.39.0", default-features = false }
-hekate-prover-sys = { version = "=0.39.0", default-features = false }
-hekate-scribble = { version = "=0.39.0", default-features = false }
-hekate-testkit = { version = "=0.39.0", default-features = false }
-hekate-keccak = { version = "=0.12.0", default-features = false }
-hekate-aes = { version = "=0.12.0", default-features = false }
-hekate-sha2 = { version = "=0.5.0", default-features = false }
-hekate-rsa = { version = "=0.5.0", default-features = false }
-hekate-pqc = { version = "=0.13.0", default-features = false }
+hekate-crypto = { version = "=0.40.0", default-features = false }
+hekate-core = { version = "=0.40.0", default-features = false }
+hekate-program = { version = "=0.40.0", default-features = false }
+hekate-verifier = { version = "=0.40.0", default-features = false }
+hekate-sdk = { version = "=0.40.0", default-features = false }
+hekate-gadgets = { version = "=0.40.0", default-features = false }
+hekate-prover-sys = { version = "=0.40.0", default-features = false }
+hekate-scribble = { version = "=0.40.0", default-features = false }
+hekate-testkit = { version = "=0.40.0", default-features = false }
+hekate-keccak = { version = "=0.13.0", default-features = false }
+hekate-aes = { version = "=0.13.0", default-features = false }
+hekate-sha2 = { version = "=0.6.0", default-features = false }
+hekate-rsa = { version = "=0.6.0", default-features = false }
+hekate-pqc = { version = "=0.14.0", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
 subtle = { version = "2.6.1", default-features = false, features = ["i128"] }
@@ -44,6 +44,7 @@ keccak = "0.2"
 proptest = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = { version = "0.11", default-features = false }
 tempfile = "3.27"
 toml = "1.2"
 
