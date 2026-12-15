@@ -84,6 +84,14 @@ impl Schedule {
         self.timeline.calls[call as usize].row
     }
 
+    /// Gives the first rank of call `call` on each service
+    /// of its callee and the count of ranks it takes there.
+    pub(super) fn ranks(&self, call: u32) -> (u64, u64) {
+        let site = self.timeline.calls[call as usize];
+
+        (site.first, site.count)
+    }
+
     /// Finds the block of its callee that the first emit of
     /// call `call` fills, the callee's blocks taken in rank order.
     pub(super) fn first_block(&self, call: u32) -> u32 {

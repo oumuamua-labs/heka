@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod bus;
+mod certificate;
 mod plan;
 mod report;
 mod roots;
@@ -13,6 +14,7 @@ pub mod vectors;
 
 pub(super) mod rows;
 
+pub use certificate::Certificate;
 pub use report::Report;
 pub use rust::{Misfit, Rust};
 pub use text::Text;
@@ -41,7 +43,7 @@ use hekate_program::{
 use super::Interpreter;
 use super::check::{EffectKind, Signature};
 use super::fault::{self, Error, Fault, Result};
-use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Start, Storage};
+use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Lives, Start, Storage};
 use super::native;
 use super::prim::Build;
 use super::stage::{Constant, Staged};
@@ -74,6 +76,13 @@ impl Assembly {
     /// boundaries, public slots and bus endpoints as Heka data.
     pub fn render(&self) -> Text<'_> {
         Text { assembly: self }
+    }
+
+    /// Shows where each table sits in the program and
+    /// which demand of the staged graph each group of
+    /// roots serves, as `hkc build` writes it.
+    pub fn certificate(&self) -> Certificate<'_> {
+        Certificate { assembly: self }
     }
 
     /// Shows every table's rows, bytes per row, expander entries,
@@ -209,17 +218,12 @@ impl Assembly {
         let mut chiplets = Vec::new();
         let mut next = 0;
 
-        for table in self.attached() {
-            match staged.tables()[table].native {
-                Some(at) => {
-                    let count = native::LINKED[at as usize].hooks.tables;
-
-                    chiplets.extend(next..next + count);
-
-                    next += count;
-                }
-                None => next += 1,
+        for (table, count) in self.chiplets() {
+            if staged.tables()[table].native.is_some() {
+                chiplets.extend(next..next + count);
             }
+
+            next += count;
         }
 
         chiplets
@@ -228,13 +232,36 @@ impl Assembly {
     /// Counts the hint terms of every table, one per
     /// leaf of a hint form whatever rows it fills.
     pub fn unsafe_hints(&self) -> usize {
-        self.layout
-            .schedule()
-            .staged()
+        self.staged()
             .nodes()
             .iter()
             .filter(|node| node.op == Op::Hint)
             .count()
+    }
+
+    pub fn staged(&self) -> &Staged {
+        self.layout.schedule().staged()
+    }
+
+    /// The values in `inputs` that public parameters take,
+    /// `None` where `inputs` holds other than one per parameter.
+    pub fn public_inputs<'v>(
+        &self,
+        inputs: &'v [Value],
+    ) -> Option<impl Iterator<Item = &'v Value>> {
+        let params = self.params();
+
+        if inputs.len() != params.len() {
+            return None;
+        }
+
+        let publics = params
+            .iter()
+            .zip(inputs)
+            .filter(|((_, seed), _)| seed.kind == SeedKind::Public)
+            .map(|(_, input)| input);
+
+        Some(publics)
     }
 
     pub(super) fn params(&self) -> &[(Value, Seed)] {
@@ -247,6 +274,29 @@ impl Assembly {
 
         (1..self.sheets.len()).filter(move |&table| {
             self.sheets[table].grid.height.height > 0 && schedule.host(table).is_none()
+        })
+    }
+
+    /// Gives each table `build` attaches with the
+    /// count of chiplets it attaches, in its order.
+    fn chiplets(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let staged = self.layout.schedule().staged();
+
+        self.attached().map(move |table| {
+            let count = staged.tables()[table]
+                .native
+                .map_or(1, |at| native::LINKED[at as usize].hooks.tables);
+
+            (table, count)
+        })
+    }
+
+    fn mounted(&self, table: usize) -> impl Iterator<Item = usize> + '_ {
+        let schedule = self.layout.schedule();
+
+        (1..self.sheets.len()).filter(move |&mounted| {
+            schedule.host(mounted) == Some(table as u32)
+                && self.sheets[mounted].grid.height.height > 0
         })
     }
 
@@ -263,12 +313,7 @@ impl Assembly {
         <F as PackableField>::Packed: Copy + Send + Sync,
     {
         let mut circuit = self.circuit::<F>(table).map_err(|error| (table, error))?;
-        for mounted in 1..self.sheets.len() {
-            let hosted = self.layout.schedule().host(mounted) == Some(table as u32);
-            if !hosted || self.sheets[mounted].grid.height.height == 0 {
-                continue;
-            }
-
+        for mounted in self.mounted(table) {
             let chiplet = self
                 .hosting::<F>(mounted)?
                 .compile()
@@ -343,6 +388,7 @@ impl Assembly {
             slots: since(slots, pins.slots.len()),
             packs: since(packs, placed.packs.len()),
             tails: since(tails, placed.tails.len()),
+            zeros: since(zeros, placed.zeros.len()),
             places: since(places, placed.places.len()),
             types: since(types, placed.types.len()),
             buses: (0, 0),
@@ -639,6 +685,7 @@ struct Sheet {
     slots: (u32, u32),
     packs: (u32, u32),
     tails: (u32, u32),
+    zeros: (u32, u32),
     places: (u32, u32),
     types: (u32, u32),
     buses: (u32, u32),
@@ -765,8 +812,8 @@ enum Kind {
     /// Committed value carried onto the next row.
     Copy,
 
-    /// Committed value held at zero where it does not live.
-    Pin,
+    /// Committed value held at zero off the rows it lives on.
+    Pin(Lives),
 
     /// Whole column of narrow word equal to its bits.
     Packed,
@@ -794,12 +841,19 @@ enum Kind {
 }
 
 impl Kind {
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Entry(_) => "entry",
+            other => other.word(),
+        }
+    }
+
     fn word(self) -> &'static str {
         match self {
             Self::Entry(op) => op,
             Self::Define => "define",
             Self::Copy => "copy",
-            Self::Pin => "pin",
+            Self::Pin(_) => "pin",
             Self::Packed => "packed",
             Self::Tail => "tail",
             Self::Tie => "tie",
@@ -815,10 +869,44 @@ impl Kind {
 #[derive(Clone, Copy, Debug)]
 struct Written {
     kind: Kind,
+    demand: Demand,
     span: Option<Span>,
     label: &'static str,
     gate: Gate,
     roots: (u32, u32),
+}
+
+/// Demand of the staged graph that one group of roots serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Demand {
+    Node(u32),
+
+    /// State node `state` stepping along path `path`,
+    /// counted among its loop's paths.
+    Step {
+        state: u32,
+        path: u32,
+    },
+
+    /// State node on its loop's opening row.
+    Start(u32),
+
+    /// Assertion, counted among all effects.
+    Effect(u32),
+
+    /// Result `at` of `:pair` call `call`.
+    Port {
+        call: u32,
+        at: u32,
+    },
+
+    Element {
+        stream: u32,
+        element: u32,
+    },
+
+    /// Tail, counted among its table's tails.
+    Tail(u32),
 }
 
 /// Assembles every table of `layout`, refusing at its span each

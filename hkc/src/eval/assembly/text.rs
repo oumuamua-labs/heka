@@ -10,8 +10,8 @@ use hekate_program::permutation::Side;
 use crate::eval::layout::Gate;
 use crate::eval::stage::text::shape;
 
+use super::Assembly;
 use super::bus::Key;
-use super::{Assembly, Kind};
 
 /// Assembly shown as Heka data, one record per table followed by one
 /// per root, fixed column, boundary, public slot and bus endpoint it holds.
@@ -36,7 +36,7 @@ impl fmt::Display for Text<'_> {
             let degrees = &assembly.degrees[range(sheet.degrees)];
             for group in &assembly.written[range(sheet.written)] {
                 for root in range(group.roots) {
-                    write!(f, "[:root {:?} :{} ", group.label, keyword(group.kind))?;
+                    write!(f, "[:root {:?} :{} ", group.label, group.kind.keyword())?;
                     gate(f, assembly, group.gate)?;
                     writeln!(f, " {}]", degrees[root])?;
                 }
@@ -104,13 +104,6 @@ impl fmt::Display for Text<'_> {
         }
 
         Ok(())
-    }
-}
-
-fn keyword(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Entry(_) => "entry",
-        other => other.word(),
     }
 }
 

@@ -62,6 +62,8 @@ const TOWERS: [Tower; 6] = [
 
 const WIDTHS: [u8; 5] = [1, 8, 16, 32, 64];
 
+const VERSION: u128 = 1;
+
 /// The records of the staged graph after its header, one per line.
 struct Text<'a> {
     staged: &'a Staged,
@@ -332,6 +334,21 @@ impl<'a> Reading<'a> {
         }
     }
 
+    fn version(&self, form: Datum) -> Result<(), Diagnostic> {
+        let first = || self.expected(form, &format!("`[:version {VERSION}]` first"));
+
+        let [tag, number] = self.tuple(form).map_err(|_| first())?;
+
+        match (self.keyword(tag), self.int(number)) {
+            (Ok("version"), Ok(VERSION)) => Ok(()),
+            (Ok("version"), Ok(other)) => Err(Diagnostic::error(
+                Some(self.forest.span(number)),
+                format!("staged text of version {other}, where this hkc reads version {VERSION}"),
+            )),
+            _ => Err(first()),
+        }
+    }
+
     fn header(&mut self, form: Datum) -> Result<(), Diagnostic> {
         let [_, names] = self.tuple(form)?;
 
@@ -342,7 +359,7 @@ impl<'a> Reading<'a> {
 
             let text = self.forest.text(text);
 
-            let file = self.sources.file(text).ok_or_else(|| {
+            let file = self.sources.labeled(text).ok_or_else(|| {
                 let span = self.forest.span(name);
 
                 Diagnostic::error(
@@ -795,7 +812,12 @@ impl<'a> Reading<'a> {
                 return Err(self.expected(item, "value its type holds"));
             }
 
-            self.staged.store.push(ty.pack(), value);
+            let stored = match ty {
+                Scalar::Field(tower) => Field::from_coordinates(tower, value).flat(),
+                _ => value,
+            };
+
+            self.staged.store.push(ty.pack(), stored);
         }
 
         Ok((start, self.staged.store.len(ty.pack()) - start))
@@ -1149,7 +1171,9 @@ pub(super) fn render(
         files: &files,
     };
 
-    Ok(format!("[:files {names}]\n[:consts {consts}]\n{text}"))
+    Ok(format!(
+        "[:version {VERSION}]\n[:files {names}]\n[:consts {consts}]\n{text}"
+    ))
 }
 
 /// Reads back the staged graph `render` showed, with
@@ -1175,7 +1199,22 @@ pub(super) fn read(
         forward: Vec::new(),
     };
 
-    for form in forms {
+    let Some((&first, rest)) = forms.split_first() else {
+        let span = Span {
+            file,
+            start: 0,
+            end: 0,
+        };
+
+        return Err(Diagnostic::error(
+            Some(span),
+            format!("expected `[:version {VERSION}]` first"),
+        ));
+    };
+
+    reading.version(first)?;
+
+    for &form in rest {
         reading.form(form)?;
     }
 
@@ -1271,7 +1310,26 @@ fn names(sources: &SourceMap, files: &[FileId]) -> Result<String, Diagnostic> {
     let mut names = Vec::with_capacity(files.len());
 
     for &file in files {
-        names.push(forest.string(sources.name(file), span)?);
+        let label = sources.label(file);
+        let spelled = label
+            .bytes()
+            .all(|byte| (b' '..=b'~').contains(&byte) && byte != b'"' && byte != b'\\');
+
+        if !spelled {
+            return Err(Diagnostic::error(
+                Some(Span {
+                    file,
+                    start: 0,
+                    end: 0,
+                }),
+                format!(
+                    "source file `{label}` must be named in printable ASCII without `\"` or `\\`, \
+                     the names the staged graph's text holds"
+                ),
+            ));
+        }
+
+        names.push(forest.string(label, span)?);
     }
 
     let vector = forest.vector(&names, span)?;
@@ -1314,7 +1372,12 @@ fn stored(
             f.write_char(' ')?;
         }
 
-        match (ty, store.get(ty.pack(), at)) {
+        let value = match ty {
+            Scalar::Field(tower) => Field::from_flat(tower, store.get(ty.pack(), at)).coordinates(),
+            _ => store.get(ty.pack(), at),
+        };
+
+        match (ty, value) {
             (Scalar::Field(Tower::B256), [low, high]) => write!(f, "[{low} {high}]")?,
             (_, [value, _]) => write!(f, "{value}")?,
         }

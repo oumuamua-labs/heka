@@ -17,7 +17,7 @@ use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, Scalar, TermId};
 use crate::source::Span;
 
-use super::{Assembly, Kind, Written, tower, width};
+use super::{Assembly, Demand, Kind, Written, tower, width};
 
 /// Tower coordinates of `X`, generator of `gf256` over `gf128`,
 /// which weights the high half of each `gf256` value read whole.
@@ -299,10 +299,11 @@ impl<B: Trace> Writer<'_, B> {
 
         let end = self.backend.roots();
 
+        let (kind, demand) = (Kind::Entry(op), Demand::Node(node));
         let source = (Some(data.span), label);
 
-        self.record(Kind::Entry(op), source, Gate::Always, first..end - checks);
-        self.record(Kind::Entry(op), source, gates.check, end - checks..end);
+        self.record(kind, demand, source, Gate::Always, first..end - checks);
+        self.record(kind, demand, source, gates.check, end - checks..end);
 
         Ok(!shared)
     }
@@ -418,7 +419,7 @@ impl<B: Trace> Writer<'_, B> {
         let value = self.word(columns, data.ty, Row::This);
         let tie = self.backend.add(value, defined);
 
-        self.hold(Kind::Define, Some(data.span), gate, tie);
+        self.hold(Kind::Define, Demand::Node(node), Some(data.span), gate, tie);
 
         Ok(())
     }
@@ -434,7 +435,7 @@ impl<B: Trace> Writer<'_, B> {
             let next = self.word(columns, ty, Row::Next);
             let copy = self.backend.add(next, now);
 
-            self.hold(Kind::Copy, span, gates.copy, copy);
+            self.hold(Kind::Copy, Demand::Node(node), span, gates.copy, copy);
         }
 
         if gates.live == Lives::Gate(Gate::Always) {
@@ -474,7 +475,13 @@ impl<B: Trace> Writer<'_, B> {
             Lives::Gate(_) => value,
         };
 
-        self.root(Kind::Pin, span, Gate::Always, pin);
+        self.root(
+            Kind::Pin(gates.live),
+            Demand::Node(node),
+            span,
+            Gate::Always,
+            pin,
+        );
     }
 
     fn packed(&mut self) {
@@ -491,15 +498,16 @@ impl<B: Trace> Writer<'_, B> {
 
             self.root(
                 Kind::Packed,
+                Demand::Node(node),
                 Some(nodes[node as usize].span),
                 Gate::Always,
                 root,
             );
         }
 
-        for &bits in &assembly.placed.tails[range(sheet.tails)] {
-            let tail = self.packed_word(bits, Row::This);
-            self.root(Kind::Tail, None, Gate::Always, tail);
+        for (at, &bits) in assembly.placed.tails[range(sheet.tails)].iter().enumerate() {
+            let (tail, demand) = (self.packed_word(bits, Row::This), Demand::Tail(at as u32));
+            self.root(Kind::Tail, demand, None, Gate::Always, tail);
         }
     }
 
@@ -518,7 +526,7 @@ impl<B: Trace> Writer<'_, B> {
                 let nexts = &staged.args()[range(path.next)];
 
                 for (state, &next) in states.iter().zip(nexts) {
-                    self.transition(state.node, next, gate, looped.span)?;
+                    self.transition(state.node, offset as u32, next, gate, looped.span)?;
                 }
             }
 
@@ -540,18 +548,32 @@ impl<B: Trace> Writer<'_, B> {
                 let start = self.arg_word(state.start, "loop", looped.span)?;
                 let seed = self.backend.add(value, start);
 
-                self.hold(Kind::Seed, Some(looped.span), opening, seed);
+                self.hold(
+                    Kind::Seed,
+                    Demand::Start(state.node),
+                    Some(looped.span),
+                    opening,
+                    seed,
+                );
             }
         }
 
         Ok(())
     }
 
-    fn transition(&mut self, state: u32, next: Arg, gate: Gate, span: Span) -> Result<()> {
+    fn transition(
+        &mut self,
+        state: u32,
+        path: u32,
+        next: Arg,
+        gate: Gate,
+        span: Span,
+    ) -> Result<()> {
         if gate == Gate::Never {
             return Ok(());
         }
 
+        let demand = Demand::Step { state, path };
         let assembly = self.assembly;
         let layout = &assembly.layout;
         let columns = assembly.placed.values[state as usize];
@@ -574,7 +596,7 @@ impl<B: Trace> Writer<'_, B> {
             let value = self.arg_word(next, "recur", span)?;
             let root = self.backend.add(state, value);
 
-            self.hold(Kind::Transition, Some(span), gate, root);
+            self.hold(Kind::Transition, demand, Some(span), gate, root);
 
             return Ok(());
         };
@@ -594,6 +616,7 @@ impl<B: Trace> Writer<'_, B> {
 
         self.record(
             Kind::Transition,
+            demand,
             (Some(span), label),
             gate,
             start..self.backend.roots(),
@@ -640,7 +663,9 @@ impl<B: Trace> Writer<'_, B> {
                 }
             };
 
-            self.hold(kind, Some(effect.span), gate, root);
+            let demand = Demand::Effect(effects.0 + offset as u32);
+
+            self.hold(kind, demand, Some(effect.span), gate, root);
         }
 
         Ok(())
@@ -666,13 +691,18 @@ impl<B: Trace> Writer<'_, B> {
 
             let gate = layout.selection().calls[at];
 
-            for (&arg, node) in args.iter().zip(range(call.results)) {
+            for (k, (&arg, node)) in args.iter().zip(range(call.results)).enumerate() {
                 let value = self.arg_word(arg, "call", call.span)?;
                 let result = Arg::Term(TermId::new(node as u32));
                 let port = self.arg_word(result, "call", call.span)?;
                 let tie = self.backend.add(port, value);
 
-                self.hold(Kind::Port, Some(call.span), gate, tie);
+                let demand = Demand::Port {
+                    call: at as u32,
+                    at: k as u32,
+                };
+
+                self.hold(Kind::Port, demand, Some(call.span), gate, tie);
             }
         }
 
@@ -700,7 +730,9 @@ impl<B: Trace> Writer<'_, B> {
             let element = self.arg_word(element, "nth", data.span)?;
             let tie = self.backend.add(value, element);
 
-            self.hold(Kind::Tie, Some(data.span), gate, tie);
+            let demand = Demand::Element { stream, element: k };
+
+            self.hold(Kind::Tie, demand, Some(data.span), gate, tie);
         }
 
         Ok(())
@@ -826,29 +858,37 @@ impl<B: Trace> Writer<'_, B> {
         }
     }
 
-    fn hold(&mut self, kind: Kind, span: Option<Span>, gate: Gate, x: B::Expr) {
+    fn hold(&mut self, kind: Kind, demand: Demand, span: Option<Span>, gate: Gate, x: B::Expr) {
         if let Some(held) = self.gated(gate, x) {
-            self.root(kind, span, gate, held);
+            self.root(kind, demand, span, gate, held);
         }
     }
 
-    fn root(&mut self, kind: Kind, span: Option<Span>, gate: Gate, x: B::Expr) {
+    fn root(&mut self, kind: Kind, demand: Demand, span: Option<Span>, gate: Gate, x: B::Expr) {
         let label = self.assembly.label(kind, span, self.table);
         let first = self.backend.roots();
 
         self.backend.constrain(label, x);
-        self.record(kind, (span, label), gate, first..self.backend.roots());
+        self.record(
+            kind,
+            demand,
+            (span, label),
+            gate,
+            first..self.backend.roots(),
+        );
     }
 
     fn record(
         &mut self,
         kind: Kind,
+        demand: Demand,
         (span, label): (Option<Span>, &'static str),
         gate: Gate,
         roots: Range<usize>,
     ) {
         self.written.push(Written {
             kind,
+            demand,
             span,
             label,
             gate,

@@ -586,7 +586,7 @@ fn leaves(staged: &Staged, inputs: &[Value]) -> Result<Zeroizing<Vec<u128>>> {
 
     let mut flat = Vec::new();
     for input in inputs {
-        flatten(input, &mut flat);
+        input.leaves(&mut flat);
     }
 
     if flat.len() != slots.len() {
@@ -616,22 +616,6 @@ fn leaves(staged: &Staged, inputs: &[Value]) -> Result<Zeroizing<Vec<u128>>> {
     }
 
     Ok(values)
-}
-
-fn flatten<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
-    match &value.0 {
-        Repr::Vector(seq) | Repr::List(seq) => {
-            for item in seq.items() {
-                flatten(item, out);
-            }
-        }
-        Repr::Record(record) => {
-            for field in record.fields() {
-                flatten(field, out);
-            }
-        }
-        _ => out.push(value),
-    }
 }
 
 fn scalar(leaf: &Value, ty: Scalar) -> Result<Limbs> {

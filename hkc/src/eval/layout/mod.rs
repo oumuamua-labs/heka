@@ -400,6 +400,11 @@ impl Layout {
         self.plans[table].bytes
     }
 
+    /// Counts the virtual columns of `table`, its expander's width.
+    pub(super) fn virtuals(&self, table: usize) -> u32 {
+        self.plans[table].virtuals
+    }
+
     pub(super) fn schedule(&self) -> &Schedule {
         &self.schedule
     }

@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use hekate_math::{Block64, HardwareField};
 use hkc::eval::stage::Staged;
 use hkc::eval::value::Value;
 use hkc::eval::{Interpreter, Limits};
@@ -42,7 +41,8 @@ const PIECES: &str = "(ns app.pieces)\n\
                         (loop [i 0, ^gf256 a x]\n\
                           (if (< i 2) (recur (inc i) (+ a (as gf256 [(nth LO i) (nth HI i)]))) (publish a))))";
 
-const FIB_STAGED: &str = "[:files [\"fib.hk\"]]\n\
+const FIB_STAGED: &str = "[:version 1]\n\
+                          [:files [\"fib.hk\"]]\n\
                           [:consts [(as u32 0) (as u32 1)]]\n\
                           [:column bit 0 (cadence 1 10 0 [1])]\n\
                           [:column bit 0 (sparse [10] [1])]\n\
@@ -293,8 +293,29 @@ fn fresh_interpreters_stage_equal_graphs() {
         .map(|(mut session, name, statics)| session.stage(name, statics))
         .collect();
 
-    assert!(first.iter().all(|text| text.starts_with("[:files ")));
+    assert!(
+        first
+            .iter()
+            .all(|text| text.starts_with("[:version 1]\n[:files "))
+    );
     assert_eq!(first, second);
+}
+
+#[test]
+fn source_file_named_outside_printable_ascii_is_refused() {
+    let mut session = Session::new(&[]);
+    session.load("café.hk", "(defcircuit c [^:secret ^u8 x] (publish x))");
+
+    let staged = session.staged("c", &[]).unwrap();
+    let refused = staged
+        .render(&session.interp, &session.sources)
+        .unwrap_err();
+
+    assert_eq!(
+        refused.display(&session.sources).to_string(),
+        "café.hk:1:1: error: source file `café.hk` must be named in printable ASCII without `\"` \
+         or `\\`, the names the staged graph's text holds\n"
+    );
 }
 
 #[test]
@@ -379,29 +400,17 @@ fn witness_bit_reads_back() {
 }
 
 #[test]
-fn fixed_reface_into_field_stages_flat_elements() {
+fn fixed_reface_into_field_stages_tower_coordinates() {
     let text = staged_text(
         "(defcircuit c [^:secret ^gf64 x]\n\
-           (loop [i 0, ^gf64 a x]\n\
+           (loop [i (as u64 0), ^gf64 a x]\n\
              (if (< i 4)\n\
                (recur (inc i) (* a (as gf64 (as u64 (+ i 2)))))\n\
                (publish a))))",
     );
 
-    let flat: Vec<String> = [2u64, 3, 4, 5, 5]
-        .into_iter()
-        .map(|coordinates| {
-            Block64::from(coordinates)
-                .to_hardware()
-                .into_raw()
-                .0
-                .to_string()
-        })
-        .collect();
-
-    assert_ne!(flat, ["2", "3", "4", "5", "5"]);
     assert!(
-        text.contains(&format!("[:column gf64 0 (dense [{}])]\n", flat.join(" "))),
+        text.contains("[:column gf64 0 (dense [2 3 4 5 5])]\n"),
         "{text}"
     );
 }
@@ -412,7 +421,7 @@ fn field_column_and_constant_read_back() {
     session.load(
         "test.hk",
         "(defcircuit c [^:secret ^gf64 x]\n\
-           (loop [i 0, ^gf64 a x]\n\
+           (loop [i (as u64 0), ^gf64 a x]\n\
              (if (< i 4)\n\
                (recur (inc i) (* (* a (as gf64 (as u64 7))) (as gf64 (as u64 (+ i 2)))))\n\
                (publish a))))",
@@ -460,7 +469,7 @@ fn stream_read_past_its_vector_is_refused() {
 fn fixed_operand_of_dead_arm_stages_as_zero() {
     let text = staged_text(
         "(defcircuit c [^:secret ^u32 x]\n\
-           (let [n (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) a) i))]\n\
+           (let [n (loop [i (as u32 0), ^u32 a x] (if (< i 3) (recur (inc i) a) i))]\n\
              (publish (if (= n 5) (+% x (inc n)) x))))",
     );
 
@@ -534,7 +543,7 @@ fn effect_in_loop_without_witness_binding_is_refused() {
     assert_eq!(
         staged_text(
             "(defcircuit c [^:secret ^u32 x]\n\
-               (loop [i 0, ^u32 a x]\n\
+               (loop [i (as u32 0), ^u32 a x]\n\
                  (if (< i 3)\n\
                    (recur (inc i) (+% a (as u32 (loop [j i] (if (< j (+ i 2)) (do (assert (< j 9)) (recur (inc j))) j)))))\n\
                    (publish a))))"
@@ -574,8 +583,39 @@ fn staged_text_naming_file_loaded_twice_is_refused() {
 
     assert_eq!(
         error.display(&session.sources).to_string(),
-        "staged:1:10: error: source file `fib.hk` must be loaded exactly once\n"
+        "staged:2:10: error: source file `fib.hk` must be loaded exactly once\n"
     );
+}
+
+#[test]
+fn staged_text_without_its_version_first_is_refused() {
+    let cases = [
+        (
+            FIB_STAGED.replacen("[:version 1]\n", "", 1),
+            "1:1: error: expected `[:version 1]` first",
+        ),
+        (
+            FIB_STAGED.replacen("[:version 1]", "[:version 2]", 1),
+            "1:11: error: staged text of version 2, where this hkc reads version 1",
+        ),
+        (
+            FIB_STAGED.replacen("[:version 1]\n", "[:version 1]\n[:version 1]\n", 1),
+            "2:1: error: expected record of staged graph",
+        ),
+        (String::new(), "1:1: error: expected `[:version 1]` first"),
+    ];
+
+    for (text, expected) in cases {
+        let mut session = Session::new(&[("fib.hk", FIB)]);
+
+        let error = Staged::read(&mut session.interp, &mut session.sources, &text).unwrap_err();
+
+        assert_eq!(
+            error.display(&session.sources).to_string(),
+            format!("staged:{expected}\n"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -584,47 +624,47 @@ fn malformed_staged_text_is_refused_where_it_breaks() {
         (
             "[0 1] [0 300",
             "[0 2] [0 300",
-            "8:30: error: expected node of its table read before it",
+            "9:30: error: expected node of its table read before it",
         ),
         (
             "[1 (c 1)]",
             "[1 (c 2)]",
-            "9:59: error: expected index of constant",
+            "10:59: error: expected index of constant",
         ),
         (
             "bit 0 (cadence 1 10",
             "bit 1 (cadence 1 10",
-            "3:14: error: expected index of record in the text",
+            "4:14: error: expected index of record in the text",
         ),
         (
             "(marked 1)",
             "(marked 2)",
-            "10:33: error: expected index of column",
+            "11:33: error: expected index of column",
         ),
         (
             "(cadence 1 10 0",
             "(cadence 0 10 0",
-            "3:16: error: expected well-formed column shape",
+            "4:16: error: expected well-formed column shape",
         ),
         (
             "10 0 [1]",
             "10 0 [2]",
-            "3:33: error: expected value its type holds",
+            "4:33: error: expected value its type holds",
         ),
         (
             "[:loop [0 3]",
             "[:loop [0 4]",
-            "9:8: error: expected nodes of its table",
+            "10:8: error: expected nodes of its table",
         ),
         (
             "[0 3] nil",
             "[0 3] 0",
-            "9:14: error: expected loop of its table read before it",
+            "10:14: error: expected loop of its table read before it",
         ),
         (
             "3 [0 316 327] 0]",
             "3 [0 316 327] 0]\n[:results []]\n[:results []]",
-            "12:1: error: expected one results record per table",
+            "13:1: error: expected one results record per table",
         ),
     ];
 
@@ -667,7 +707,7 @@ fn fixed_assertion_is_decided_only_where_its_guards_hold() {
                  (publish a)))))",
     );
 
-    assert!(text.starts_with("[:files "), "{text}");
+    assert!(text.starts_with("[:version 1]\n[:files "), "{text}");
 }
 
 #[test]
@@ -792,7 +832,7 @@ fn lagging_read_takes_tape() {
     let text = staged_text(
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
            (loop [i 0, ^u32 a 0]\n\
-             (if (< i 4) (recur (inc i) (+% a (if (> i 0) (nth xs (- i 1)) 0))) (publish a))))",
+             (if (< i 4) (recur (inc i) (+% a (if (> i 0) (nth xs (- i 1)) (as u32 0)))) (publish a))))",
     );
 
     // Node 3 reads slots 0 to 2 from iteration 1 on
@@ -828,7 +868,7 @@ fn holed_read_streams() {
     let text = staged_text(
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
            (loop [i 0, ^u32 a 0]\n\
-             (if (< i 3) (recur (inc i) (+% a (if (= (mod i 2) 0) (nth xs (+ i 0)) 0))) (publish a))))",
+             (if (< i 3) (recur (inc i) (+% a (if (= (mod i 2) 0) (nth xs (+ i 0)) (as u32 0)))) (publish a))))",
     );
 
     // Iteration 1 reads no item, and its place holds constant 0, a zero of u32
@@ -839,9 +879,9 @@ fn holed_read_streams() {
 fn run_dependent_index_gathers() {
     let text = staged_text(
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
-           (loop [i 0, ^u32 a 0]\n\
+           (loop [i (as u8 0), ^u32 a 0]\n\
              (if (< i 2)\n\
-               (recur (inc i) (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) (+% b (nth xs (as u8 (+ i j))))) b)))\n\
+               (recur (inc i) (loop [j (as u8 0), ^u32 b a] (if (< j 2) (recur (inc j) (+% b (nth xs (as u8 (+ i j))))) b)))\n\
                (publish a))))",
     );
 
@@ -853,7 +893,7 @@ fn index_past_items_reads_none() {
     let text = staged_text(
         "(defcircuit c [^:secret ^[u32 4] xs]\n\
            (loop [i 0, ^u32 a 0]\n\
-             (if (< i 3) (let [k (* i 10)] (recur (inc i) (+% a (if (= i 0) (nth xs k) 0)))) (publish a))))",
+             (if (< i 3) (let [k (* i 10)] (recur (inc i) (+% a (if (= i 0) (nth xs k) (as u32 0))))) (publish a))))",
     );
 
     // k runs 0, 10, 20, and only iteration 0 names one of the four items
@@ -872,22 +912,22 @@ fn malformed_tape_is_refused() {
         (
             "[:tape 1 0 0 3 2]",
             "[:tape 0 0 0 3 2]",
-            "18:8: error: expected stream of no element nodes",
+            "19:8: error: expected stream of no element nodes",
         ),
         (
             "[:tape 2 0 1 3 2]\n[:tape 3 0 2 3 2]",
             "[:tape 3 0 2 3 2]\n[:tape 2 0 1 3 2]",
-            "20:8: error: expected node past the last strided one",
+            "21:8: error: expected node past the last strided one",
         ),
         (
             "[:tape 1 0 0 3 2]",
             "[:tape 1 0 0 0 2]",
-            "18:1: error: expected tape of one slot or more, one apart or more",
+            "19:1: error: expected tape of one slot or more, one apart or more",
         ),
         (
             "[:tape 1 0 0 3 2]",
             "[:tape 1 0 0 3 0]",
-            "18:1: error: expected tape of one slot or more, one apart or more",
+            "19:1: error: expected tape of one slot or more, one apart or more",
         ),
     ];
 
@@ -935,7 +975,7 @@ fn reads_record_refused() {
 
         assert_eq!(
             error.display(&session.sources).to_string(),
-            "staged:10:11: error: expected `:never` or `(marked k)` of bit column in its loop\n",
+            "staged:11:11: error: expected `:never` or `(marked k)` of bit column in its loop\n",
             "{to}"
         );
     }
