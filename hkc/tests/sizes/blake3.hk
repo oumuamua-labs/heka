@@ -1,0 +1,42 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns sizes.blake3)
+
+(def IV [0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a
+         0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19])
+
+(def SCHEDULE
+  [[0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15] [2 6 3 10 7 0 4 13 1 11 12 5 9 14 15 8]
+   [3 4 10 12 13 2 7 14 6 5 9 0 11 15 8 1] [10 7 12 9 14 3 13 15 4 0 11 2 5 8 1 6]
+   [12 13 9 11 15 10 14 8 7 2 5 3 0 1 6 4] [9 14 11 5 8 12 15 1 13 3 0 10 2 6 4 7]
+   [11 15 5 0 1 9 8 6 14 10 2 12 3 4 7 13]])
+
+(def LANES
+  [[0 4 8 12] [1 5 9 13] [2 6 10 14] [3 7 11 15]
+   [0 5 10 15] [1 6 11 12] [2 7 8 13] [3 4 9 14]])
+
+(defn- g [v [a b c d] ^u32 x ^u32 y]
+  (let [va (+% (v a) (v b) x)
+        vd (rotr (xor (v d) va) 16)
+        vc (+% (v c) vd)
+        vb (rotr (xor (v b) vc) 12)
+        va (+% va vb y)
+        vd (rotr (xor vd va) 8)
+        vc (+% vc vd)
+        vb (rotr (xor vb vc) 7)]
+    (assoc v a va, b vb, c vc, d vd)))
+
+(defn- round [v m]
+  (reduce (fn [v i] (g v (LANES i) (m (* 2 i)) (m (inc (* 2 i))))) v (range 8)))
+
+(defn ^:table compress [^[u32 8] h, ^[u32 16] m, ^u64 t, ^u32 len, ^u32 flags]
+  (let [v (vec (concat h (take 4 IV) [(slice t 0 32) (slice t 32 64) len flags]))
+        v (reduce (fn [v r] (round v (mapv m (SCHEDULE r)))) v (range 7))]
+    (vec (concat (map xor (take 8 v) (drop 8 v))
+                 (map xor (drop 8 v) h)))))
+
+(defcircuit one
+  [^:secret ^[u32 8] h ^:secret ^[u32 16] m ^:secret ^u64 t ^:secret ^u32 len ^:secret ^u32 flags]
+  (publish (compress h m t len flags)))

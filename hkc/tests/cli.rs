@@ -78,6 +78,15 @@ const SEVENS: &str = "[package]\nname = \"seven\"\nversion = \"0.1.0\"\nedition 
                       [[package.metadata.heka.instance]]\nname = \"seven\"\n\
                       circuit = \"app.seven/seven\"\n\n[workspace]\n";
 
+const BLAKE2B: &str = include_str!("sizes/blake2b.hk");
+const BLAKE3: &str = include_str!("sizes/blake3.hk");
+
+const SIZES: &str = "[package]\nname = \"sizes\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                     [[package.metadata.heka.instance]]\nname = \"blake2b\"\n\
+                     circuit = \"sizes.blake2b/one\"\n\n\
+                     [[package.metadata.heka.instance]]\nname = \"blake3\"\n\
+                     circuit = \"sizes.blake3/one\"\n\n[workspace]\n";
+
 const HARNESS: [&str; 6] = [
     "hekate-crypto",
     "hekate-prover-sys",
@@ -180,6 +189,30 @@ fn lock(dir: &TempDir) {
         .unwrap();
 
     assert!(locked.status.success(), "{}", stderr(&locked));
+}
+
+/// The peak resident set, in bytes, of the largest
+/// single child this process has waited for, its own
+/// waited-for children included: never their sum.
+fn peak_child_bytes() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+
+    // SAFETY: `getrusage` writes one `rusage` through the pointer,
+    // which names this buffer, sized and aligned for one.
+    let status = unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) };
+
+    assert_eq!(status, 0, "getrusage: {}", std::io::Error::last_os_error());
+
+    // SAFETY: a zeroed `rusage` holds integers alone,
+    // and `getrusage` returned 0 having filled it.
+    let usage = unsafe { usage.assume_init() };
+    let peak = u64::try_from(usage.ru_maxrss).expect("getrusage gives no negative peak");
+
+    if cfg!(target_os = "macos") {
+        peak
+    } else {
+        peak * 1024
+    }
 }
 
 fn printed(dir: &TempDir) -> String {
@@ -1724,5 +1757,29 @@ fn report_counts_free_values() {
         ),
         "{}",
         stdout(&report)
+    );
+}
+
+#[test]
+fn heka_check_takes_compressions_in_one_row() {
+    let dir = project(&[
+        ("Cargo.toml", SIZES),
+        ("src/lib.rs", ""),
+        ("hk/sizes/blake2b.hk", BLAKE2B),
+        ("hk/sizes/blake3.hk", BLAKE3),
+    ]);
+
+    lock(&dir);
+
+    let built = hkc(&dir, &["build"]);
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let peak = peak_child_bytes();
+
+    assert!(
+        peak < 4 << 30,
+        "hkc build's largest process peaked at {} MiB: past 4 GiB, hkc and heka-check side by \
+         side can pass the 8 GiB a build may take",
+        peak >> 20
     );
 }
