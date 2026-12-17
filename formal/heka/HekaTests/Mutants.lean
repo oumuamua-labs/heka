@@ -10,80 +10,29 @@ public import Heka
 /-!
 # The mutation run
 
-`heka-check` accepts an instance only where its program is the circuit G demands, and the run
-shows that each of its checks holds that line: every mutant here departs from an accepted
-instance's program in one place, and the checker must refuse each, naming the place. A mutant
-changes the program as decoded, which the preimage's laws make the same as changing its bytes.
+`heka-check` accepts an instance only where its program is the circuit G demands, and
+this run shows each of its checks holding that line on real instances. The soundness
+theorem, `Heka.Sound.verdict_sound`, holds for every input at once and shows no check
+refusing anything. The run shows each check at work instead, refusing the departure it
+exists for in its own words, which are the words a user reads when `hkc build` fails.
 
-`heka-mutants [--seconds SECONDS] INSTANCE...` runs on each instance, named by the path its
-stage, preimage and certificate share without their extensions. It first requires heka-check's
-verdict to accept the instance, and then makes, where the program has a site for it:
-- `root`: the main table's first root replaced by zero, a constraint dropped;
-- `gate`: the control bit of the main table's first selector a group other than a pin reads,
-  shifted one row; a pin's selector only restricts, and the checker holds no pin to rows;
-- `pin`: the first pin's root replaced by zero;
-- `key`: the first key slot of the program's first bus endpoint dropped;
-- `public`: two public slots of different values swapped;
-- `constant`: the first nonzero constant of the main table's arena changed;
-- `native`: the first root of the first native's table replaced by zero, one bit of a round left
-  free;
-- `bound` and `ones`: the roots of the first `Quotient` entry that hold `r < y` and, at `y = 0`,
-  a quotient of all ones, the two the division forgery of hkc's witness test breaks;
-- `scaled`: the root of the first `QuotientBy` entry that holds `r < d`, the one the scaled
-  forgery breaks;
-- `virtual`: the stated type of the main table's first virtual column of a word type one step
-  wider, a type its expander does not give.
+Each mutant changes an accepted instance in one place, in Π, C or G, and the checker
+must refuse it in the words of the check it breaks (`expected`). A refusal in other
+words is reported misplaced. A change to the decoded program stands for a change to its
+bytes, since the preimage's laws make the two the same. Four runs keep the instance and
+tighten one of the checker's bounds instead, Π's budget, G's budget or the cap to no terms
+(`mainWithin`) or one lowering's cap to a term below what it builds (`narrowed`), and each
+must be refused in that bound's words. G with every node marked fixed (`phases`) must be
+accepted, because G's run reads no phase and the checker may not read one either.
 
-A refusal must name the check the mutant breaks, in that check's words (`expected`), and is
-reported refused; one naming another check is reported misplaced. A misplaced or accepted mutant
-fails the run with exit code 1, as does a mutant no instance has a site for. A site an instance
-lacks is reported as none.
+`heka-mutants [--seconds SECONDS] INSTANCE...` names each instance by the path its stage, preimage
+and certificate share without their extensions, and requires heka-check to accept the instance
+before changing it. A mutant the instance has no site for is reported as none. The run fails with
+exit code 1 on an accepted or misplaced mutant, on a mutant no instance has a site for, and on
+an instance whose checks pass their budget of five minutes, or of the seconds `--seconds` names.
 
-Each instance's checks run within a budget, five minutes unless `--seconds` names other seconds,
-and the run fails before its next check once past it.
-
-G's run reads no phase, and neither may the checker: `phases`, G with every node marked `fixed`,
-must be accepted as G is, a refusal failing the run.
-
-Eleven mutants depart from G instead, each in one place, and the checker must refuse each with the
-instance's program:
-- `outside`: G's first word or element constant one past its type's range, which G's run reads as
-  no value (`Heka.Check.Types`);
-- `wide`: the last operand of G's first builtin of two or more operands a static integer past
-  every width, which G's run refuses the builtin on (`Heka.Check.Types`);
-- `broad`: G's first node of a word type widened to 65 bits, past every word of Heka and every
-  value the checker reads a face of (`Heka.Check.Types`);
-- `idle`: the first node G's first effect reads guarded by `never`, which G's run gives no value,
-  the effect refusing on every input (`Heka.Check.Live`);
-- `cut`: G's first tape one element shorter, its stream given no value in its last iteration
-  (`Heka.Check.Live`);
-- `adrift`: G's first call inside a loop moved to table top, its results left in the loop, which
-  G's run would write once where the checker reads them in every iteration (`Heka.Check.Live`);
-- `again`: G's first call made a call of its own table, which G's run would follow until its fuel
-  runs out (`Heka.Check.fueled`);
-- `silent`: G's first call that returns something made to run on no row, its results read live
-  where G's run writes them nothing (`Heka.Check.Live`);
-- `pathless`: every path of G's first loop that runs more than one iteration made to take none,
-  which G's run refuses at the loop's first iteration (`Heka.Check.Env.paths`);
-- `twice`: the first state of G's first loop that carries one carried twice, where G's run keeps
-  the last write and the checker reads the first (`Heka.Check.Types`);
-- `returns`: G's main table returning its first node, a result no caller takes and G's run
-  refuses where it has no value (`Heka.Check.Types`).
-
-Six mutants depart from C, the first three with Π, and the checker must refuse each:
-- `short`: the top bit of a committed face with a word and bits moved to a zero column Π fixes, a
-  face of fewer bits than its value (`facesHold`);
-- `loose`: the main table's first `tail` group and its roots dropped, the tail's bits held at
-  zero by nothing (`demanded`);
-- `equated`: the main table's first assertion of a builtin of two operands other than `=` held by
-  `:assert=` roots, the operands' sum, which hold them equal where G asserts the builtin
-  (`groupTemplates`);
-- `unrun`: the main table run in no block, which leaves every check of its rows nothing to hold
-  (`Heka.Check.check`);
-- `tight`: the main table run in blocks of one row, its live values held on rows past the block
-  (`Heka.Check.inBlock`);
-- `lifted`: the main table's first state moved off its loop's first row, where its start and its
-  transitions hold it (`Heka.Check.opened`).
+A run that passes has seen every check refuse, in its own words, a change made for
+it to a real instance, and the checker accept the one change that breaks nothing within its bounds.
 -/
 
 @[expose] public section
@@ -97,17 +46,50 @@ def zeroRoot (t : Hekate.Table) (i : ℕ) : Option Hekate.Table := do
   let roots := t.ast.roots.set i t.ast.arena.size
   pure { t with ast := { arena, roots } }
 
-/-- Polynomial `p` as one more node of the arena: each term its coefficient
-times its cells, the node their sum. Gives the arena and the node. -/
+/-- Polynomial `p` as one more node of the arena: each term its coefficient times its variables,
+a cell or the node a symbol names, the node their sum. Gives the arena and the node. -/
 def pushPoly (arena : Array (ConstraintExpr GF256)) (p : Poly) :
     Array (ConstraintExpr GF256) × ℕ :=
   let (arena, terms) := p.terms.foldl (init := (arena, ([] : List ℕ))) fun (arena, terms) (m, c) =>
     let (arena, term) := m.foldl (init := (arena.push (.const (Coords.ofNat c)), arena.size))
       fun (arena, product) v =>
-        let arena := arena.push (.cell ⟨v / 2, v % 2 == 1⟩)
-        (arena.push (.mul product (arena.size - 1)), arena.size)
+        if v % 3 == 2 then (arena.push (.mul product (v / 3)), arena.size)
+        else
+          let arena := arena.push (.cell ⟨v / 3, v % 3 == 1⟩)
+          (arena.push (.mul product (arena.size - 1)), arena.size)
     (arena, terms ++ [term])
   (arena.push (.sum terms), arena.size)
+
+/-- Root 0 of the table replaced by a product of sums of two cells, each
+factor doubling its terms, with factors enough to pass `rootCap`. -/
+def swollen (t : Hekate.Table) : Option Hekate.Table := do
+  let factors := Nat.log2 rootCap + 1
+  guard (factors ≤ t.virtualLayout.length && 0 < t.ast.roots.length)
+  let arena := (List.range factors).foldl (init := t.ast.arena) fun arena c =>
+    let base := arena.size
+    let arena := (arena.push (.cell ⟨c, false⟩)).push (.cell ⟨c, true⟩)
+    let arena := arena.push (.add base (base + 1))
+    if c == 0 then arena else arena.push (.mul (base - 1) (base + 2))
+  pure { t with ast := { arena, roots := t.ast.roots.set 0 (arena.size - 1) } }
+
+/-- Root 0 of the table rewritten through `unfoldSteps` + 1 shared nodes,
+each the one before it plus sums of cubes of cells that cancel along
+the chain, which the comparison meets only after unfolding all of them. -/
+def deep (t : Hekate.Table) : Option Hekate.Table := do
+  guard (symbolTerms ≤ t.virtualLayout.length)
+  let root ← t.ast.roots.head?
+  let form ← (Arena.of t.ast rootCap tableBudget symbolTerms).form root
+  let cubes (next : Bool) : Poly := Poly.sum ((List.range symbolTerms).map fun c =>
+    Poly.cell c next * Poly.cell c next * Poly.cell c next)
+  let (a, b) := (cubes false, cubes true)
+  let (arena, first) := pushPoly t.ast.arena (form + a)
+  let (arena, links) := (List.range unfoldSteps).foldl (init := (arena, [first]))
+    fun (arena, links) _ =>
+      let (arena, link) := pushPoly arena (Poly.sym (links.headD first) + a + b)
+      (arena, link :: links)
+  let (arena, top) :=
+    pushPoly arena (Poly.sym (links.headD first) + if unfoldSteps % 2 == 0 then a else b)
+  pure { t with ast := { arena := arena.push (.sum links), roots := t.ast.roots.set 0 top } }
 
 /-- G with every node marked `fixed`. -/
 def unphased (g : Graph) : Graph :=
@@ -303,7 +285,7 @@ def equated (g : Graph) (c : Certificate) (π : Program) : Option (Certificate �
   let cx := Context.of g
   let base := Check.base g 0
   let env := Env.of cx 0 t base body (← (iterations cx 0 t base body).toOption)
-  let (faces, _) ← (nodePass env o).toOption
+  let (faces, _) ← (nodePass env o (Arena.of π.main.ast rootCap tableBudget symbolTerms)).toOption
   let equal : Except Refusal (List Poly) := do
     gatedBy env o r.gate [(← argWord env faces x) + (← argWord env faces y)]
   let [root] ← equal.toOption | none
@@ -328,6 +310,87 @@ def divisionGroup (g : Graph) (b : Certificate.Body) (names : List String) (cons
       | none => false
     | _, _, _ => false
 
+/-- The control bit of the first selector a group of the table other than a pin reads,
+shifted one row. A pin's selector only restricts, and the checker holds no pin to rows. -/
+def misgated (t : Hekate.Table) (b : Certificate.Body) : Option Hekate.Table := do
+  let s ← b.roots.findSome? fun r => match r.kind, r.gate with
+    | .pin, _ => none
+    | _, .bit s => some s
+    | _, _ => none
+  let (_, bit) ← b.gates.find? (·.1 == s)
+  let f ← t.fixed.find? (·.col == bit)
+  let moved ← shifted f.shape
+  let fixed := t.fixed.map fun (x : FixedColumn) =>
+    if x.col == bit then ({ x with shape := moved } : FixedColumn) else x
+  pure { t with fixed }
+
+/-- The root of the table's first pin replaced by zero. -/
+def unpinned (t : Hekate.Table) (b : Certificate.Body) : Option Hekate.Table := do
+  let (at_, _) ← (groups b).find? fun (_, r) => r.kind == .pin
+  zeroRoot t at_
+
+/-- The first key slot of the program's first bus endpoint dropped. -/
+def unkeyed (π : Program) : Option Program := do
+  let tables := π.main :: π.chiplets
+  let (k, (t, (bus, spec))) ← (tables.zipIdx.findSome? fun (t, k) =>
+    (t.buses.head?).map fun e => (k, (t, e)))
+  let (_ :: sources) := spec.sources | none
+  let cut : Hekate.Table := { t with buses := (bus, { spec with sources }) :: t.buses.drop 1 }
+  if k == 0 then some { π with main := cut }
+  else some { π with chiplets := π.chiplets.set (k - 1) cut }
+
+/-- Two public slots of the table, of different values, swapped. -/
+def swapped (t : Hekate.Table) : Option Hekate.Table := do
+  let slots := t.boundaries.zipIdx.filterMap fun (bc, i) =>
+    match bc.target with
+    | .publicInput j => some (i, j)
+    | .constant _ => none
+  let (i, a) ← slots.head?
+  let (k, b) ← slots.find? fun (_, j) => j != a
+  let first ← t.boundaries[i]?
+  let other ← t.boundaries[k]?
+  let boundaries := (t.boundaries.set i { first with target := .publicInput b }).set k
+    { other with target := .publicInput a }
+  pure { t with boundaries }
+
+/-- The first nonzero constant of the table's arena changed. -/
+def bumped (t : Hekate.Table) : Option Hekate.Table := do
+  let (k, v) ← t.ast.arena.toList.zipIdx.findSome? fun (e, k) => match e with
+    | .const v => if Coords.toNat v != 0 then some (k, v) else none
+    | _ => none
+  let arena := t.ast.arena.set! k (ConstraintExpr.const (v + 1))
+  pure { t with ast := { t.ast with arena } }
+
+/-- The first root of the first native's table replaced by zero, one bit of a round left free. -/
+def freed (c : Certificate) (π : Program) : Option Program := do
+  let p ← c.seats.findSome? fun
+    | .native p _ _ => some p
+    | _ => none
+  guard (p != 0)
+  let cut ← (π.chiplets[p - 1]?).bind (zeroRoot · 0)
+  pure { π with chiplets := π.chiplets.set (p - 1) cut }
+
+/-- Root `back` from the end of the entry group `divisionGroup` finds, replaced by
+zero. In a `Quotient` group, 1 back holds `r < y` and 0 back a quotient of all ones
+at `y = 0`, the two roots the division forgery of hkc's witness test breaks. In
+a `QuotientBy` group, 0 back holds `r < d`, the root the scaled forgery breaks. -/
+def undivided (g : Graph) (t : Hekate.Table) (b : Certificate.Body) (constant : Bool) (back : ℕ) :
+    Option Hekate.Table := do
+  let (at_, r) ← divisionGroup g b ["quot", "rem", "mod"] constant
+  guard (back < r.count)
+  zeroRoot t (at_ + r.count - 1 - back)
+
+/-- The table's first virtual column of a word type made one step wider, a type its expander does not give. -/
+def widened (t : Hekate.Table) : Option Hekate.Table := do
+  let (k, wider) ← t.virtualLayout.zipIdx.findSome? fun (ty, k) =>
+    match ty with
+    | .b8 => some (k, ColumnType.b16)
+    | .b16 => some (k, .b32)
+    | .b32 => some (k, .b64)
+    | .b64 => some (k, .b128)
+    | _ => none
+  pure { t with virtualLayout := t.virtualLayout.set k wider }
+
 /-- Each mutant of the program, with its name: none where it has no site. -/
 def mutants (g : Graph) (c : Certificate) (π : Program) : List (String × Option Program) :=
   let main : Hekate.Table := π.main
@@ -335,74 +398,14 @@ def mutants (g : Graph) (c : Certificate) (π : Program) : List (String × Optio
     | some (.placed _ _ _ b) => some b
     | _ => none
   let onMain (t : Option Hekate.Table) : Option Program := t.map fun t => { π with main := t }
-  let root := onMain (zeroRoot main 0)
-  let gate := onMain do
-    let b ← body
-    let s ← b.roots.findSome? fun r => match r.kind, r.gate with
-      | .pin, _ => none
-      | _, .bit s => some s
-      | _, _ => none
-    let (_, bit) ← b.gates.find? (·.1 == s)
-    let f ← main.fixed.find? (·.col == bit)
-    let moved ← shifted f.shape
-    let fixed := main.fixed.map fun (x : FixedColumn) =>
-      if x.col == bit then ({ x with shape := moved } : FixedColumn) else x
-    pure ({ main with fixed } : Hekate.Table)
-  let pin := onMain do
-    let b ← body
-    let (at_, _) ← (groups b).find? fun (_, r) => r.kind == .pin
-    zeroRoot main at_
-  let key := do
-    let tables := π.main :: π.chiplets
-    let (k, (t, (bus, spec))) ← (tables.zipIdx.findSome? fun (t, k) =>
-      (t.buses.head?).map fun e => (k, (t, e)))
-    let (_ :: sources) := spec.sources | none
-    let cut : Hekate.Table := { t with buses := (bus, { spec with sources }) :: t.buses.drop 1 }
-    if k == 0 then some { π with main := cut }
-    else some { π with chiplets := π.chiplets.set (k - 1) cut }
-  let «public» := onMain do
-    let slots := main.boundaries.zipIdx.filterMap fun (bc, i) =>
-      match bc.target with
-      | .publicInput j => some (i, j)
-      | .constant _ => none
-    let (i, a) ← slots.head?
-    let (k, b) ← slots.find? fun (_, j) => j != a
-    let first ← main.boundaries[i]?
-    let other ← main.boundaries[k]?
-    let boundaries := (main.boundaries.set i { first with target := .publicInput b }).set k
-      { other with target := .publicInput a }
-    pure ({ main with boundaries } : Hekate.Table)
-  let constant := onMain do
-    let (k, v) ← main.ast.arena.toList.zipIdx.findSome? fun (e, k) => match e with
-      | .const v => if Coords.toNat v != 0 then some (k, v) else none
-      | _ => none
-    let arena := main.ast.arena.set! k (ConstraintExpr.const (v + 1))
-    pure ({ main with ast := { main.ast with arena } } : Hekate.Table)
-  let lastOf (names : List String) (constant : Bool) (back : ℕ) := onMain do
-    let b ← body
-    let (at_, r) ← divisionGroup g b names constant
-    guard (back < r.count)
-    zeroRoot main (at_ + r.count - 1 - back)
-  let native := do
-    let p ← c.seats.findSome? fun
-      | .native p _ _ => some p
-      | _ => none
-    guard (p != 0)
-    let cut ← (π.chiplets[p - 1]?).bind (zeroRoot · 0)
-    pure { π with chiplets := π.chiplets.set (p - 1) cut }
-  let «virtual» := onMain do
-    let (k, wider) ← main.virtualLayout.zipIdx.findSome? fun (ty, k) =>
-      match ty with
-      | .b8 => some (k, ColumnType.b16)
-      | .b16 => some (k, .b32)
-      | .b32 => some (k, .b64)
-      | .b64 => some (k, .b128)
-      | _ => none
-    pure ({ main with virtualLayout := main.virtualLayout.set k wider } : Hekate.Table)
-  [("root", root), ("gate", gate), ("pin", pin), ("key", key), ("public", «public»),
-    ("constant", constant), ("native", native), ("bound", lastOf ["quot", "rem", "mod"] false 1),
-    ("ones", lastOf ["quot", "rem", "mod"] false 0),
-    ("scaled", lastOf ["quot", "rem", "mod"] true 0), ("virtual", «virtual»)]
+  let divided (constant : Bool) (back : ℕ) :=
+    onMain (body.bind fun b => undivided g main b constant back)
+  [("root", onMain (zeroRoot main 0)), ("gate", onMain (body.bind (misgated main))),
+    ("pin", onMain (body.bind (unpinned main))), ("key", unkeyed π),
+    ("public", onMain (swapped main)), ("constant", onMain (bumped main)),
+    ("native", freed c π), ("bound", divided false 1), ("ones", divided false 0),
+    ("scaled", divided true 0), ("virtual", onMain (widened main)),
+    ("swollen", onMain (swollen main)), ("deep", onMain (deep main))]
 
 /-- The seconds an instance's checks may take where
 `--seconds` names no other count. -/
@@ -433,13 +436,58 @@ def expected : String → List String
   | "unrun" => ["where G's run runs the circuit's body once"]
   | "tight" => ["past its block"]
   | "lifted" => ["before its own row"]
+  | "swollen" | "crowded" => ["past the checker's bounds"]
+  | "cramped" => ["faces hold"]
+  | "spent" => ["brings G's side"]
+  | "narrowed" => ["builds a polynomial"]
+  | "deep" => ["within the checker's"]
   | _ => []
 
-/-- Every mutant of an accepted instance by name, with the
-checker's verdict on it, `none` where it has no site. -/
+/-- The main table's seats checked as `Heka.Check.program` checks
+them, on the arena `within` takes of its AST in place of the checker's. -/
+def mainWithin (g : Graph) (π : Program) (c : Certificate)
+    (within : ConstraintAst GF256 → Arena) : Except Refusal Unit := do
+  let cx := Context.of g
+  let t := π.main
+  let seats := seated cx.graph c 0
+  let ends : List Certificate.Offsets :=
+    (seats.drop 1).map (·.offsets) ++
+      [⟨t.virtualLayout.length, t.ast.roots.length, t.fixed.length, t.boundaries.length,
+        t.buses.length⟩]
+  let ar := within t.ast
+  for (s, next) in seats.zip ends do
+    let _ ← checkSeat cx π.numPublicInputs 0 t ar s next
+
+/-- The first node of the main table whose lowering builds a polynomial, lowered under
+a cap one term below the most terms that lowering builds: `nodeFaces` must refuse
+it before it builds anything, none where no lowering of the table builds one. -/
+def narrowed (g : Graph) (π : Program) (c : Certificate) : Option (Unit → Except Refusal Unit) := do
+  let .placed 0 o _ b :: _ := c.seats | none
+  let t ← g.tables[0]?
+  let cx := Context.of g
+  let base := Check.base g 0
+  let env := Env.of cx 0 t base b (← (iterations cx 0 t base b).toOption)
+  let (faces, _) ← (nodePass env o (Arena.of π.main.ast rootCap tableBudget symbolTerms)).toOption
+  let lowered (cap k : ℕ) (node : Graph.Node) := nodeFaces env o cap (faces.extract 0 k) node k
+  let built (r : Refusal) : Option ℕ :=
+    (((r.text.splitOn "a polynomial of ")[1]?).bind (·.splitOn " " |>.head?)).bind (·.toNat?)
+  let (k, node, terms) ← t.nodes.zipIdx.findSome? fun (node, k) =>
+    match lowered 0 k node with
+    | .error r => (built r).map (k, node, ·)
+    | .ok _ => none
+  pure fun _ => (lowered (terms - 1) k node).map fun _ => ()
+
+/-- Every mutant and bound run of an accepted instance by name, with
+the checker's verdict on it, `none` where the instance has no site for it. -/
 def checked (g : Graph) (π : Program) (c : Certificate) :
     List (String × Option (Unit → Except Refusal Unit)) :=
   (mutants g c π).map (fun (name, m) => (name, m.map fun m (_ : Unit) => Check.check g m c)) ++
+    [("crowded", some fun (_ : Unit) => mainWithin g π c fun ast =>
+        { Arena.of ast rootCap 0 symbolTerms with budget := tableBudget }),
+      ("cramped", some fun (_ : Unit) => mainWithin g π c (Arena.of · 0 tableBudget symbolTerms)),
+      ("spent", some fun (_ : Unit) => mainWithin g π c fun ast =>
+        { Arena.of ast rootCap tableBudget symbolTerms with budget := 0 }),
+      ("narrowed", narrowed g π c)] ++
     ([("outside", outside g), ("wide", wide g), ("broad", broad g), ("idle", idle g),
       ("cut", cut g), ("adrift", adrift g), ("again", again g), ("silent", silent g),
       ("pathless", pathless g), ("twice", twice g), ("returns", returns g)].map

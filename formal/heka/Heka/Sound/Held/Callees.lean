@@ -72,7 +72,7 @@ theorem Held.keyed_whole {H : Held} (hf : H.Facts) {k : ℕ} (hk : k < H.env.tab
   obtain ⟨pf, hfo, hcs⟩ := keyColumns_face hk hcol hkc
   have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
   have hpidx : pf.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
-  rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo] at hh
+  rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo, Held.view_through] at hh
   rw [hsl', List.map_map]
   have hcomp : (slotOn (H.t.virtualTrace H.P) R ∘ fun c => Slot.column (H.o.columns + c)) =
       fun c => H.t.virtualTrace H.P (H.o.columns + c) R := rfl
@@ -180,7 +180,8 @@ theorem Held.port_whole {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed
   rw [hnk] at hfaces
   have hfsz : H.faces.size = H.env.table.nodes.length := (nodePass_steps hf.pass).1
   have hface : H.faces[cl.results.1 + ℓ - H.env.base.nodes]? =
-      some (placed H.o pf node.ty false) := by
+      some ((placed H.o pf node.ty false).through
+        (Arena.of H.t.ast rootCap tableBudget symbolTerms)) := by
     rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega),
       Option.getD_some] at hfaces
     rw [Array.getElem?_eq_getElem (by omega), hfaces]
@@ -213,7 +214,8 @@ theorem Held.port_whole {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed
     hword (by
       obtain ⟨val, hvs', hvf, hvh⟩ := hf.placedSome pf hpmem node hnodep _ hR
       exact ⟨val, by rw [hvs', hvs], hvf, hvh⟩)
-  rw [← hfaces] at hold
+  rw [← rowView_through (cap := rootCap) (budget := tableBudget) (least := symbolTerms),
+    ← hfaces] at hold
   have := Held.keyed_whole hf hkr hcol hslk (by rw [hnk]; exact hvs) hfit hold
   rw [hnk] at this
   exact this

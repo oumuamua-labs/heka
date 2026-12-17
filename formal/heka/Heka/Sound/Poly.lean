@@ -9,18 +9,20 @@ public import Heka.Check.Roots
 /-!
 # Normal forms evaluate as the arena
 
-The checker compares roots as polynomials in normal form, and the comparison says something about
-traces only where a normal form takes the value of the arena node it came from. We prove that it
-does, on every row. A variable is the cell it names (`assign`), a coefficient is the field element
+The checker compares roots as polynomials in normal form, and the comparison says
+something about traces only where a normal form takes the value of the arena node it came
+from. We prove that it does, on every row. A variable is the cell it names, or a node's
+symbol, which takes the node's value there (`assign`); a coefficient is the field element
 of its tower coordinates (`coef`), and a monomial is the product of its variables.
 
-Each operation of `Heka.Check.Poly` keeps the value. The merge of two normal forms and the
-combining of sorted terms sum coefficients by exclusive or, which is the field's sum on
-coordinates. A product's coefficient is `mul256`, the field's product on them. Each operation also
-keeps every coefficient the coordinates of a nonzero element, which `Poly.monic` needs to scale by
+Each operation of `Heka.Check.Poly` keeps the value. The merge of two normal forms and the combining
+of sorted terms sum coefficients by exclusive or, which is the field's sum on coordinates.
+A product's coefficient is `mul256`, the field's product on them. Each operation also keeps
+every coefficient the coordinates of a nonzero element, which `Poly.monic` needs to scale by
 an inverse. On that ground `arena_eval` follows the arena node by node, as `ConstraintAst.values`
-does. `sameRoots_iff` then gives the meaning of the checker's comparison: two groups it calls the
-same vanish together under every assignment.
+does, whichever nodes it reads as symbols. `sameRoots_iff` then gives the meaning of the checker's
+comparison, two groups it calls the same vanishing together under every assignment, and
+`compared_iff` carries it through unfolding, a symbol taking the value its node's normal form takes.
 -/
 
 @[expose] public section
@@ -53,8 +55,10 @@ noncomputable def termsEval (v : ℕ → GF256) (ts : List (Mono × ℕ)) : GF25
 /-- The polynomial's value where variable `x` takes `v x`. -/
 noncomputable def eval (v : ℕ → GF256) (p : Poly) : GF256 := termsEval v p.terms
 
-/-- The cell variable `x` names on a row, `read` giving each cell's value there. -/
-def assign (read : ProgramCell → GF256) (x : ℕ) : GF256 := read ⟨x / 2, x % 2 == 1⟩
+/-- The variable `x` names on a row: a cell's value `read`
+gives there, or a symbol's, its node's value `vals` gives. -/
+def assign (read : ProgramCell → GF256) (vals : ℕ → GF256) (x : ℕ) : GF256 :=
+  if x % 3 = 2 then vals (x / 3) else read ⟨x / 3, x % 3 == 1⟩
 
 section Coefficients
 
@@ -383,11 +387,19 @@ theorem const_eval (v : ℕ → GF256) {c : ℕ} (hc : c < 2 ^ Coords.width GF25
   simp [termsEval_cons, termsEval_nil, monoEval]
 
 theorem cell_eval (v : ℕ → GF256) (col : ℕ) (next : Bool) :
-    eval v (Poly.cell col next) = v (2 * col + if next then 1 else 0) ∧
+    eval v (Poly.cell col next) = v (3 * col + if next then 1 else 0) ∧
       Proper (Poly.cell col next).terms := by
   refine ⟨by simp [eval, Poly.cell, termsEval, monoEval, coef_one], ?_⟩
   intro t ht
   simp only [Poly.cell, List.mem_singleton] at ht
+  subst ht
+  exact ⟨one_ne_zero, Nat.one_lt_two_pow (by decide)⟩
+
+theorem sym_eval (v : ℕ → GF256) (k : ℕ) :
+    eval v (Poly.sym k) = v (3 * k + 2) ∧ Proper (Poly.sym k).terms := by
+  refine ⟨by simp [eval, Poly.sym, termsEval, monoEval, coef_one], ?_⟩
+  intro t ht
+  simp only [Poly.sym, List.mem_singleton] at ht
   subst ht
   exact ⟨one_ne_zero, Nat.one_lt_two_pow (by decide)⟩
 
@@ -398,33 +410,104 @@ theorem scale_eval (v : ℕ → GF256) {c : ℕ} (hc : c < 2 ^ Coords.width GF25
   obtain ⟨h₃, h₄⟩ := mul_eval v h₂ hp
   exact ⟨by rw [Poly.scale, ← h₁]; exact h₃, h₄⟩
 
-theorem foldl_add_eval (v : ℕ → GF256) (ps : List Poly) (acc : Poly) (hacc : Proper acc.terms)
-    (hps : ∀ p ∈ ps, Proper p.terms) :
-    eval v (ps.foldl (· + ·) acc) = eval v acc + (ps.map (eval v)).sum ∧
-      Proper (ps.foldl (· + ·) acc).terms := by
-  induction ps generalizing acc with
-  | nil => simp [hacc]
+theorem sum_eval (v : ℕ → GF256) {ps : List Poly} (hps : ∀ p ∈ ps, Proper p.terms) :
+    eval v (Poly.sum ps) = (ps.map (eval v)).sum ∧ Proper (Poly.sum ps).terms := by
+  have hb : Bounded (ps.flatMap (·.terms)) := fun t ht => by
+    obtain ⟨p, hp, ht⟩ := List.mem_flatMap.mp ht
+    exact (hps p hp t ht).2
+  obtain ⟨h₁, h₂⟩ := ofTerms_eval v hb
+  refine ⟨?_, h₂⟩
+  rw [Poly.sum, h₁]
+  clear h₁ h₂ hb hps
+  induction ps with
+  | nil => simp [termsEval_nil]
   | cons p ps ih =>
-    obtain ⟨h₁, h₂⟩ := add_eval v hacc (hps p List.mem_cons_self)
-    obtain ⟨h₃, h₄⟩ := ih (acc + p) h₂ (fun q hq => hps q (List.mem_cons_of_mem _ hq))
+    rw [List.flatMap_cons, termsEval_append, ih, List.map_cons, List.sum_cons]
+    rfl
+
+theorem monoEval_split (v : ℕ → GF256) (x : ℕ) (m : Mono) :
+    monoEval v m = monoEval v (m.filter (· != x)) * v x ^ m.count x := by
+  induction m with
+  | nil => simp [monoEval]
+  | cons y m ih =>
+    by_cases hy : y = x
+    · subst hy
+      have hf : (y :: m).filter (· != y) = m.filter (· != y) := by simp
+      have hc : (y :: m).count y = m.count y + 1 := by simp
+      rw [hf, hc, pow_succ]
+      simp only [monoEval, List.map_cons, List.prod_cons] at ih ⊢
+      rw [ih]
+      ring
+    · have hf : (y :: m).filter (· != x) = y :: m.filter (· != x) := by simp [hy]
+      have hc : (y :: m).count x = m.count x := by simp [hy]
+      rw [hf, hc]
+      simp only [monoEval, List.map_cons, List.prod_cons] at ih ⊢
+      rw [ih]
+      ring
+
+theorem foldl_mul_eval (v : ℕ → GF256) {q : Poly} (hq : Proper q.terms) :
+    ∀ (n : ℕ) (acc : Poly), Proper acc.terms →
+      eval v ((List.replicate n q).foldl (· * ·) acc) = eval v acc * eval v q ^ n ∧
+        Proper ((List.replicate n q).foldl (· * ·) acc).terms
+  | 0, acc, h => ⟨by simp, h⟩
+  | n + 1, acc, h => by
+    obtain ⟨h₁, h₂⟩ := mul_eval v h hq
+    obtain ⟨h₃, h₄⟩ := foldl_mul_eval v hq n (acc * q) h₂
     refine ⟨?_, h₄⟩
-    rw [List.foldl_cons, h₃, h₁, List.map_cons, List.sum_cons]
+    rw [List.replicate_succ, List.foldl_cons, h₃, h₁, pow_succ]
     ring
+
+theorem sum_map_eval (v : ℕ → GF256) {α : Type*} (l : List α) (f : α → Poly) (g : α → GF256)
+    (hf : ∀ a ∈ l, eval v (f a) = g a ∧ Proper (f a).terms) :
+    eval v (Poly.sum (l.map f)) = (l.map g).sum ∧ Proper (Poly.sum (l.map f)).terms := by
+  obtain ⟨h₁, h₂⟩ := sum_eval v (ps := l.map f) fun r hr => by
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hr
+    exact (hf a ha).2
+  refine ⟨?_, h₂⟩
+  rw [h₁, List.map_map]
+  exact congrArg List.sum (List.map_congr_left fun a ha => (hf a ha).1)
+
+/-- `unfold` keeps the value where the symbol of node `k` takes the value of `q`. -/
+theorem unfold_eval (v : ℕ → GF256) {k : ℕ} {q p : Poly} (hq : Proper q.terms)
+    (hp : Proper p.terms) (hk : v (3 * k + 2) = eval v q) :
+    eval v (Poly.unfold k q p) = eval v p ∧ Proper (Poly.unfold k q p).terms := by
+  refine sum_map_eval v p.terms _ (fun t => coef t.2 * monoEval v t.1) ?_
+  intro ⟨m, c⟩ ht
+  dsimp only
+  have hone : Proper (⟨[(m.filter (· != 3 * k + 2), c)]⟩ : Poly).terms := by
+    intro u hu
+    rw [List.mem_singleton.mp hu]
+    exact hp (m, c) ht
+  obtain ⟨h₁, h₂⟩ := foldl_mul_eval v hq (m.count (3 * k + 2)) _ hone
+  refine ⟨?_, h₂⟩
+  rw [h₁, ← hk, monoEval_split v (3 * k + 2) m]
+  simp only [eval, termsEval_cons, termsEval_nil, add_zero]
+  ring
 
 end Polynomials
 
 section Arena
 
-theorem assign_cell (read : ProgramCell → GF256) (c : ProgramCell) :
-    assign read (2 * c.col + if c.nextRow then 1 else 0) = read c := by
+theorem assign_cell (read : ProgramCell → GF256) (vals : ℕ → GF256) (c : ProgramCell) :
+    assign read vals (3 * c.col + if c.nextRow then 1 else 0) = read c := by
   obtain ⟨col, next⟩ := c
   cases next
-  · show read ⟨(2 * col + 0) / 2, (2 * col + 0) % 2 == 1⟩ = read ⟨col, false⟩
-    rw [show (2 * col + 0) / 2 = col by omega, show (2 * col + 0) % 2 = 0 by omega]
+  · show (if (3 * col + 0) % 3 = 2 then vals ((3 * col + 0) / 3)
+      else read ⟨(3 * col + 0) / 3, (3 * col + 0) % 3 == 1⟩) = read ⟨col, false⟩
+    rw [ite_eq_right (by omega), show (3 * col + 0) / 3 = col by omega,
+      show (3 * col + 0) % 3 = 0 by omega]
     rfl
-  · show read ⟨(2 * col + 1) / 2, (2 * col + 1) % 2 == 1⟩ = read ⟨col, true⟩
-    rw [show (2 * col + 1) / 2 = col by omega, show (2 * col + 1) % 2 = 1 by omega]
+  · show (if (3 * col + 1) % 3 = 2 then vals ((3 * col + 1) / 3)
+      else read ⟨(3 * col + 1) / 3, (3 * col + 1) % 3 == 1⟩) = read ⟨col, true⟩
+    rw [ite_eq_right (by omega), show (3 * col + 1) / 3 = col by omega,
+      show (3 * col + 1) % 3 = 1 by omega]
     rfl
+
+theorem assign_sym (read : ProgramCell → GF256) (vals : ℕ → GF256) (k : ℕ) :
+    assign read vals (3 * k + 2) = vals k := by
+  show (if (3 * k + 2) % 3 = 2 then vals ((3 * k + 2) / 3)
+    else read ⟨(3 * k + 2) / 3, (3 * k + 2) % 3 == 1⟩) = vals k
+  rw [ite_eq_left (by omega), show (3 * k + 2) / 3 = k by omega]
 
 theorem mapM_some {α β : Type*} {f : α → Option β} :
     ∀ {cs : List α} {ps : List β}, cs.mapM f = some ps →
@@ -445,143 +528,269 @@ theorem mapM_some {α β : Type*} {f : α → Option β} :
         subst h
         exact .cons hc (mapM_some hcs)
 
-/-- A node with a polynomial has the value of its expression over the arena's values, where every
-earlier node with a polynomial has its node's value. -/
-theorem nodePoly_eval (cap : ℕ) (read : ProgramCell → GF256) (A : Array (Option Poly))
-    (W : Array GF256)
-    (hAW : ∀ (j : ℕ) (q : Poly), A[j]? = some (some q) →
-      eval (assign read) q = W[j]?.getD 0 ∧ Proper q.terms)
+/-- A node with a normal form has the value of its expression over the
+arena's values, where every earlier node's view has its node's value. -/
+theorem nodePoly_eval (cap : ℕ) (read : ProgramCell → GF256) (vals : ℕ → GF256)
+    (A : Array (Option (Poly × Poly))) (W : Array GF256)
+    (hAW : ∀ (j : ℕ) (q : Poly), viewOf A j = some q →
+      eval (assign read vals) q = W[j]?.getD 0 ∧ Proper q.terms)
     (e : ConstraintExpr GF256) {p : Poly} (h : nodePoly cap A e = some p) :
-    eval (assign read) p = e.eval read W ∧ Proper p.terms := by
-  have child : ∀ {j : ℕ} {q : Poly}, (A[j]?).join = some q →
-      eval (assign read) q = W[j]?.getD 0 ∧ Proper q.terms :=
-    fun hj => hAW _ _ (Option.join_eq_some_iff.mp hj)
+    eval (assign read vals) p = e.eval read W ∧ Proper p.terms := by
   cases e with
   | cell c =>
     simp only [nodePoly, Option.some.injEq] at h
     subst h
-    obtain ⟨h₁, h₂⟩ := cell_eval (assign read) c.col c.nextRow
+    obtain ⟨h₁, h₂⟩ := cell_eval (assign read vals) c.col c.nextRow
     exact ⟨by rw [h₁, assign_cell]; rfl, h₂⟩
   | const v =>
     simp only [nodePoly, Option.some.injEq] at h
     subst h
-    obtain ⟨h₁, h₂⟩ := const_eval (assign read) (Coords.toNat_lt v)
+    obtain ⟨h₁, h₂⟩ := const_eval (assign read vals) (Coords.toNat_lt v)
     exact ⟨by rw [h₁, coef_toNat]; rfl, h₂⟩
   | add a b =>
     simp only [nodePoly] at h
-    cases ha : (A[a]?).join with
+    cases ha : viewOf A a with
     | none => simp [ha] at h
     | some pa =>
-      cases hb : (A[b]?).join with
-      | none => simp [ha, hb] at h
-      | some pb =>
-        simp [ha, hb] at h
-        subst h
-        obtain ⟨ea, pa'⟩ := child ha
-        obtain ⟨eb, pb'⟩ := child hb
-        obtain ⟨h₁, h₂⟩ := add_eval (assign read) pa' pb'
-        exact ⟨by rw [h₁, ea, eb]; rfl, h₂⟩
-  | mul a b =>
-    simp only [nodePoly] at h
-    cases ha : (A[a]?).join with
-    | none => simp [ha] at h
-    | some pa =>
-      cases hb : (A[b]?).join with
+      cases hb : viewOf A b with
       | none => simp [ha, hb] at h
       | some pb =>
         simp only [ha, hb, Option.bind_eq_bind, Option.bind_some] at h
         split at h
         · simp only [pure, Option.some.injEq] at h
           subst h
-          obtain ⟨ea, pa'⟩ := child ha
-          obtain ⟨eb, pb'⟩ := child hb
-          obtain ⟨h₁, h₂⟩ := mul_eval (assign read) pa' pb'
+          obtain ⟨ea, pa'⟩ := hAW a pa ha
+          obtain ⟨eb, pb'⟩ := hAW b pb hb
+          obtain ⟨h₁, h₂⟩ := add_eval (assign read vals) pa' pb'
+          exact ⟨by rw [h₁, ea, eb]; rfl, h₂⟩
+        · simp at h
+  | mul a b =>
+    simp only [nodePoly] at h
+    cases ha : viewOf A a with
+    | none => simp [ha] at h
+    | some pa =>
+      cases hb : viewOf A b with
+      | none => simp [ha, hb] at h
+      | some pb =>
+        simp only [ha, hb, Option.bind_eq_bind, Option.bind_some] at h
+        split at h
+        · simp only [pure, Option.some.injEq] at h
+          subst h
+          obtain ⟨ea, pa'⟩ := hAW a pa ha
+          obtain ⟨eb, pb'⟩ := hAW b pb hb
+          obtain ⟨h₁, h₂⟩ := mul_eval (assign read vals) pa' pb'
           exact ⟨by rw [h₁, ea, eb]; rfl, h₂⟩
         · simp at h
   | scale v a =>
     simp only [nodePoly] at h
-    cases ha : (A[a]?).join with
+    cases ha : viewOf A a with
     | none => simp [ha] at h
     | some pa =>
       simp [ha] at h
       subst h
-      obtain ⟨ea, pa'⟩ := child ha
-      obtain ⟨h₁, h₂⟩ := scale_eval (assign read) (Coords.toNat_lt v) pa'
+      obtain ⟨ea, pa'⟩ := hAW a pa ha
+      obtain ⟨h₁, h₂⟩ := scale_eval (assign read vals) (Coords.toNat_lt v) pa'
       exact ⟨by rw [h₁, ea, coef_toNat]; rfl, h₂⟩
   | sum cs =>
     simp only [nodePoly] at h
-    cases hcs : cs.mapM (fun c => (A[c]?).join) with
+    cases hcs : cs.mapM (viewOf A) with
     | none => simp [hcs] at h
     | some ps =>
-      simp [hcs] at h
-      subst h
-      have hall := mapM_some hcs
-      have hproper : ∀ q ∈ ps, Proper q.terms := by
-        clear hcs
-        induction hall with
-        | nil => exact fun q hq => absurd hq List.not_mem_nil
-        | cons hc _ ih =>
-          intro q hq
-          rcases List.mem_cons.mp hq with rfl | hq
-          · exact (child hc).2
-          · exact ih q hq
-      have hzero : Proper (0 : Poly).terms := fun _ h =>
-        absurd (show _ ∈ ([] : List (Mono × ℕ)) from h) List.not_mem_nil
-      obtain ⟨h₁, h₂⟩ := foldl_add_eval (assign read) ps 0 hzero hproper
-      refine ⟨?_, h₂⟩
-      rw [h₁]
-      show eval (assign read) 0 + (ps.map (eval (assign read))).sum =
-        (cs.map fun c => W[c]?.getD 0).sum
-      have hsum : ∀ {cs : List ℕ} {ps : List Poly},
-          List.Forall₂ (fun c p => (A[c]?).join = some p) cs ps →
-            (ps.map (eval (assign read))).sum = (cs.map fun c => W[c]?.getD 0).sum := by
-        intro cs ps hf
-        induction hf with
-        | nil => rfl
-        | cons hc _ ih => rw [List.map_cons, List.map_cons, List.sum_cons, List.sum_cons,
-            (child hc).1, ih]
-      rw [hsum hall]
-      show termsEval (assign read) [] + _ = _
-      rw [termsEval_nil, zero_add]
+      simp only [hcs, Option.bind_eq_bind, Option.bind_some] at h
+      split at h
+      · rename_i hcap
+        simp only [pure, Option.some.injEq] at h
+        subst h
+        have hall := mapM_some hcs
+        clear hcap
+        have hproper : ∀ q ∈ ps, Proper q.terms := by
+          clear hcs
+          induction hall with
+          | nil => exact fun q hq => absurd hq List.not_mem_nil
+          | cons hc _ ih =>
+            intro q hq
+            rcases List.mem_cons.mp hq with rfl | hq
+            · exact (hAW _ _ hc).2
+            · exact ih q hq
+        obtain ⟨h₁, h₂⟩ := sum_eval (assign read vals) hproper
+        refine ⟨?_, h₂⟩
+        rw [h₁]
+        show (ps.map (eval (assign read vals))).sum = (cs.map fun c => W[c]?.getD 0).sum
+        have hsum : ∀ {cs : List ℕ} {ps : List Poly},
+            List.Forall₂ (fun c p => viewOf A c = some p) cs ps →
+              (ps.map (eval (assign read vals))).sum = (cs.map fun c => W[c]?.getD 0).sum := by
+          intro cs ps hf
+          induction hf with
+          | nil => rfl
+          | cons hc _ ih => rw [List.map_cons, List.map_cons, List.sum_cons, List.sum_cons,
+              (hAW _ _ hc).1, ih]
+        exact hsum hall
+      · simp at h
 
-/-- Every node `arena` gives a polynomial has, on every row, the value `ConstraintAst.values`
-gives it there, and its coefficients are those of nonzero elements. -/
-theorem arena_eval (ast : ConstraintAst GF256) (cap : ℕ) (read : ProgramCell → GF256) {i : ℕ}
-    {p : Poly} (h : (arena ast cap)[i]? = some (some p)) :
-    eval (assign read) p = (ast.values read)[i]?.getD 0 ∧ Proper p.terms := by
-  have key : ∀ l : List (ConstraintExpr GF256),
-      (l.foldl (fun done e => done.push (nodePoly cap done e)) #[]).size =
-        (l.foldl (fun done e => done.push (e.eval read done)) (#[] : Array GF256)).size ∧
-      ∀ (j : ℕ) (q : Poly),
-        (l.foldl (fun done e => done.push (nodePoly cap done e)) #[])[j]? = some (some q) →
-        eval (assign read) q =
-          (l.foldl (fun done e => done.push (e.eval read done)) (#[] : Array GF256))[j]?.getD 0 ∧
-        Proper q.terms := by
-    intro l
-    induction l using List.reverseRecOn with
-    | nil => exact ⟨rfl, fun j q hj => by simp at hj⟩
-    | append_singleton l e ih =>
-      obtain ⟨hsize, hAW⟩ := ih
-      simp only [List.foldl_append, List.foldl_cons, List.foldl_nil]
-      refine ⟨by simp [hsize], fun j q hj => ?_⟩
-      rw [Array.getElem?_push] at hj
-      rw [Array.getElem?_push]
-      by_cases hjs : j = (l.foldl (fun done e => done.push (nodePoly cap done e)) #[]).size
-      · rw [ite_eq_left hjs, Option.some.injEq] at hj
-        rw [ite_eq_left (hsize ▸ hjs), Option.getD_some]
-        exact nodePoly_eval cap read _ _ hAW e hj
-      · rw [ite_eq_right hjs] at hj
-        rw [ite_eq_right (fun h => hjs (hsize ▸ h))]
-        exact hAW j q hj
-  have hA : arena ast cap =
-      ast.arena.toList.foldl (fun done e => done.push (nodePoly cap done e)) #[] := by
-    rw [arena, ← Array.foldl_toList]
-  have hW : ast.values read =
-      ast.arena.toList.foldl (fun done e => done.push (e.eval read done)) #[] := by
-    rw [ConstraintAst.values, ← Array.foldl_toList]
+/-- The values `ConstraintAst.values` folds over the nodes `l`. -/
+noncomputable def valuesOver (read : ProgramCell → GF256) (l : List (ConstraintExpr GF256)) :
+    Array GF256 :=
+  l.foldl (fun done e => done.push (e.eval read done)) #[]
+
+/-- The state `arena` folds over the nodes `l`. -/
+def stepsOver (cap budget least : ℕ) (shared : ℕ → Bool) (l : List (ConstraintExpr GF256)) :
+    Array (Option (Poly × Poly)) × ℕ :=
+  l.foldl (arenaStep cap budget least shared) (#[], 0)
+
+/-- One step of `arena` pushes one entry, none or the node's form beside
+its view: the form itself, or the node's symbol where `shared` marks it. -/
+theorem arenaStep_push (cap budget least : ℕ) (shared : ℕ → Bool)
+    (done : Array (Option (Poly × Poly))) (held : ℕ) (e : ConstraintExpr GF256) :
+    ∃ entry, (arenaStep cap budget least shared (done, held) e).1 = done.push entry ∧
+      ∀ p q, entry = some (p, q) → nodePoly cap done e = some p ∧
+        (q = p ∨ (q = Poly.sym done.size ∧ shared done.size = true)) := by
+  simp only [arenaStep]
+  cases hn : nodePoly cap done e with
+  | none => exact ⟨none, rfl, fun _ _ h => by cases h⟩
+  | some p₀ =>
+    dsimp only
+    split
+    · refine ⟨_, rfl, ?_⟩
+      intro p q hpq
+      simp only [Option.some.injEq, Prod.mk.injEq] at hpq
+      obtain ⟨rfl, rfl⟩ := hpq
+      refine ⟨rfl, ?_⟩
+      split
+      · rename_i hs
+        simp only [Bool.and_eq_true] at hs
+        exact .inr ⟨rfl, hs.1⟩
+      · exact .inl rfl
+    · exact ⟨none, rfl, fun _ _ h => by cases h⟩
+
+/-- Each entry `arena`'s fold gives the nodes `l` takes in its form and its
+view, on a row, the value of its node there, where `vals` gives every shared
+node its value, and the coefficients of both are those of nonzero elements. -/
+theorem arenaFold_eval (cap budget least : ℕ) (shared : ℕ → Bool) (read : ProgramCell → GF256)
+    (vals : ℕ → GF256) (l : List (ConstraintExpr GF256)) :
+    (stepsOver cap budget least shared l).1.size = (valuesOver read l).size ∧
+      ((∀ k, k < (valuesOver read l).size → shared k = true →
+          vals k = (valuesOver read l)[k]?.getD 0) →
+        ∀ (j : ℕ) (p q : Poly),
+          (stepsOver cap budget least shared l).1[j]? = some (some (p, q)) →
+          (eval (assign read vals) p = (valuesOver read l)[j]?.getD 0 ∧ Proper p.terms) ∧
+          (eval (assign read vals) q = (valuesOver read l)[j]?.getD 0 ∧ Proper q.terms)) := by
+  induction l using List.reverseRecOn with
+  | nil => exact ⟨rfl, fun _ j p q hj => by simp [stepsOver] at hj⟩
+  | append_singleton l e ih =>
+    obtain ⟨hsize, hinv⟩ := ih
+    have hW : valuesOver read (l ++ [e]) =
+        (valuesOver read l).push (e.eval read (valuesOver read l)) := by
+      simp [valuesOver, List.foldl_append]
+    have hS : stepsOver cap budget least shared (l ++ [e]) =
+        arenaStep cap budget least shared (stepsOver cap budget least shared l) e := by
+      simp [stepsOver, List.foldl_append]
+    rcases hst : stepsOver cap budget least shared l with ⟨done, held⟩
+    rw [hst] at hsize hinv
+    change done.size = (valuesOver read l).size at hsize
+    obtain ⟨entry, hpush, hentry⟩ := arenaStep_push cap budget least shared done held e
+    rw [hS, hst, hpush, hW]
+    refine ⟨by simp [hsize], fun hpre j p q hj => ?_⟩
+    have hprev : ∀ k, k < (valuesOver read l).size → shared k = true →
+        vals k = (valuesOver read l)[k]?.getD 0 := by
+      intro k hk hs
+      have h := hpre k (by simp; omega) hs
+      rwa [Array.getElem?_push, ite_eq_right (by omega)] at h
+    have hAW : ∀ (j' : ℕ) (q' : Poly), viewOf done j' = some q' →
+        eval (assign read vals) q' = (valuesOver read l)[j']?.getD 0 ∧ Proper q'.terms := by
+      intro j' q' hj'
+      simp only [viewOf, Option.map_eq_some_iff, Option.join_eq_some_iff] at hj'
+      obtain ⟨⟨p', q''⟩, hd, rfl⟩ := hj'
+      exact (hinv hprev j' p' q'' hd).2
+    rw [Array.getElem?_push] at hj
+    rw [Array.getElem?_push]
+    by_cases hjs : j = done.size
+    · rw [ite_eq_left hjs, Option.some.injEq] at hj
+      rw [ite_eq_left (hsize ▸ hjs), Option.getD_some]
+      obtain ⟨hnode, hview⟩ := hentry p q hj
+      have hp := nodePoly_eval cap read vals done (valuesOver read l) hAW e hnode
+      refine ⟨hp, ?_⟩
+      rcases hview with rfl | ⟨rfl, hshared⟩
+      · exact hp
+      · obtain ⟨h₁, h₂⟩ := sym_eval (assign read vals) done.size
+        refine ⟨?_, h₂⟩
+        rw [h₁, assign_sym]
+        have h := hpre done.size (by simp; omega) hshared
+        rwa [Array.getElem?_push, ite_eq_left (by omega), Option.getD_some] at h
+    · rw [ite_eq_right hjs] at hj
+      rw [ite_eq_right (fun h => hjs (hsize ▸ h))]
+      exact hinv hprev j p q hj
+
+/-- Every node `arena` gives a form and a view has in both, on every row,
+the value `ConstraintAst.values` gives it there, where `vals` gives every
+shared node that value, and their coefficients are those of nonzero elements. -/
+theorem arena_eval (ast : ConstraintAst GF256) (cap budget least : ℕ) (shared : ℕ → Bool)
+    (read : ProgramCell → GF256) (vals : ℕ → GF256)
+    (hvals : ∀ k, shared k = true → vals k = (ast.values read)[k]?.getD 0) {i : ℕ}
+    {p q : Poly} (h : (arena ast cap budget least shared)[i]? = some (some (p, q))) :
+    (eval (assign read vals) p = (ast.values read)[i]?.getD 0 ∧ Proper p.terms) ∧
+      (eval (assign read vals) q = (ast.values read)[i]?.getD 0 ∧ Proper q.terms) := by
+  have hA : arena ast cap budget least shared =
+      (stepsOver cap budget least shared ast.arena.toList).1 := by
+    rw [arena, stepsOver, ← Array.foldl_toList]
+  have hW : ast.values read = valuesOver read ast.arena.toList := by
+    rw [ConstraintAst.values, valuesOver, ← Array.foldl_toList]
   rw [hA] at h
-  rw [hW]
-  exact (key ast.arena.toList).2 i p h
+  rw [hW] at hvals ⊢
+  exact (arenaFold_eval cap budget least shared read vals ast.arena.toList).2
+    (fun k _ hk => hvals k hk) i p q h
+
+/-- The value of node `k` of `ast` on a row, `read` giving each cell's value there. -/
+noncomputable def nodeValue (ast : ConstraintAst GF256) (read : ProgramCell → GF256) (k : ℕ) :
+    GF256 :=
+  (ast.values read)[k]?.getD 0
+
+/-- Each node's symbol takes, where symbols take their nodes' values, the value of the node's normal form. -/
+theorem symbol_eval (ast : ConstraintAst GF256) (cap budget least : ℕ)
+    (read : ProgramCell → GF256) {k : ℕ} {q : Poly}
+    (h : (Arena.of ast cap budget least).form k = some q) :
+    assign read (nodeValue ast read) (3 * k + 2) = eval (assign read (nodeValue ast read)) q ∧
+      Proper q.terms := by
+  simp only [Arena.form, Arena.of, Option.map_eq_some_iff, Option.join_eq_some_iff] at h
+  obtain ⟨⟨p, view⟩, hk, rfl⟩ := h
+  obtain ⟨⟨e₁, e₂⟩, _⟩ :=
+    arena_eval ast cap budget least _ read (nodeValue ast read) (fun _ _ => rfl) hk
+  exact ⟨by rw [assign_sym, e₁]; rfl, e₂⟩
+
+/-- `symbolOf` keeps the value where each symbol takes the value of its node's normal form. -/
+theorem symbolOf_eval (v : ℕ → GF256) (ar : Arena)
+    (hform : ∀ k q, ar.form k = some q → v (3 * k + 2) = eval v q) (p : Poly) :
+    eval v (ar.symbolOf p) = eval v p := by
+  unfold Arena.symbolOf
+  split
+  · rename_i k _
+    split
+    · rename_i h
+      rw [(sym_eval v k).1, hform k p (beq_iff_eq.mp h)]
+    · rfl
+  · rfl
+
+/-- `symbolOf` keeps a polynomial's coefficients those of nonzero elements. -/
+theorem symbolOf_proper (ar : Arena) {p : Poly} (hp : Proper p.terms) :
+    Proper (ar.symbolOf p).terms := by
+  unfold Arena.symbolOf
+  split
+  · split
+    · exact (sym_eval (fun _ => 0) _).2
+    · exact hp
+  · exact hp
+
+/-- A polynomial `symbolOf` reads as a node's symbol is that node's
+normal form, whose coefficients are those of nonzero elements. -/
+theorem proper_of_symbolOf (ar : Arena) (hform : ∀ k q, ar.form k = some q → Proper q.terms)
+    {p : Poly} (h : Proper (ar.symbolOf p).terms) : Proper p.terms := by
+  unfold Arena.symbolOf at h
+  split at h
+  · rename_i k _
+    split at h
+    · rename_i hk
+      exact hform k p (beq_iff_eq.mp hk)
+    · exact h
+  · exact h
 
 end Arena
 
@@ -623,30 +832,102 @@ theorem sameRoots_proper {want got : List Poly} (h : sameRoots want got = true) 
   exact ⟨fun p hp => proper_of_normal (List.all_eq_true.mp h.1.1 p hp),
     fun p hp => proper_of_normal (List.all_eq_true.mp h.1.2 p hp)⟩
 
+theorem sorted_perm {ps qs : List Poly} (h : sorted ps = sorted qs) : ps.Perm qs := by
+  have hp := List.mergeSort_perm ps (fun a c => Poly.cmp a.terms c.terms != .gt)
+  have hq := List.mergeSort_perm qs (fun a c => Poly.cmp a.terms c.terms != .gt)
+  unfold sorted at h
+  rw [h] at hp
+  exact hp.symm.trans hq
+
 /-- Two groups of roots the checker calls the same vanish together under every assignment. -/
 theorem sameRoots_iff (v : ℕ → GF256) {want got : List Poly} (h : sameRoots want got = true) :
     (∀ p ∈ want, eval v p = 0) ↔ (∀ p ∈ got, eval v p = 0) := by
   obtain ⟨hw, hg⟩ := sameRoots_proper h
-  simp only [sameRoots, Bool.and_eq_true] at h
-  have heq := beq_iff_eq.mp h.2
-  unfold sortedMonic at heq
-  have hpw := List.mergeSort_perm (want.map Poly.monic)
-    (fun a c => Poly.cmp a.terms c.terms != .gt)
-  have hpg := List.mergeSort_perm (got.map Poly.monic)
-    (fun a c => Poly.cmp a.terms c.terms != .gt)
-  rw [heq] at hpw
-  have hperm : (want.map Poly.monic).Perm (got.map Poly.monic) := hpw.symm.trans hpg
-  constructor
-  · intro hall q hq
-    obtain ⟨p, hp, hpq⟩ := List.mem_map.mp (hperm.mem_iff.mpr (List.mem_map_of_mem hq))
-    have hzero := (monic_eval v (hw p hp)).1.mpr (hall p hp)
-    rw [hpq] at hzero
-    exact (monic_eval v (hg q hq)).1.mp hzero
-  · intro hall p hp
-    obtain ⟨q, hq, hqp⟩ := List.mem_map.mp (hperm.mem_iff.mp (List.mem_map_of_mem hp))
-    have hzero := (monic_eval v (hg q hq)).1.mpr (hall q hq)
-    rw [hqp] at hzero
-    exact (monic_eval v (hw p hp)).1.mp hzero
+  simp only [sameRoots, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+  rcases h.2 with heq | heq
+  · have hperm := sorted_perm heq
+    exact ⟨fun hall p hp => hall p (hperm.mem_iff.mpr hp),
+      fun hall p hp => hall p (hperm.mem_iff.mp hp)⟩
+  · unfold sortedMonic at heq
+    have hperm := sorted_perm heq
+    constructor
+    · intro hall q hq
+      obtain ⟨p, hp, hpq⟩ := List.mem_map.mp (hperm.mem_iff.mpr (List.mem_map_of_mem hq))
+      have hzero := (monic_eval v (hw p hp)).1.mpr (hall p hp)
+      rw [hpq] at hzero
+      exact (monic_eval v (hg q hq)).1.mp hzero
+    · intro hall p hp
+      obtain ⟨q, hq, hqp⟩ := List.mem_map.mp (hperm.mem_iff.mp (List.mem_map_of_mem hp))
+      have hzero := (monic_eval v (hg q hq)).1.mpr (hall q hq)
+      rw [hqp] at hzero
+      exact (monic_eval v (hw p hp)).1.mp hzero
+
+/-- The next unfolding `unfoldable` gives is of a symbol
+whose node has normal form `q`, both groups in normal form. -/
+theorem unfoldable_some {ar : Arena} {want got : List Poly} {k : ℕ} {q : Poly}
+    (h : unfoldable ar want got = some (k, q)) :
+    want.all Poly.normal = true ∧ got.all Poly.normal = true ∧ ar.form k = some q := by
+  unfold unfoldable at h
+  split at h
+  · rename_i hn
+    simp only [Bool.and_eq_true] at hn
+    simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq] at h
+    obtain ⟨_, -, _, hq, rfl, rfl⟩ := h
+    exact ⟨hn.1, hn.2, hq⟩
+  · cases h
+
+/-- Both groups of roots `compared` calls the same are in normal form. -/
+theorem compared_proper (ar : Arena) {steps : ℕ} {want got : List Poly}
+    (h : compared ar steps want got = .same) :
+    (∀ p ∈ want, Proper p.terms) ∧ ∀ p ∈ got, Proper p.terms := by
+  cases steps with
+  | zero =>
+    rw [compared] at h
+    split at h
+    · exact sameRoots_proper ‹_›
+    · split at h <;> cases h
+  | succ steps =>
+    rw [compared] at h
+    split at h
+    · exact sameRoots_proper ‹_›
+    · split at h
+      · cases h
+      · rename_i hu
+        obtain ⟨hw, hg, -⟩ := unfoldable_some hu
+        exact ⟨fun p hp => proper_of_normal (List.all_eq_true.mp hw p hp),
+          fun p hp => proper_of_normal (List.all_eq_true.mp hg p hp)⟩
+
+/-- Two groups of roots `compared` calls the same vanish together under every
+assignment giving each symbol the value its node's normal form takes there. -/
+theorem compared_iff (ar : Arena) (v : ℕ → GF256)
+    (hform : ∀ k q, ar.form k = some q → v (3 * k + 2) = eval v q ∧ Proper q.terms)
+    (steps : ℕ) {want got : List Poly} (h : compared ar steps want got = .same) :
+    (∀ p ∈ want, eval v p = 0) ↔ (∀ p ∈ got, eval v p = 0) := by
+  induction steps generalizing want got with
+  | zero =>
+    rw [compared] at h
+    split at h
+    · exact sameRoots_iff v ‹_›
+    · split at h <;> cases h
+  | succ steps ih =>
+    rw [compared] at h
+    split at h
+    · exact sameRoots_iff v ‹_›
+    · split at h
+      · cases h
+      · rename_i k q hu
+        split at h
+        · obtain ⟨hw, hg, hq⟩ := unfoldable_some hu
+          obtain ⟨hk, hqp⟩ := hform k q hq
+          have hmap : ∀ {ps : List Poly}, ps.all Poly.normal = true →
+              ((∀ p ∈ ps, eval v p = 0) ↔ ∀ p ∈ ps.map (Poly.unfold k q), eval v p = 0) := by
+            intro ps hps
+            rw [List.forall_mem_map]
+            refine forall₂_congr fun p hp => ?_
+            rw [(unfold_eval v hqp (proper_of_normal (List.all_eq_true.mp hps p hp)) hk).1]
+          rw [hmap hw, hmap hg]
+          exact ih h
+        · cases h
 
 end Roots
 

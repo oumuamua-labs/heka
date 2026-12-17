@@ -224,12 +224,13 @@ theorem Held.pair_input_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.P
     {q : ℕ} (hlive : isLive H.lv.live ka q = true) :
     Hold (H.view (H.row ka q)) (H.faces.getD ka default) v := by
   have hfacesA : H.faces.getD ka default =
-      (ownFaces H.env H.o (H.env.base.nodes + ka) H.env.table.nodes[ka].ty).getD ⟨none, []⟩ :=
+      ((ownFaces H.env H.o (H.env.base.nodes + ka) H.env.table.nodes[ka].ty).getD
+        ⟨none, []⟩).through (Arena.of H.t.ast rootCap tableBudget symbolTerms) :=
     faces_kept hf.pass hka (.inl ⟨slot, hop⟩)
   rcases hcov with hfree | hseed
   · unfold faceOf at hfree
     rw [hfacesA]
-    simp only [ownFaces, hfree, Option.map_none, Option.getD_none]
+    simp only [ownFaces, hfree, Option.map_none, Option.getD_none, Faces.through, List.map_nil]
     unfold Hold
     exact ⟨fun p hp => absurd hp (by simp), fun p hp => absurd hp (by simp), .inl rfl⟩
   obtain ⟨rfl, it, hit, hc0, hread, hlst⟩ := pair_input_read hf.liveOk hp wf.iters wf.loopsLen hL
@@ -284,11 +285,12 @@ theorem Held.pair_input_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.P
       (.int 0) = H.env.table.nodes[kst].ty := by
     simp [hstk, List.getElem?_eq_getElem hkst]
   rw [htyst] at hgw
-  have hfacesS : H.faces.getD kst default = placed H.o p0 H.env.table.nodes[kst].ty false := by
+  have hfacesS : H.faces.getD kst default = (placed H.o p0 H.env.table.nodes[kst].ty false).through
+      (Arena.of H.t.ast rootCap tableBudget symbolTerms) := by
     rw [faces_kept hf.pass hkst (.inr (.inr (.inr (.inl
       (types_state hf.typesOk hf.tableAt hL hstmem hkst (by rw [← hf.baseOf]; exact hstk))))))]
     simp [ownFaces, ← hstk, hfind]
-  rw [hfacesS] at hstate
+  rw [hfacesS, Held.view_through] at hstate
   obtain ⟨evs, pvs⟩ := eval_wordOf _ hstate hfit (by
     rcases hne with hne | hne
     · exact .inl (by simpa [placed] using hne)
@@ -310,13 +312,14 @@ theorem Held.pair_input_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.P
   have hfaGet : H.faces.getD ka default = fa := by
     rw [Array.getD_eq_getD_getElem?, hfa, Option.getD_some]
   obtain ⟨pa, hfoa, rfl⟩ : ∃ pa, H.env.body.faces.find? (·.index == H.env.base.nodes + ka) =
-      some pa ∧ fa = placed H.o pa H.env.table.nodes[ka].ty false := by
+      some pa ∧ fa = (placed H.o pa H.env.table.nodes[ka].ty false).through
+        (Arena.of H.t.ast rootCap tableBudget symbolTerms) := by
     rw [hfaGet] at hfacesA
     cases hfo : H.env.body.faces.find? (·.index == H.env.base.nodes + ka) with
     | none =>
       simp only [ownFaces, hfo, Option.map_none, Option.getD_none] at hfacesA
       subst hfacesA
-      simp at hnea
+      simp [Faces.through] at hnea
     | some pa =>
       simp only [ownFaces, hfo, Option.map_some, Option.getD_some] at hfacesA
       exact ⟨pa, rfl, hfacesA⟩
@@ -334,9 +337,10 @@ theorem Held.pair_input_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.P
       exact ⟨val, by rw [hvs', hus], hvf, by rw [hty']; exact hvh⟩)
     (by rw [hty']; exact hhu)
   rw [hty'] at hkeyed
-  obtain ⟨eus, pus⟩ := eval_wordOf _ hkeyed hfu hnea
+  obtain ⟨eus, pus⟩ := eval_wordOf _ (Held.view_through.mpr hkeyed) hfu hnea
   have eus' : eval (H.view (H.blk * H.h.block + it.row))
-      (placed H.o pa H.env.table.nodes[ka].ty false).wordOf = face u := eus
+      ((placed H.o pa H.env.table.nodes[ka].ty false).through
+        (Arena.of H.t.ast rootCap tableBudget symbolTerms)).wordOf = face u := eus
   have hon : ∀ s c, grp.gate = .bit s → Check.control H.env H.o s = .ok c →
       eval (H.view (H.blk * H.h.block + it.row)) c ≠ 0 := by
     intro s c hs' hc'
@@ -350,7 +354,7 @@ theorem Held.pair_input_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.P
   have huv := face_inj (hus.trans hvs.symm) hfu hfit (CharTwo.add_eq_zero.mp hz).symm
   subst huv
   rw [hfaGet]
-  exact hhu
+  exact Held.view_through.mpr hhu
 
 /-- The trace holds the tape G binds a `:pair` table function's arguments to, given that each
 opened state's key slots hold its argument whole on the opening row of the loop at the table's

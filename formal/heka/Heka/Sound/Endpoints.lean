@@ -350,8 +350,8 @@ theorem program_tiles {cx : Context} {c : Certificate} {declared p : ℕ} {t : T
     {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t = .ok runs) :
     ∃ first, (seated cx.graph c p).head? = some first ∧ first.offsets = ⟨0, 0, 0, 0, 0⟩ ∧
       ∀ i (hi : i < (seated cx.graph c p).length), ∃ calls,
-        checkSeat cx declared p t (arena t.ast rootCap) (seated cx.graph c p)[i]
-          (seatEnd cx c p t i) = .ok calls := by
+        checkSeat cx declared p t (Arena.of t.ast rootCap tableBudget symbolTerms)
+          (seated cx.graph c p)[i] (seatEnd cx c p t i) = .ok calls := by
   unfold program at h
   simp only at h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h

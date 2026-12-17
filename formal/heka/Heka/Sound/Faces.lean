@@ -18,11 +18,12 @@ about, `carryOut`, `borrowOut`, `chainIn`, `digit`, `choose` and `pack`. Reading
 each of them over the polynomials to the same function over the field (`eval_carryOut` to
 `eval_pack`), and a theorem of `Heka.Prim` then applies to the cells as they stand on the row.
 
-A value stands in constraints by its faces (`Heka.Face`): its word face, the element whose tower
-coordinates are its bits (`face`), and the faces of its bits. `Hold` says that the faces the
-checker gives a value take that value's faces on a row. Each lowering's theorem assumes it of its
-operands and proves it of its result. `wordOf` reads the word face whichever way the faces give it
-(`eval_wordOf`).
+A value stands in constraints by its faces (`Heka.Face`): its word face, the element whose
+tower coordinates are its bits (`face`), and the faces of its bits. `Hold` says that the faces
+the checker gives a value take that value's faces on a row. Each lowering's theorem assumes it
+of its operands and proves it of its result. `wordOf` reads the word face whichever way the faces
+give it (`eval_wordOf`). Faces read through the table's arena hold the same values wherever
+each symbol takes the value of its node's normal form (`hold_through`, `eval_wordOf_through`).
 -/
 
 @[expose] public section
@@ -113,31 +114,32 @@ theorem eval_choose {c x y : Poly} (hc : Proper c.terms) (hx : Proper x.terms)
   obtain ⟨e₃, p₃⟩ := add_eval v hy p₂
   exact ⟨by simp only [choose, e₃, e₂, e₁], p₃⟩
 
-theorem eval_pack (bs : List Poly) (hlen : bs.length ≤ 256)
-    (hbs : ∀ b ∈ bs, Proper b.terms) :
-    eval v (Check.pack bs) = Statement.pack bs.length (fun k => eval v (bs.getD k 0)) ∧
-      Proper (Check.pack bs).terms := by
+theorem sum_zipIdx_pack (bs : List Poly) :
+    (bs.zipIdx.map fun (b, k) => basis k * eval v b).sum =
+      Statement.pack bs.length (fun k => eval v (bs.getD k 0)) := by
   induction bs using List.reverseRecOn with
-  | nil => exact eval_zero v
+  | nil => rfl
   | append_singleton l x ih =>
-    have hl : l.length < 256 := by
-      rw [List.length_append, List.length_singleton] at hlen
-      omega
-    obtain ⟨e₁, p₁⟩ := ih (by omega) fun b hb => hbs b (List.mem_append_left _ hb)
-    have hx : Proper x.terms := hbs x (List.mem_append_right _ (List.mem_singleton_self x))
-    obtain ⟨e₂, p₂⟩ := scale_eval v (two_pow_lt_width hl) hx
-    have hsplit : Check.pack (l ++ [x]) = Check.pack l + Poly.scale (2 ^ l.length) x := by
-      simp only [Check.pack, List.zipIdx_append, List.zipIdx_singleton, List.map_append,
-        List.map_singleton, List.foldl_append, List.foldl_cons, List.foldl_nil, zero_add]
-    obtain ⟨e₃, p₃⟩ := add_eval v p₁ p₂
-    refine ⟨?_, hsplit ▸ p₃⟩
-    rw [hsplit, e₃, e₁, e₂, List.length_append, List.length_singleton, Statement.pack]
+    rw [List.zipIdx_append, List.map_append, List.sum_append, ih, List.length_append,
+      List.length_singleton, Statement.pack, zero_add, List.zipIdx_singleton]
     congr 1
     · apply pack_congr
       intro k hk
       rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_left hk]
-    · simp only [List.getD_eq_getElem?_getD, List.getElem?_concat_length, Option.getD_some,
-        coef_two_pow]
+    · simp only [List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, add_zero,
+        List.getD_eq_getElem?_getD, List.getElem?_concat_length, Option.getD_some]
+
+theorem eval_pack (bs : List Poly) (hlen : bs.length ≤ 256)
+    (hbs : ∀ b ∈ bs, Proper b.terms) :
+    eval v (Check.pack bs) = Statement.pack bs.length (fun k => eval v (bs.getD k 0)) ∧
+      Proper (Check.pack bs).terms := by
+  rw [← sum_zipIdx_pack]
+  refine sum_map_eval v bs.zipIdx _ (fun (b, k) => basis k * eval v b) ?_
+  intro ⟨b, k⟩ hm
+  dsimp only
+  obtain ⟨hk, hb⟩ := List.mem_zipIdx' hm
+  rw [← coef_two_pow]
+  exact scale_eval v (two_pow_lt_width (by omega)) (hbs b (hb ▸ List.getElem_mem hk))
 
 end Transport
 
@@ -194,6 +196,61 @@ theorem eval_wordOf (v : ℕ → GF256) {f : Faces} {val : Graph.Value} (h : Hol
     intro k hk'
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (hlen ▸ hk'), Option.getD_some,
       hk k (hlen ▸ hk')]
+
+/-- Faces hold a value read through the arena exactly where they hold it,
+on a row where each symbol takes the value of its node's normal form. -/
+theorem hold_through (v : ℕ → GF256) {ar : Arena}
+    (hform : ∀ k q, ar.form k = some q → v (3 * k + 2) = eval v q ∧ Proper q.terms)
+    {f : Faces} {val : Graph.Value} : Hold v (f.through ar) val ↔ Hold v f val := by
+  have he : ∀ p, eval v (ar.symbolOf p) = eval v p :=
+    symbolOf_eval v ar fun k q hq => (hform k q hq).1
+  have hp : ∀ p, Proper (ar.symbolOf p).terms ↔ Proper p.terms := fun p =>
+    ⟨proper_of_symbolOf ar (fun k q hq => (hform k q hq).2), symbolOf_proper ar⟩
+  constructor
+  · rintro ⟨hw, hb, hbits⟩
+    refine ⟨fun p hp' => ?_, fun p hp' => (hp p).mp (hb _ (List.mem_map_of_mem hp')), ?_⟩
+    · obtain ⟨e, pq⟩ := hw (ar.symbolOf p) (Option.mem_map_of_mem _ hp')
+      exact ⟨by rw [← he, e], (hp p).mp pq⟩
+    · rcases hbits with h0 | ⟨hlen, hk⟩
+      · exact .inl (List.map_eq_nil_iff.mp h0)
+      · refine .inr ⟨by simpa [Faces.through] using hlen, fun k hk' => ?_⟩
+        have := hk k (by simpa [Faces.through] using hk')
+        simpa [Faces.through, he] using this
+  · rintro ⟨hw, hb, hbits⟩
+    refine ⟨fun p hp' => ?_, fun p hp' => ?_, ?_⟩
+    · obtain ⟨q, hq, rfl⟩ := Option.mem_map.mp hp'
+      obtain ⟨e, pq⟩ := hw q hq
+      exact ⟨by rw [he, e], (hp q).mpr pq⟩
+    · obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hp'
+      exact (hp q).mpr (hb q hq)
+    · rcases hbits with h0 | ⟨hlen, hk⟩
+      · exact .inl (by simp [Faces.through, h0])
+      · refine .inr ⟨by simp [Faces.through, hlen], fun k hk' => ?_⟩
+        simp only [Faces.through, List.getElem_map]
+        rw [he]
+        exact hk k (by simpa [Faces.through] using hk')
+
+/-- The word faces read through the arena give takes the value of the word they
+give, on a row where each symbol takes the value of its node's normal form. -/
+theorem eval_wordOf_through (v : ℕ → GF256) {ar : Arena}
+    (hform : ∀ k q, ar.form k = some q → v (3 * k + 2) = eval v q ∧ Proper q.terms)
+    {f : Faces} (hb : ∀ p ∈ f.bits, Proper p.terms) (hlen : f.bits.length ≤ 256) :
+    eval v (f.through ar).wordOf = eval v f.wordOf := by
+  have he : ∀ p, eval v (ar.symbolOf p) = eval v p :=
+    symbolOf_eval v ar fun k q hq => (hform k q hq).1
+  unfold Faces.wordOf Faces.through
+  cases f.word with
+  | some w => exact he w
+  | none =>
+    simp only [Option.map_none, Option.getD_none]
+    have hb' : ∀ p ∈ f.bits.map ar.symbolOf, Proper p.terms := fun p hp => by
+      obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hp
+      exact symbolOf_proper ar (hb q hq)
+    rw [(eval_pack v _ (by simpa using hlen) hb').1, (eval_pack v _ hlen hb).1, List.length_map]
+    apply pack_congr
+    intro k hk
+    rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_map,
+      List.getElem?_eq_getElem hk, Option.map_some, Option.getD_some, Option.getD_some, he]
 
 end Holding
 

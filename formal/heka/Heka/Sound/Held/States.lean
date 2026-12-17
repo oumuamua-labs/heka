@@ -948,10 +948,11 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     have := List.find?_some hfind
     simp only [beq_iff_eq] at this
     rw [this, hstk]
-  have hfaces : H.faces.getD k default = placed H.o p0 H.env.table.nodes[k].ty false := by
+  have hfaces : H.faces.getD k default = (placed H.o p0 H.env.table.nodes[k].ty false).through
+      (Arena.of H.t.ast rootCap tableBudget symbolTerms) := by
     rw [faces_kept hf.pass hk (.inr (.inr (.inr (.inl hop))))]
     simp [ownFaces, ← hstk, hfind]
-  rw [hfaces]
+  rw [hfaces, view_through]
   have hty0 : ((H.env.table.nodes[L.states[si].node - H.env.base.nodes]?).map (·.ty)).getD
       (.int 0) = H.env.table.nodes[k].ty := by
     simp [hkk, List.getElem?_eq_getElem hk]
@@ -1002,7 +1003,8 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     have hz := gated_vanish hgw pa hvan' hon
     rw [ea, ewn] at hz
     have hword := CharTwo.add_eq_zero.mp hz
-    have hnx' := wordOf_next (H.t.virtualTrace H.P) hR1 H.o p0 H.env.table.nodes[k].ty hcount
+    have hnx' := wordOf_next (ast := H.t.ast) (H.t.virtualTrace H.P) hR1 H.o p0
+      H.env.table.nodes[k].ty hcount
     have hword' : eval (H.view (H.blk * H.h.block +
         (it.row + (H.env.body.loops[e]'hbl).block - 1) + 1))
         (placed H.o p0 H.env.table.nodes[k].ty false).wordOf = face v := by
@@ -1217,7 +1219,8 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hR0 : H.blk * H.h.block + R0 < 2 ^ H.nv := hrowk ▸ row_lt hf hlive'
   rw [hrowk]
   have hfaceOf : ∀ p1, H.env.body.faces.find? (·.index == L.states[si].node) = some p1 →
-      H.faces.getD k default = placed H.o p1 H.env.table.nodes[k].ty false := by
+      H.faces.getD k default = (placed H.o p1 H.env.table.nodes[k].ty false).through
+        (Arena.of H.t.ast rootCap tableBudget symbolTerms) := by
     intro p1 hfind
     rw [faces_kept hf.pass hk (.inr (.inr (.inr (.inl hop))))]
     simp [ownFaces, ← hstk, hfind]
@@ -1247,7 +1250,7 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       exact Option.some.inj this
     subst hsta
     have hp1 : p1 ∈ H.env.body.faces := List.mem_of_find?_eq_some hfind
-    rw [hfaceOf p1 hfind]
+    rw [hfaceOf p1 hfind, view_through]
     have hty0 : ((H.env.table.nodes[L.states[si].node - H.env.base.nodes]?).map (·.ty)).getD
         (.int 0) = H.env.table.nodes[k].ty := by
       simp [hkk, List.getElem?_eq_getElem hk]
@@ -1318,14 +1321,15 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       rw [hkk] at hpf
       rw [hstk]
       exact hpf
-    rw [hfaceOf p hfind, hR]
+    rw [hfaceOf p hfind, view_through, hR]
     have hp : p ∈ H.env.body.faces := List.mem_of_find?_eq_some hfind
     obtain ⟨val, hvs, hvf, hvh⟩ := hf.placedSome p hp H.env.table.nodes[k] (hindex p hfind) _
       (hR ▸ hR0)
     cases hw : p.word with
     | some w =>
       rw [hw] at hxs
-      have hface := whole_face (H.t.virtualTrace H.P) (2 ^ H.nv) R0 H.o hscv hfitv.1
+      have hface := whole_face (ast := H.t.ast) (H.t.virtualTrace H.P) (2 ^ H.nv) R0 H.o hscv
+        hfitv.1
         (fun j hj => hcellv _ _ _ (hxs _ (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)))
       refine committed_hold _ hvh hvf hfitv (hvs.trans hscv.symm) (fun _ => ?_)
       simp only [Faces.wordOf, placed, hw, Option.map_some, Option.getD_some]

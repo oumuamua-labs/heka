@@ -10,10 +10,13 @@ public import Heka.Sound.Dispatch
 /-!
 # Each node on its row
 
-The node steps need each node's faces to hold its value on its own row, and the checker builds
-those faces one node at a time. It gives every node of a table its faces from the faces of the
-nodes before it (`nodeFaces`), and `nodePass` accepted is each node's step accepted on the faces
-the pass holds before it (`nodePass_steps`).
+The node steps need each node's faces to hold its value on its own row, and the checker
+builds those faces one node at a time. It gives every node of a table its faces from
+the faces of the nodes before it (`nodeFaces`), and `nodePass` accepted is each node's
+step accepted on the faces the pass holds before it (`nodePass_steps`). The pass holds
+each face read through the table's arena (`viewed`), where a face equal to a shared node's
+normal form becomes that node's symbol. On a row the symbol takes the node's value, and
+a face read through the arena holds exactly the values the face holds (`rowView_through`).
 
 A builtin or a select lowers through its entry (`nodeFaces_lowered`), on as many cells as its
 groups count, each in normal form, and a quotient on its first `2n` bits (`entry_cells`). This is
@@ -105,41 +108,67 @@ theorem push_extract {α : Type} {A : Array α} {k : ℕ} {a : α} (hk : k < A.s
   simp only [Nat.zero_add, Array.size_extract, Nat.min_eq_left hk.le] at h1
   simpa [hk, Nat.lt_succ_self] using h1
 
-/-- `nodePass` accepted: one face and one entry per node, each the node's step on the faces of the
-nodes before it. -/
-theorem nodePass_steps {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
-    {entries : Array (Option Lowered)} (h : nodePass env o = .ok (faces, entries)) :
+theorem viewed_through {env : Env} {ar : Arena} {m : ℕ} {f g : Faces}
+    (h : viewed env ar m f = .ok g) : g = f.through ar := by
+  unfold viewed at h
+  obtain ⟨_, -, h⟩ := bind_ok.mp h
+  simp only [pure, Except.pure, Except.ok.injEq] at h
+  exact h.symm
+
+/-- `nodePass` accepted: one face and one entry per node, each the node's step
+on the faces of the nodes before it, its faces read through the arena. -/
+theorem nodePass_steps {env : Env} {o : Certificate.Offsets} {ar : Arena} {faces : Array Faces}
+    {entries : Array (Option Lowered)} (h : nodePass env o ar = .ok (faces, entries)) :
     faces.size = env.table.nodes.length ∧ entries.size = env.table.nodes.length ∧
       ∀ k (hf : k < faces.size) (he : k < entries.size) (hk : k < env.table.nodes.length),
-        nodeFaces env o (faces.extract 0 k) env.table.nodes[k] k = .ok (faces[k], entries[k]) := by
+        ∃ face, nodeFaces env o ar.cap (faces.extract 0 k) env.table.nodes[k] k =
+          .ok (face, entries[k]) ∧ faces[k] = face.through ar := by
   unfold nodePass at h
   simp only at h
   obtain ⟨st, hloop, hfin⟩ := bind_ok.mp h
   simp only [pure, Except.pure, Except.ok.injEq] at hfin
   obtain ⟨ss, hlen, h0, hN, hstep⟩ := forIn_states (by yields) hloop
   rw [List.length_zipIdx] at hlen hN
-  have hN' : ss[env.table.nodes.length]? = some (faces, entries) := by
-    rw [hN, ← hfin]
+  let proj : Array Faces × Array (Option Lowered) × ℕ → Array Faces × Array (Option Lowered) :=
+    fun s => (s.1, s.2.1)
+  let pairs := ss.map proj
+  have hpair : ∀ i, pairs[i]? = (ss[i]?).map proj := fun _ => List.getElem?_map ..
+  have hN' : pairs[env.table.nodes.length]? = some (faces, entries) := by
+    rw [hpair, hN, ← hfin]
+    rfl
   have hsteps : ∀ i (hi : i < env.table.nodes.length), ∃ s a b, ss[i]? = some s ∧
-      ss[i + 1]? = some (s.1.push a, s.2.push b) ∧
-      nodeFaces env o s.1 env.table.nodes[i] i = .ok (a, b) := by
+      pairs[i + 1]? = some (s.1.push a, s.2.1.push b) ∧
+      ∃ face, nodeFaces env o ar.cap s.1 env.table.nodes[i] i = .ok (face, b) ∧
+        a = face.through ar := by
     intro i hi
     obtain ⟨s, s', hs, hs', hf⟩ := hstep i (by rw [List.length_zipIdx]; exact hi)
-    obtain ⟨⟨a, b⟩, hnf, hp⟩ := bind_ok.mp hf
+    obtain ⟨⟨face, b⟩, hnf, hp⟩ := bind_ok.mp hf
+    obtain ⟨a, hview, hp⟩ := bind_ok.mp hp
+    obtain ⟨_, -, hp⟩ := bind_ok.mp hp
     simp only [pure, Except.pure, Except.ok.injEq, ForInStep.yield.injEq] at hp
-    simp only [List.getElem_zipIdx, zero_add] at hnf
-    exact ⟨s, a, b, hs, by rw [hs', ← hp], hnf⟩
-  obtain ⟨hA, hB, hpre⟩ := pushes_prefix h0 hN' fun i hi =>
+    simp only [List.getElem_zipIdx, zero_add] at hnf hview
+    refine ⟨s, a, b, hs, ?_, face, hnf, viewed_through hview⟩
+    rw [hpair, hs', ← hp]
+    rfl
+  obtain ⟨hA, hB, hpre⟩ := pushes_prefix (by rw [hpair, h0]; rfl) hN' fun i hi =>
     let ⟨s, a, b, h1, h2, _⟩ := hsteps i hi
-    ⟨s, a, b, h1, h2⟩
+    ⟨(s.1, s.2.1), a, b, by rw [hpair, h1]; rfl, h2⟩
   refine ⟨hA, hB, fun k hf he hk => ?_⟩
-  obtain ⟨s, a, b, hs, hs', hnf⟩ := hsteps k hk
-  rw [hpre k hk.le] at hs
-  cases hs
-  rw [hpre (k + 1) hk] at hs'
+  obtain ⟨s, a, b, hs, hs', face, hnf, ha⟩ := hsteps k hk
+  have hk0 := hpre k hk.le
+  rw [hpair, hs, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hk0
+  rw [hpre (k + 1) hk, hk0.1, hk0.2] at hs'
   simp only [Option.some.injEq, Prod.mk.injEq] at hs'
+  rw [hk0.1] at hnf
   rw [push_extract hf hs'.1, push_extract he hs'.2] at *
-  exact hnf
+  exact ⟨face, hnf, ha⟩
+
+/-- Faces hold a value on a row read through the arena of the AST the row reads exactly where they hold it. -/
+theorem rowView_through {ast : ConstraintAst GF256} {cap budget least : ℕ}
+    {VT : ℕ → ℕ → GF256} {height row : ℕ} {f : Faces} {val : Graph.Value} :
+    Hold (rowView ast VT height row) (f.through (Arena.of ast cap budget least)) val ↔
+      Hold (rowView ast VT height row) f val :=
+  hold_through _ fun _ _ hq => rowView_form ast cap budget least VT height row hq
 
 end Pass
 
@@ -162,9 +191,9 @@ def entryNeeds (env : Env) (o : Certificate.Offsets) (m : ℕ) (ty : Graph.Scala
 
 /-- A builtin or a select `nodeFaces` lowers: its inputs, its entry and the site its lowering reads,
 the faces it gives and the entry it keeps. -/
-theorem nodeFaces_lowered {env : Env} {o : Certificate.Offsets} {pre : Array Faces}
+theorem nodeFaces_lowered {env : Env} {o : Certificate.Offsets} {cap : ℕ} {pre : Array Faces}
     {node : Graph.Node} {k : ℕ} {face : Faces} {entry : Option Lowered}
-    (h : nodeFaces env o pre node k = .ok (face, entry))
+    (h : nodeFaces env o cap pre node k = .ok (face, entry))
     (hop : (∃ name, node.op = .prim name) ∨ node.op = .select)
     (hna : asserted env (env.base.nodes + k) = false) :
     ∃ inputs e s,
@@ -192,6 +221,7 @@ theorem nodeFaces_lowered {env : Env} {o : Certificate.Offsets} {pre : Array Fac
       · rename_i e he
         obtain ⟨_, hreq, h⟩ := bind_ok.mp h
         obtain ⟨cells, hcells, h⟩ := bind_ok.mp h
+        obtain ⟨_, -, h⟩ := bind_ok.mp h
         obtain ⟨gating, hgating, h⟩ := bind_ok.mp h
         simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
         obtain ⟨hface, hentry⟩ := h
@@ -309,8 +339,8 @@ theorem cellsFor_spec {env : Env} {o : Certificate.Offsets} {m : ℕ} {e : Entry
       · simp only [pure, Except.pure, Except.ok.injEq] at hr
         exact ⟨_, hown _ rfl, hr.symm⟩
       · simp only [pure, Except.pure, Except.ok.injEq] at hr
-        exact ⟨_, (whole_eval (rowView (fun _ _ => 0) 1 0) o _ (.field t) (fun _ _ => 0) 1 0
-          rfl).2, hr.symm⟩
+        exact ⟨_, (whole_eval (rowView ⟨#[], []⟩ (fun _ _ => 0) 1 0) o _ (.field t)
+          (fun _ _ => 0) 1 0 rfl).2, hr.symm⟩
       · cases hr) _ _ _ _ hfold
   rw [← h, hres, List.nil_append]
   refine ⟨hlen, hprop, fun hpos => ?_⟩
@@ -348,7 +378,7 @@ theorem entry_cells {env : Env} {t : Table} {o : Certificate.Offsets} {P : ℕ �
     (∀ p ∈ cells, Proper p.terms) ∧
     (((∃ rr, e.lowering = .quotient rr) ∨ ∃ rr d, e.lowering = .quotientBy rr d) →
       ∀ k, k < 2 * e.width →
-        ∃ b, eval (rowView (t.virtualTrace P) (2 ^ nv) r) (cells.getD k 0) = bit b) := by
+        ∃ b, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) r) (cells.getD k 0) = bit b) := by
   obtain ⟨hlen, hprop, hlead⟩ := cellsFor_spec h hown
   refine ⟨hlen, hprop, fun hq k hk => ?_⟩
   by_cases hzero : ∃ rr, e.lowering = .quotientBy rr 0
@@ -566,15 +596,15 @@ section Columns
 
 /-- A whole column on a row holding the limbs of a value of its
 type reads the value's face. -/
-theorem whole_face (VT : ℕ → ℕ → GF256) (height R : ℕ) (o : Certificate.Offsets) {w : ℕ}
-    {ty : Graph.Scalar} {val : Graph.Value} (hs : val.scalar = ty)
-    (hfit : val.number < 2 ^ val.width)
+theorem whole_face {ast : ConstraintAst GF256} (VT : ℕ → ℕ → GF256) (height R : ℕ)
+    (o : Certificate.Offsets) {w : ℕ} {ty : Graph.Scalar} {val : Graph.Value}
+    (hs : val.scalar = ty) (hfit : val.number < 2 ^ val.width)
     (hw : ∀ k, k < limbs ty →
       VT (o.columns + (w + k)) R = Coords.ofNat (limbOf ty val.number k)) :
-    eval (rowView VT height R) (whole o w ty false) = face val ∧
+    eval (rowView ast VT height R) (whole o w ty false) = face val ∧
       Proper (whole o w ty false).terms := by
   have hv : val.number < 2 ^ scalarBits ty := width_of_scalar hs ▸ hfit
-  obtain ⟨ew, pw⟩ := whole_eval (rowView VT height R) o w ty VT height R rfl
+  obtain ⟨ew, pw⟩ := whole_eval (rowView ast VT height R) o w ty VT height R rfl
   refine ⟨?_, pw⟩
   rw [ew, face]
   generalize val.number = v at hv hw ⊢
@@ -610,15 +640,15 @@ theorem whole_face (VT : ℕ → ℕ → GF256) (height R : ℕ) (o : Certificat
 
 /-- A fixed column's placement on a row where its word holds the limbs of a value of its type and
 its bits the value's bits holds the value. -/
-theorem column_placed_hold (VT : ℕ → ℕ → GF256) (height R : ℕ) {o : Certificate.Offsets}
-    {p : Certificate.Place} {ty : Graph.Scalar} {val : Graph.Value} (hs : val.scalar = ty)
-    (hfit : val.number < 2 ^ val.width)
+theorem column_placed_hold {ast : ConstraintAst GF256} (VT : ℕ → ℕ → GF256) (height R : ℕ)
+    {o : Certificate.Offsets} {p : Certificate.Place} {ty : Graph.Scalar} {val : Graph.Value}
+    (hs : val.scalar = ty) (hfit : val.number < 2 ^ val.width)
     (hw : ∀ w, p.word = some w → ∀ k, k < limbs ty →
       VT (o.columns + (w + k)) R = Coords.ofNat (limbOf ty val.number k))
     (hb : ∀ k, k < p.count → VT (o.columns + (p.first + k)) R = bit (val.number.testBit k))
     (hc : p.count = 0 ∨ p.count = scalarBits ty) :
-    Hold (rowView VT height R) (placed o p ty false) val := by
-  refine placed_holds (rowView VT height R) (width_of_scalar hs)
+    Hold (rowView ast VT height R) (placed o p ty false) val := by
+  refine placed_holds (rowView ast VT height R) (width_of_scalar hs)
     (fun w hw' => whole_face VT height R o hs hfit (hw w hw')) ?_
   rcases hc with h0 | hn
   · exact .inl h0
@@ -651,15 +681,6 @@ theorem sum_one_hot {α : Type} (l : List α) (w on : α → GF256)
         subst this
         exact absurd hx hnd'.1
 
-theorem foldl_comb {g : Poly → ℕ × Poly → Poly} {h : ℕ × Poly → Poly}
-    (hg : ∀ w c q, g w (c, q) = w + h (c, q)) :
-    ∀ (l : List (ℕ × Poly)) (acc : Poly), l.foldl g acc = (l.map h).foldl (· + ·) acc
-  | [], acc => rfl
-  | (c, q) :: l, acc => by
-    simp only [List.foldl_cons, List.map_cons]
-    rw [hg]
-    exact foldl_comb hg l _
-
 /-- Sums over a column's one-hot bits on a row where each is 0 or 1, at most one set, and the value
 of the one set, or zero where none is, is `v`: the set bits' values sum to `v`'s word face, and the
 set bits whose value has bit `i` to `v`'s bit there, each sum in normal form. -/
@@ -672,12 +693,13 @@ theorem hot_sums (V : ℕ → GF256) {values : List ℕ} {cells : List Poly}
     {v : ℕ} (hv0 : (∀ j (hj : j < cells.length), eval V cells[j] = 0) → v = 0)
     (hv1 : ∀ j (hj : j < cells.length) (hj' : j < values.length), eval V cells[j] = 1 →
       v = values[j])
-    {gw gb : Poly → ℕ × Poly → Poly} (hgw : ∀ w c q, gw w (c, q) = w + Poly.scale c q)
-    (hgb : ∀ w c q, gb w (c, q) = w + q) :
-    (eval V (((values.zip cells).filter (·.1 != 0)).foldl gw 0) = coef v ∧
-      Proper (((values.zip cells).filter (·.1 != 0)).foldl gw 0).terms) ∧
-    ∀ i, eval V (((values.zip cells).filter (·.1.testBit i)).foldl gb 0) = bit (v.testBit i) ∧
-      Proper (((values.zip cells).filter (·.1.testBit i)).foldl gb 0).terms := by
+    {gw gb : ℕ × Poly → Poly} (hgw : ∀ c q, gw (c, q) = Poly.scale c q)
+    (hgb : ∀ c q, gb (c, q) = q) :
+    (eval V (Poly.sum (((values.zip cells).filter (·.1 != 0)).map gw)) = coef v ∧
+      Proper (Poly.sum (((values.zip cells).filter (·.1 != 0)).map gw)).terms) ∧
+    ∀ i, eval V (Poly.sum (((values.zip cells).filter (·.1.testBit i)).map gb)) =
+        bit (v.testBit i) ∧
+      Proper (Poly.sum (((values.zip cells).filter (·.1.testBit i)).map gb)).terms := by
   have hmem : ∀ x ∈ values.zip cells, ∃ j, ∃ hj : j < cells.length, ∃ hj' : j < values.length,
       x = (values[j], cells[j]) := by
     intro x hx
@@ -733,20 +755,21 @@ theorem hot_sums (V : ℕ → GF256) {values : List ℕ} {cells : List Poly}
         rw [hxj]
         exact hvals _ (List.getElem_mem hj')
       exact scale_eval V h1 (cellOf x hm)
-    rw [foldl_comb (h := fun x => Poly.scale x.1 x.2) hgw]
-    obtain ⟨e, pe⟩ := foldl_add_eval V _ 0 (eval_zero V).2 (fun q hq => by
-      obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hq
-      exact (hscale x hx).2)
+    obtain ⟨e, pe⟩ := sum_eval V (ps := ((values.zip cells).filter (·.1 != 0)).map gw)
+      (fun q hq => by
+        obtain ⟨⟨c, q'⟩, hx, rfl⟩ := List.mem_map.mp hq
+        rw [hgw]
+        exact (hscale (c, q') hx).2)
     refine ⟨?_, pe⟩
-    rw [e, (eval_zero V).1, zero_add, List.map_map]
-    have hcongr : ((((values.zip cells).filter (·.1 != 0)).map
-        (eval V ∘ fun x => Poly.scale x.1 x.2))).sum =
+    rw [e, List.map_map]
+    have hcongr : ((((values.zip cells).filter (·.1 != 0)).map (eval V ∘ gw))).sum =
         (((values.zip cells).filter (·.1 != 0)).map fun x => coef x.1 * eval V x.2).sum := by
       congr 1
       apply List.map_congr_left
       intro x hx
-      simp only [Function.comp_apply]
-      exact (hscale x hx).1
+      obtain ⟨c, q⟩ := x
+      rw [Function.comp_apply, hgw]
+      exact (hscale (c, q) hx).1
     rw [hcongr]
     rcases sums (·.1 != 0) (fun x => coef x.1) with ⟨hs, hz⟩ | ⟨x, hx, hox, hs⟩
     · rw [hs]
@@ -761,22 +784,20 @@ theorem hot_sums (V : ℕ → GF256) {values : List ℕ} {cells : List Poly}
       obtain ⟨j, hj, hj', rfl⟩ := hmem x (List.mem_of_mem_filter hx)
       rw [hv1 j hj hj' hox]
   · intro i
-    rw [foldl_comb (h := fun x => x.2) hgb]
-    obtain ⟨e, pe⟩ := foldl_add_eval V
-      (((values.zip cells).filter (·.1.testBit i)).map fun x => x.2) 0 (eval_zero V).2
+    obtain ⟨e, pe⟩ := sum_eval V (ps := ((values.zip cells).filter (·.1.testBit i)).map gb)
       (fun q hq => by
-        obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hq
-        exact cellOf x (List.mem_of_mem_filter hx))
+        obtain ⟨⟨c, q'⟩, hx, rfl⟩ := List.mem_map.mp hq
+        rw [hgb]
+        exact cellOf (c, q') (List.mem_of_mem_filter hx))
     refine ⟨?_, pe⟩
-    rw [e, (eval_zero V).1, zero_add, List.map_map]
-    have hcongr : ((((values.zip cells).filter (·.1.testBit i)).map
-        (eval V ∘ fun x => x.2))).sum =
+    rw [e, List.map_map]
+    have hcongr : ((((values.zip cells).filter (·.1.testBit i)).map (eval V ∘ gb))).sum =
         (((values.zip cells).filter (·.1.testBit i)).map
           fun x => (fun _ => (1 : GF256)) x * eval V x.2).sum := by
       congr 1
       apply List.map_congr_left
-      intro x _
-      simp only [Function.comp_apply, one_mul]
+      intro ⟨c, q⟩ _
+      simp only [Function.comp_apply, hgb, one_mul]
     rw [hcongr]
     rcases sums (·.1.testBit i) (fun _ => 1) with ⟨hs, hz⟩ | ⟨x, hx, hox, hs⟩
     · rw [hs]

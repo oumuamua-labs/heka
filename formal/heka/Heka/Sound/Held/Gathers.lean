@@ -54,11 +54,11 @@ theorem select_sum (V : ℕ → GF256) {f : Poly} (hf : Proper f.terms) {terms c
     (hon : ∀ j (hj : j < cells.length), eval V cells[j] = 0 ∨ eval V cells[j] = 1)
     (hone : ∀ i j (hi : i < cells.length) (hj : j < cells.length),
       eval V cells[i] = 1 → eval V cells[j] = 1 → i = j) :
-    Proper (terms.foldl (· + ·) f).terms ∧
+    Proper (Poly.sum (f :: terms)).terms ∧
     ((∀ j (hj : j < cells.length), eval V cells[j] = 0) →
-      eval V (terms.foldl (· + ·) f) = eval V f) ∧
+      eval V (Poly.sum (f :: terms)) = eval V f) ∧
     (∀ j (hj : j < cells.length) (hj' : j < terms.length) w, terms[j] = cells[j] * (w + f) →
-      Proper w.terms → eval V cells[j] = 1 → eval V (terms.foldl (· + ·) f) = eval V w) := by
+      Proper w.terms → eval V cells[j] = 1 → eval V (Poly.sum (f :: terms)) = eval V w) := by
   have heval : ∀ l (hl : l < terms.length) (hl' : l < cells.length) w, Proper w.terms →
       terms[l] = cells[l] * (w + f) →
       eval V terms[l] = eval V cells[l] * (eval V w + eval V f) ∧ Proper terms[l].terms := by
@@ -68,10 +68,13 @@ theorem select_sum (V : ℕ → GF256) {f : Poly} (hf : Proper f.terms) {terms c
     obtain ⟨em, pm⟩ := mul_eval V hc pa
     rw [ht]
     exact ⟨by rw [em, ea], pm⟩
-  obtain ⟨e, p⟩ := foldl_add_eval V terms f hf (fun q hq => by
-    obtain ⟨l, hl, rfl⟩ := List.getElem_of_mem hq
-    obtain ⟨w, hw, -, ht⟩ := hterm l hl (by omega)
-    exact (heval l hl (by omega) w hw ht).2)
+  obtain ⟨e, p⟩ := sum_eval V (ps := f :: terms) (fun q hq => by
+    rcases List.mem_cons.mp hq with rfl | hq
+    · exact hf
+    · obtain ⟨l, hl, rfl⟩ := List.getElem_of_mem hq
+      obtain ⟨w, hw, -, ht⟩ := hterm l hl (by omega)
+      exact (heval l hl (by omega) w hw ht).2)
+  rw [List.map_cons, List.sum_cons] at e
   have hzero : ∀ l (hl : l < terms.length) (hl' : l < cells.length), eval V cells[l] = 0 →
       eval V terms[l] = 0 := by
     intro l hl hl' h0
@@ -117,7 +120,7 @@ theorem gather_word {env : Env} {faces : Array Faces} {first : Graph.Arg} {f : P
     (hsel : ((∀ j (hj : j < picked.length), eval V picked[j].1 = 0) ∧ a = first) ∨
       ∃ j, ∃ hj : j < picked.length, eval V picked[j].1 = 1 ∧ a = picked[j].2)
     {v : Graph.Value} (hv : Graph.argOf consts pl r ty a = some v) :
-    eval V (terms.foldl (· + ·) f) = face v ∧ Proper (terms.foldl (· + ·) f).terms := by
+    eval V (Poly.sum (f :: terms)) = face v ∧ Proper (Poly.sum (f :: terms)).terms := by
   have hword : ∀ b ∈ elements, ∀ w, argWord env faces b = .ok w → ∀ u,
       Graph.argOf consts pl r ty b = some u → eval V w = face u ∧ Proper w.terms := by
     intro b hb w hw u hu
@@ -181,8 +184,8 @@ theorem gather_bit {env : Env} {faces : Array Faces} {first : Graph.Arg} {k : �
     (hsel : ((∀ j (hj : j < picked.length), eval V picked[j].1 = 0) ∧ a = first) ∨
       ∃ j, ∃ hj : j < picked.length, eval V picked[j].1 = 1 ∧ a = picked[j].2)
     {v : Graph.Value} (hv : Graph.argOf consts pl r ty a = some v) :
-    eval V (terms.foldl (· + ·) f) = bit (v.number.testBit k) ∧
-      Proper (terms.foldl (· + ·) f).terms := by
+    eval V (Poly.sum (f :: terms)) = bit (v.number.testBit k) ∧
+      Proper (Poly.sum (f :: terms)).terms := by
   have hbit : ∀ b ∈ elements, ∀ w, argBit env faces b k = .ok w → ∀ u,
       Graph.argOf consts pl r ty b = some u → eval V w = bit (u.number.testBit k) ∧
         Proper w.terms := by
@@ -230,7 +233,7 @@ theorem gather_bits {env : Env} {faces : Array Faces} {first : Graph.Arg} {ty : 
       let f ← argBit env faces first j
       let terms ← picked.mapM fun (x : Poly × Graph.Arg) => do
         pure (x.1 * ((← argBit env faces x.2 j) + f))
-      pure (terms.foldl (· + ·) f)) = .ok bs)
+      pure (Poly.sum (f :: terms))) = .ok bs)
     {V : ℕ → GF256}
     (hon : ∀ j (hj : j < picked.length), eval V picked[j].1 = 0 ∨ eval V picked[j].1 = 1)
     (hone : ∀ i j (hi : i < picked.length) (hj : j < picked.length),
@@ -369,7 +372,7 @@ theorem gather_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces} 
               let f ← argBit env faces first j
               let terms ← picked.mapM fun (x : Poly × Graph.Arg) => do
                 pure (x.1 * ((← argBit env faces x.2 j) + f))
-              pure (terms.foldl (· + ·) f)) = .ok bs →
+              pure (Poly.sum (f :: terms))) = .ok bs →
               (∀ p ∈ bs, Proper p.terms) ∧ (bs = [] ∨ bs.length = v.width ∧
                 ∀ k (hk : k < bs.length), eval V bs[k] = bit (v.number.testBit k)) := by
             intro bs hbs
@@ -381,7 +384,7 @@ theorem gather_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces} 
             obtain ⟨terms, hterms, h⟩ := bind_ok.mp h
             obtain ⟨ew, pw⟩ :=
               gather_word hf hterms hon hone' hcellp hfm hpm hc hvals hnodes hsel hv
-            have hword : ∀ p ∈ some (terms.foldl (· + ·) f), eval V p = face v ∧
+            have hword : ∀ p ∈ some (Poly.sum (f :: terms)), eval V p = face v ∧
                 Proper p.terms := fun p hp => by
               simp only [Option.mem_def, Option.some.injEq] at hp
               subst hp
@@ -411,15 +414,16 @@ theorem gather_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces} 
 
 /-- A gather's node step: `gatherFaces` on the faces before it, asked for its word where C commits
 it, its placement then standing in for the faces it gives. -/
-theorem nodeFaces_gather {env : Env} {o : Certificate.Offsets} {pre : Array Faces}
+theorem nodeFaces_gather {env : Env} {o : Certificate.Offsets} {cap : ℕ} {pre : Array Faces}
     {node : Graph.Node} {k : ℕ} {face : Faces} {entry : Option Lowered}
-    (h : nodeFaces env o pre node k = .ok (face, entry)) (hop : node.op = .gather) :
+    (h : nodeFaces env o cap pre node k = .ok (face, entry)) (hop : node.op = .gather) :
     ∃ word bits out, gatherFaces env o pre (env.base.nodes + k) node word bits = .ok out ∧
       ((ownFaces env o (env.base.nodes + k) node.ty).isSome = true → word = true) ∧
       face = (ownFaces env o (env.base.nodes + k) node.ty).getD out ∧
       entry = some ⟨[], [], out⟩ := by
   unfold nodeFaces at h
   simp only [hop] at h
+  obtain ⟨_, -, h⟩ := bind_ok.mp h
   obtain ⟨out, hout, h⟩ := bind_ok.mp h
   simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
   refine ⟨_, _, out, hout, fun hs => ?_, h.1.symm, h.2.symm⟩
@@ -498,8 +502,8 @@ theorem computes_gather (hf : H.Facts)
     hord (agrees_reads ha) hl
   have hR := row_lt hf hl
   obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hf.pass
-  obtain ⟨word, bits, out, hout, hwordc, hface, hentry⟩ :=
-    nodeFaces_gather (hsteps k (by omega) (by omega) hk) hop'
+  obtain ⟨face, hstep, hview⟩ := hsteps k (by omega) (by omega) hk
+  obtain ⟨word, bits, out, hout, hwordc, hface, hentry⟩ := nodeFaces_gather hstep hop'
   obtain ⟨i, items, hai⟩ := gather_args hout
   have hai' : node.args = .node i :: items := by rw [← hnk]; exact hai
   have hi := hord i (by rw [hai]; exact List.mem_cons_self)
@@ -602,10 +606,11 @@ theorem computes_gather (hf : H.Facts)
     fun _ _ _ _ hna => absurd (asserted_prim hnode hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [hnode, hop] at h⟩
   have hfk : H.faces.getD k default =
-      (ownFaces H.env H.o (H.env.base.nodes + k) node.ty).getD out := by
+      ((ownFaces H.env H.o (H.env.base.nodes + k) node.ty).getD out).through
+        (Arena.of H.t.ast rootCap tableBudget symbolTerms) := by
     rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), Option.getD_some,
-      hface, hnk]
-  rw [hfk]
+      hview, hface, hnk]
+  rw [hfk, view_through]
   cases hown : ownFaces H.env H.o (H.env.base.nodes + k) node.ty with
   | none => exact hholdv v hv
   | some f =>

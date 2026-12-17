@@ -23,6 +23,18 @@ A template reads a value through its faces (`Faces`): a committed value's are it
 places them, an inline value's its lowering's, built on its operands' faces. Where hkc refuses to
 lower a node, on faces short of what its lowering reads or on cells other than its kernel commits,
 the checker refuses too, since a template over missing faces would constrain nothing.
+
+Both sides read the table's arena (`Arena`). A node two or more readers share, its normal
+form at least `symbolTerms` terms, stands there as its symbol, which keeps each normal form
+within the shared nodes below it and the work on a table within the size of its arena. A face
+equal to a shared node's normal form takes that node's symbol (`viewed`), and where a root
+and its template stop at different nodes, the comparison unfolds the highest symbol either
+holds into its node's normal form until they agree (`compared`). Every polynomial either
+side builds stays within `rootCap` terms, a lowering's and a gather's checked before they
+are built (`lowerTerms`, `gatherTerms`), and a group's template, one face's word plus
+another's, within twice it. Each side of a seat holds at most `tableBudget` terms, Π its
+normal forms and G its faces and entries, and a comparison takes at most `unfoldSteps`
+unfoldings. Past any of them the checker refuses the program, naming the bound.
 -/
 
 @[expose] public section
@@ -42,10 +54,19 @@ deriving Inhabited
 
 /-- hkc's `pack`: each bit times the constant of its place, summed. -/
 def pack (bits : List Poly) : Poly :=
-  (bits.zipIdx.map fun (b, k) => Poly.scale (2 ^ k) b).foldl (· + ·) 0
+  Poly.sum (bits.zipIdx.map fun (b, k) => Poly.scale (2 ^ k) b)
 
 /-- hkc's `word_of`: the faces' word, or their bits packed. -/
 def Faces.wordOf (f : Faces) : Poly := f.word.getD (pack f.bits)
+
+/-- The most terms a reader takes of the faces: their word or widest
+bit, or the sum their bits pack into where they have no word. -/
+def Faces.terms (f : Faces) : ℕ :=
+  let packed := if f.word.isSome then 0 else (f.bits.map (·.terms.length)).sum
+  (f.word.toList ++ f.bits).foldl (fun w p => max w p.terms.length) packed
+
+/-- The terms the faces keep, their word's and their bits' together. -/
+def Faces.held (f : Faces) : ℕ := ((f.word.toList ++ f.bits).map (·.terms.length)).sum
 
 /-- Constant `v` as an operand of `width` bits: its word and each of its bits. -/
 def Faces.ofConst (v width : ℕ) : Faces :=
@@ -387,6 +408,9 @@ structure Lowered where
   out : Faces
 deriving Inhabited
 
+/-- The terms an entry keeps: its holds', its checks' and its result faces'. -/
+def Lowered.held (l : Lowered) : ℕ := ((l.holds ++ l.checks).map (·.terms.length)).sum + l.out.held
+
 namespace Site
 
 def op (s : Site) (k : ℕ) : Faces := s.operands.getD k default
@@ -438,7 +462,7 @@ def digits (x : Option (List Poly)) (y cells : List Poly) : List Poly :=
 
 /-- chain's `packed`: the words plus each carry at the place above its own. -/
 def chainWord (words cells : List Poly) : Poly :=
-  (words ++ cells.zipIdx.map fun (c, k) => Poly.scale (2 ^ (k + 1)) c).foldl (· + ·) 0
+  Poly.sum (words ++ cells.zipIdx.map fun (c, k) => Poly.scale (2 ^ (k + 1)) c)
 
 /-- prim's `choose`: `x` where bit `c` is 1, `y` where it is 0. -/
 def choose (c x y : Poly) : Poly := y + c * (x + y)
@@ -659,12 +683,68 @@ def lower (e : Entry) (s : Site) : Lowered :=
     { holds := none', checks := none'
       out := ⟨if s.needWord then some (x.wordOf * y.wordOf) else none, []⟩ }
 
+/-- The most terms one polynomial inside `lower e s` holds before it is normalized, a sum's
+or a product's alike, read off the terms of the faces and the cells it is built from
+(`Faces.terms`). `nodeFaces` refuses a lowering past the cap before it builds anything. -/
+def lowerTerms (e : Entry) (s : Site) : ℕ :=
+  let (x, y) := (s.op 0, s.op 1)
+  let bit (f : Faces) := f.bits.foldl (fun w b => max w b.terms.length) 0
+  let bits (f : Faces) := (f.bits.map (·.terms.length)).sum
+  let sizes := s.cells.map (·.terms.length)
+  let (c, cs) := (sizes.foldl max 1, sizes.sum)
+  let (n, wide) := (e.width, x.bits.length)
+  let chain (a b : ℕ) := (a + c + 1) * (b + c + 1) + c
+  let packed (k : ℕ) := if s.needWord then wide * k else k
+  match e.lowering with
+  | .add _ | .sub _ => max (chain (bit x) (bit y)) (x.terms + y.terms + cs)
+  | .below .. => chain (bit x) (bit y) + 1
+  | .negate false => max (chain 0 (bit x)) (x.terms + cs)
+  | .negate true | .widen _ => x.terms
+  | .not => x.terms + 1
+  | .root => c * c + x.terms
+  | .inverse => max (2 * c) (x.terms * c + 1)
+  | .divide => max (2 * c) (max x.terms y.terms * c + 1)
+  | .mul _ => max (2 * c * (bit x * bit y + c) + 2 * c) (wide * c + bit x * bit y)
+  | .extreme _ => (chain (bit x) (bit y) + 1) * max 1 (max (x.terms + y.terms) (bit x + bit y))
+  | .equal => max ((x.terms + y.terms) * c + c + 1) (c * c)
+  | .quotient _ =>
+    let tested := if n == 1 then y.terms + 1 else c
+    let below := chain c (bit y)
+    [2 * c * (bit y * c + c) + 2 * c, chain c c, below, 2 * n * c + x.terms + cs,
+      y.terms * c + c + 1, c * c, (tested + 1) * (below + 1), tested * (n * c + 1)].foldl max 0
+  | .quotientBy _ 0 => max x.terms n
+  | .quotientBy _ d =>
+    let grown := c * (2 * ((List.range (Nat.log2 d + 1)).filter d.testBit).length + 1)
+    [chain grown c, n * grown + n * c + x.terms + cs, chain c 1 + 1].foldl max 0
+  | .gate .xor | .fieldAdd => max (x.terms + y.terms) (bit x + bit y)
+  | .gate .and => packed (bit x * bit y)
+  | .gate .or => packed (bit x + bit y + bit x * bit y)
+  | .index (.slice ..) =>
+    if s.needWord then (s.operands.map bits).sum else (s.operands.map bit).foldl max 0
+  | .index _ => if s.needWord then bits x else bit x
+  | .select => (x.terms + 1) * ((s.op 1).terms + (s.op 2).terms)
+  | .fieldMul => x.terms * y.terms
+
 end Templates
 
 section Nodes
 
-/-- The most monomials a product in a root may multiply out to before the checker refuses it. -/
-def rootCap : ℕ := 1 <<< 16
+/-- The most terms one polynomial of a table may hold: a node's normal
+form or a sum or product in it, a face, a polynomial a lowering or
+a gather builds, a root unfolded. A node past it has no normal form. -/
+def rootCap : ℕ := 1 <<< 17
+
+/-- The most terms each side of a seat may hold together:
+Π's normal forms, and G's faces and entries. -/
+def tableBudget : ℕ := 1 <<< 26
+
+/-- The fewest terms a shared node's normal form holds before its
+readers read it as its symbol: a shorter form costs a template no
+more than the symbol does, and both sides then expand it alike. -/
+def symbolTerms : ℕ := 16
+
+/-- The most symbols the comparison of one group of roots unfolds before it refuses the group. -/
+def unfoldSteps : ℕ := 64
 
 /-- An argument as `prim::entry` reads it, a node by its index among G's. -/
 def inputOf (cx : Context) : Graph.Arg → Option Input
@@ -709,9 +789,9 @@ def columnFaces (env : Env) (o : Certificate.Offsets) (c : ℕ) (ty : Graph.Scal
       let values := h.values.map fun (low, high) => low + high * 2 ^ 128
       let cells := (List.range values.length).map fun j => column o (h.first + j) false
       let marked := values.zip cells
-      let word := (marked.filter (·.1 != 0)).foldl (fun w (v, cell) => w + Poly.scale v cell) 0
+      let word := Poly.sum ((marked.filter (·.1 != 0)).map fun (v, cell) => Poly.scale v cell)
       let bits := (List.range (scalarBits ty)).map fun j =>
-        (marked.filter (·.1.testBit j)).foldl (fun w (_, cell) => w + cell) 0
+        Poly.sum ((marked.filter (·.1.testBit j)).map (·.2))
       ⟨if needWord then some word else none, if needBits then bits else []⟩
     else (fixed.map (placed o · ty false)).getD ⟨none, []⟩
   | none, some p => placed o p ty false
@@ -838,15 +918,29 @@ def gatherFaces (env : Env) (o : Certificate.Offsets) (faces : Array Faces) (m :
   let word ← if needWord then do
       let f ← argWord env faces first
       let terms ← picked.mapM fun (on, a) => do pure (on * ((← argWord env faces a) + f))
-      pure (some (terms.foldl (· + ·) f))
+      pure (some (Poly.sum (f :: terms)))
     else pure none
   let bits ← if needBits then
       (List.range (scalarBits node.ty)).mapM fun j => do
         let f ← argBit env faces first j
         let terms ← picked.mapM fun (on, a) => do pure (on * ((← argBit env faces a j) + f))
-        pure (terms.foldl (· + ·) f)
+        pure (Poly.sum (f :: terms))
     else pure []
   pure ⟨word, bits⟩
+
+/-- The most terms a gather's word or one of its bits sums before it is normalized:
+the first element's, and for each one-hot bit the element's and the first's again. -/
+def gatherTerms (env : Env) (faces : Array Faces) (node : Graph.Node) : ℕ :=
+  let terms (a : Graph.Arg) : ℕ := match a with
+    | .node m => ((faces[m - env.base.nodes]?).map Faces.terms).getD 0
+    | .const _ => 1
+  match node.args with
+  | .node i :: first :: rest =>
+    let hots := match (env.table.nodes[i - env.base.nodes]?).map (·.op) with
+      | some (.column c) => ((env.body.hots.find? (·.column == c)).map (·.values.length)).getD 0
+      | _ => 0
+    terms first + hots * ((first :: rest).foldl (fun w a => max w (terms a)) 0 + terms first)
+  | _ => 0
 
 /-- The faces node `m`'s readers take of it, as C records them: its word, its bits, both or
 neither. -/
@@ -861,8 +955,8 @@ def needsOf (env : Env) (m : ℕ) : Bool × Bool :=
 it: an entry for each builtin and select, `=` its assertion holds aside, whatever phase G marks it
 with, which G's run never reads; a gather and a commit give faces a define holds where they are
 committed, and write no entry roots; committed faces stand in for any but a fixed column's. -/
-def nodeFaces (env : Env) (o : Certificate.Offsets) (faces : Array Faces) (node : Graph.Node)
-    (k : ℕ) : Except Refusal (Faces × Option Lowered) := do
+def nodeFaces (env : Env) (o : Certificate.Offsets) (cap : ℕ) (faces : Array Faces)
+    (node : Graph.Node) (k : ℕ) : Except Refusal (Faces × Option Lowered) := do
   let refuse := Refusal.record env.index
   let m := env.base.nodes + k
   let own := (env.body.faces.find? (·.index == m)).map (placed o · node.ty false)
@@ -872,6 +966,8 @@ def nodeFaces (env : Env) (o : Certificate.Offsets) (faces : Array Faces) (node 
   | .column c => pure (columnFaces env o c node.ty needWord needBits, none)
   | .gather =>
     let (word, bits) := if own.isSome then (true, false) else (needWord, needBits)
+    let summed := gatherTerms env faces node
+    require (summed ≤ cap) (refuse s!"gather {m} sums {summed} terms, past the checker's {cap}")
     let out ← gatherFaces env o faces m node word bits
     pure (own.getD out, some ⟨[], [], out⟩)
   | .commit =>
@@ -893,19 +989,41 @@ def nodeFaces (env : Env) (o : Certificate.Offsets) (faces : Array Faces) (node 
         (refuse s!"node {m}'s lowering reads faces its operands do not have")
       let cells ← cellsFor env o m e (own.map (·.wordOf)) shared
       let site (g : Gating) : Site := ⟨operands, cells, needWord, needBits, g⟩
+      let built := lowerTerms e (site .always)
+      require (built ≤ cap) (refuse s!"node {m}'s lowering builds a polynomial of {built} terms, \
+        past the checker's {cap}")
       let gating ← gatingFor env o k e (lower e (site .always))
       let lowered := lower e (site gating)
       let kept := if shared then { lowered with out := ⟨none, []⟩ } else lowered
       pure (own.getD lowered.out, some kept)
 
-/-- Every node's faces for its readers and every entry's lowering, in node order
-(`nodeFaces`). -/
-def nodePass (env : Env) (o : Certificate.Offsets) :
+/-- The faces read through the arena: each the symbol of the node whose
+normal form it is, where the arena reads that node as its symbol. -/
+def Faces.through (ar : Arena) (f : Faces) : Faces :=
+  ⟨f.word.map ar.symbolOf, f.bits.map ar.symbolOf⟩
+
+/-- Node `m`'s faces read through the arena (`Faces.through`), none
+past the arena's cap in what a reader takes of them (`Faces.terms`). -/
+def viewed (env : Env) (ar : Arena) (m : ℕ) (f : Faces) : Except Refusal Faces := do
+  let f := f.through ar
+  let widest := f.terms
+  require (widest ≤ ar.cap)
+    (.record env.index s!"node {m}'s faces hold {widest} terms, past the checker's {ar.cap}")
+  pure f
+
+/-- Every node's faces for its readers, read through the arena (`viewed`), and every entry's
+lowering, in node order (`nodeFaces`), none once they hold more terms than the arena's budget. -/
+def nodePass (env : Env) (o : Certificate.Offsets) (ar : Arena) :
     Except Refusal (Array Faces × Array (Option Lowered)) := do
   let mut faces : Array Faces := #[]
   let mut entries : Array (Option Lowered) := #[]
+  let mut held := 0
   for (node, k) in env.table.nodes.zipIdx do
-    let (face, entry) ← nodeFaces env o faces node k
+    let (face, entry) ← nodeFaces env o ar.cap faces node k
+    let face ← viewed env ar (env.base.nodes + k) face
+    held := held + face.held + (entry.map Lowered.held).getD 0
+    require (held ≤ ar.budget) (.record env.index s!"node {env.base.nodes + k} brings G's side \
+      to {held} terms, past the checker's {ar.budget}")
     faces := faces.push face
     entries := entries.push entry
   pure (faces, entries)
@@ -1006,26 +1124,83 @@ def groupTemplates (env : Env) (o : Certificate.Offsets) (faces : Array Faces)
   | _, _ => throw (refuse s!"a group of {spelled (Certificate.kindText r.kind)} roots for \
       {spelled (Certificate.demandText r.demand)}, which no template covers")
 
+/-- Roots in one order whatever order they came in. -/
+def sorted (ps : List Poly) : List Poly :=
+  ps.mergeSort fun a c => Poly.cmp a.terms c.terms != .gt
+
 /-- Roots each divided by its first coefficient, in one order whatever order they came in. -/
 def sortedMonic (ps : List Poly) : List Poly :=
-  (ps.map Poly.monic).mergeSort fun a c => Poly.cmp a.terms c.terms != .gt
+  sorted (ps.map Poly.monic)
 
-/-- Two lists of roots hold on the same traces: both in normal form, and equal as multisets once
-each is divided by its first coefficient. -/
+/-- Two lists of roots hold on the same traces: both in normal form, and equal as multisets
+as they stand or, the costlier test, once each is divided by its first coefficient. -/
 def sameRoots (want got : List Poly) : Bool :=
-  want.all Poly.normal && got.all Poly.normal && sortedMonic want == sortedMonic got
+  want.all Poly.normal && got.all Poly.normal &&
+    (sorted want == sorted got || sortedMonic want == sortedMonic got)
 
-/-- The first root of `got` not in `want`, and the one `whose` demands in its place, for a
-refusal. -/
+/-- How two groups of roots compare: the same (`sameRoots`), apart, or past
+the checker's bounds, a symbol left to unfold where the bounds allow no more. -/
+inductive Compared where
+  | same
+  | apart
+  | past
+deriving DecidableEq
+
+/-- The highest symbol `want` and `got` hold, with its node's normal form,
+where both groups are in normal form: the next unfolding of their comparison. -/
+def unfoldable (ar : Arena) (want got : List Poly) : Option (ℕ × Poly) :=
+  if want.all Poly.normal && got.all Poly.normal then
+    (Poly.topSymbol (want ++ got)).bind fun k => (ar.form k).map (k, ·)
+  else none
+
+/-- How `want` and `got` compare (`Compared`): as they stand, then after each unfolding of
+the highest symbol either holds into its node's normal form (`unfoldable`), at most `steps`
+of them, each within the arena's cap on the terms it multiplies out (`Poly.unfoldTerms`). -/
+def compared (ar : Arena) : ℕ → List Poly → List Poly → Compared
+  | 0, want, got =>
+    if sameRoots want got then .same
+    else if (unfoldable ar want got).isSome then .past
+    else .apart
+  | steps + 1, want, got =>
+    if sameRoots want got then .same
+    else
+      match unfoldable ar want got with
+      | none => .apart
+      | some (k, q) =>
+        if (want ++ got).all (Poly.unfoldTerms k q · ≤ ar.cap) then
+          compared ar steps (want.map (Poly.unfold k q)) (got.map (Poly.unfold k q))
+        else .past
+
+/-- The first root of `got` not in `want`, and the one `whose` demands in its place, for a refusal. -/
 def firstApart (whose : String) (want got : List Poly) : String :=
   match ((sortedMonic got).zip (sortedMonic want)).find? fun (g, w) => g != w with
   | some (g, w) => s!"the program holds {g.text 4} where {whose} demands {w.text 4}"
   | none => s!"the program holds {got.length} roots where {whose} demands {want.length}"
 
+/-- The refusal of group `what`, whose roots `got` are none of `wants`: at the
+checker's bounds where a comparison stopped at them, else at the first root apart. -/
+def groupApart (ar : Arena) (what : String) (count : ℕ) (wants : List (List Poly))
+    (got : List Poly) : String :=
+  let apart := firstApart "G" (wants.headD []) got
+  if wants.any fun w => w.length == count && compared ar unfoldSteps w got == .past then
+    s!"{what} is not what G demands within the checker's {unfoldSteps} unfoldings of \
+      {ar.cap} terms a root: {apart}"
+  else s!"{what} is not what G demands: {apart}"
+
 /-- The source virtual column `v` of the table reads: itself whole without an expander. -/
 def sourceOf (t : Table) (v : ℕ) : Option Source :=
   match t.expander with
   | some x => x.sources[v]?
+  | none => some (.whole v)
+
+/-- The source each virtual column of the table reads, in column order, where the table
+has an expander: `sourceOf`'s list as an array, built once for a table's many reads. -/
+def expanded (t : Table) : Option (Array Source) := t.expander.map (·.sources.toArray)
+
+/-- `sourceOf`, read off `expanded`: a column without an expander reads itself whole. -/
+def sourceIn (sources : Option (Array Source)) (v : ℕ) : Option Source :=
+  match sources with
+  | some xs => xs[v]?
   | none => some (.whole v)
 
 /-- The virtual column of the table that reads `s`. -/
@@ -1055,6 +1230,7 @@ roots alone. A bit face sits on a bit column, which the placement's types hold. 
 def facesHold (env : Env) (t : Table) (o : Certificate.Offsets) : Checked := do
   let refuse := Refusal.record env.index
   let b := env.body
+  let sources := expanded t
   let held (v : ℕ) := (b.tails ++ b.zeros).any fun (first, count) => first ≤ v && v < first + count
   for p in b.faces do
     let m := p.index
@@ -1071,7 +1247,7 @@ def facesHold (env : Env) (t : Table) (o : Certificate.Offsets) : Checked := do
       if limbs node.ty == 2 then
         require (p.count == 0 || packed) (refuse s!"node {m}'s word and bits are tied by nothing")
       else
-        match sourceOf t (o.columns + w) with
+        match sourceIn sources (o.columns + w) with
         | some (.bit ..) =>
           require (n == 1) (refuse s!"node {m}'s word of {n} bits sits on a bit")
           require (p.count == 0 || packed)
@@ -1083,7 +1259,7 @@ def facesHold (env : Env) (t : Table) (o : Certificate.Offsets) : Checked := do
               (refuse s!"node {m}'s word sits on a column of {storage} bits, its value {n}")
           else if !packed then
             let views := (List.range p.count).all fun k =>
-              sourceOf t (o.columns + p.first + k) == some (.bit phys k)
+              sourceIn sources (o.columns + p.first + k) == some (.bit phys k)
             require views
               (refuse s!"node {m}'s bits are not its word column's and no roots tie them")
             for k in List.range' p.count (storage - p.count) do
@@ -1155,17 +1331,18 @@ def demanded (env : Env) (lv : Liveness) (entries : Array (Option Lowered)) : Ch
             require (has .tie (.element m k))
               (refuse s!"stream {m} holds element {k} on a row no tie holds")
 
-/-- Every group of roots C names for the table is a template of its demand, as G and C's
-placement build it, on the roots of Π it names; every entry's roots are among them, every group
-G's run needs is there (`demanded`), and every committed value's faces are its value
-(`facesHold`). -/
-def roots (env : Env) (lv : Liveness) (t : Table) (o : Certificate.Offsets)
-    (polys : Array (Option Poly)) : Checked := do
+/-- Every group of roots C names for the table is a template of its demand,
+as G and C's placement build it, on the roots of Π it names, read through
+the arena; every entry's roots are among them, every group G's run needs is there
+(`demanded`), and every committed value's faces are its value (`facesHold`). -/
+def roots (env : Env) (lv : Liveness) (t : Table) (o : Certificate.Offsets) (ar : Arena) :
+    Checked := do
   let refuse := Refusal.record env.index
-  let (faces, entries) ← nodePass env o
+  let (faces, entries) ← nodePass env o ar
   let expected : Array (List (List Poly)) := entries.map fun e => match e with
     | some low => ([low.holds, low.checks] : List (List Poly)).filter fun xs => !xs.isEmpty
     | none => []
+  let programRoots := t.ast.roots.toArray
   let mut at_ := o.roots
   for (r, i) in env.body.roots.zipIdx do
     let what := s!"its group of {spelled (Certificate.kindText r.kind)} roots for \
@@ -1179,14 +1356,15 @@ def roots (env : Env) (lv : Liveness) (t : Table) (o : Certificate.Offsets)
         | none => throw (refuse s!"{what} is more than its entry writes")
       | _, _ => groupTemplates env o faces entries r
     let got ← (List.range r.count).mapM fun k =>
-      match t.ast.roots[at_ + k]? with
+      match programRoots[at_ + k]? with
       | some node =>
-        match (polys[node]?).join with
+        match ar.form node with
         | some p => pure p
-        | none => throw (refuse s!"{what}: the program's root {at_ + k} passes {rootCap} monomials")
+        | none => throw (refuse s!"{what}: the program's root {at_ + k} lies past the checker's \
+            bounds, {ar.cap} terms a node and {ar.budget} a table")
       | none => throw (refuse s!"{what} runs past the program's roots")
-    if !wants.any fun w => w.length == r.count && sameRoots w got then
-      throw (refuse s!"{what} is not what G demands: {firstApart "G" (wants.headD []) got}")
+    if !wants.any fun w => w.length == r.count && compared ar unfoldSteps w got == .same then
+      throw (refuse (groupApart ar what r.count wants got))
     at_ := at_ + r.count
   for (groups, k) in expected.zipIdx do
     let m := env.base.nodes + k

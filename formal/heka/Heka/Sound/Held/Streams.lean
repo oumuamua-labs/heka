@@ -25,6 +25,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {ast : ConstraintAst GF256}
+
 /-- A stream's reads accepted live in a frame: the frame stands in a loop, and a tape stream's
 slot there lies on its tape, an element stream's element there exists and is read on the stream's
 own row. -/
@@ -188,20 +190,20 @@ theorem tied_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
     (hgroups : ∀ r ∈ env.body.roots, (∀ m, r.kind = .entry → r.demand = .node m → False) →
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
-          ∀ row, row < height → ∀ p ∈ w, eval (rowView VT height row) p = 0)
+          ∀ row, row < height → ∀ p ∈ w, eval (rowView ast VT height row) p = 0)
     {r : Certificate.Roots} (hr : r ∈ env.body.roots) (hkind : r.kind = .tie) {m k : ℕ}
     (hd : r.demand = .element m k) {R : ℕ} (hR : R < height)
     (hon : ∀ s c, r.gate = .bit s → Check.control env o s = .ok c →
-      eval (rowView VT height R) c ≠ 0)
+      eval (rowView ast VT height R) c ≠ 0)
     {p : Certificate.Place} (hfind : env.body.faces.find? (·.index == m) = some p)
     (hcount : p.count ≤ 256) {out : Graph.Value} (hout : Fits out)
     (hword : ∀ a w, (env.table.nodes[m - env.base.nodes]?).bind (·.args[k]?) = some a →
-      argWord env faces a = .ok w → eval (rowView VT height R) w = face out ∧ Proper w.terms)
+      argWord env faces a = .ok w → eval (rowView ast VT height R) w = face out ∧ Proper w.terms)
     (hsome : ∃ val : Graph.Value, val.scalar = out.scalar ∧ Fits val ∧
-      Hold (rowView VT height R)
+      Hold (rowView ast VT height R)
         (placed o p (((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0)) false)
         val) :
-    Hold (rowView VT height R)
+    Hold (rowView ast VT height R)
       (placed o p (((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0)) false)
       out := by
   obtain ⟨wants, hwants, w', hw', -, hvan⟩ :=
@@ -212,7 +214,7 @@ theorem tied_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
   rw [List.mem_singleton] at hw'
   subst hw'
   obtain ⟨ew, pw⟩ := hword a w ha hw
-  obtain ⟨ea, pa⟩ := add_eval (rowView VT height R) (placed_proper o p _ false hcount) pw
+  obtain ⟨ea, pa⟩ := add_eval (rowView ast VT height R) (placed_proper o p _ false hcount) pw
   have hx := gated_vanish hgated pa (hvan R hR) hon
   rw [ea] at hx
   obtain ⟨val, hs, hfit, hhold⟩ := hsome
@@ -273,8 +275,9 @@ theorem control_tie (hf : H.Facts) {r : Certificate.Roots} (hr : r ∈ H.env.bod
   obtain ⟨s'', col, hfind', rfl⟩ := control_column hc
   rw [hfind, Option.some.injEq, Prod.mk.injEq] at hfind'
   obtain ⟨-, rfl⟩ := hfind'
-  obtain ⟨e, -⟩ := eval_column (H.t.virtualTrace H.P) (2 ^ H.nv) (H.row s q) H.o control
-  show eval (rowView _ _ _) _ = 1
+  obtain ⟨e, -⟩ := eval_column (ast := H.t.ast) (H.t.virtualTrace H.P) (2 ^ H.nv) (H.row s q)
+    H.o control
+  show eval (rowView _ _ _ _) _ = 1
   rw [e]
   have hpinned := pinned_value hf.trace.2.2.2 hf.shapes hpin hR H.n
   have hbit := cell_contains hf.trace hf.expander hf.layout
@@ -486,7 +489,7 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
             rw [hty]
             exact hvh)
         rw [hty] at hres
-        exact hres
+        exact view_through.mpr hres
 
 end Held
 

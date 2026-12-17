@@ -42,6 +42,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {ast : ConstraintAst GF256}
+
 /-- `records` accepted: every group of roots is of a kind that serves the demand it names. -/
 theorem records_serves {cx : Context} {index : ℕ} {table : Graph.Table} {b : Certificate.Body}
     (h : records cx index table b = .ok ()) {r : Certificate.Roots} (hr : r ∈ b.roots) :
@@ -138,26 +140,27 @@ theorem port_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
     (hgroups : ∀ r ∈ env.body.roots, (∀ m, r.kind = .entry → r.demand = .node m → False) →
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
-          ∀ row, row < height → ∀ p ∈ w, eval (rowView VT height row) p = 0)
+          ∀ row, row < height → ∀ p ∈ w, eval (rowView ast VT height row) p = 0)
     {r : Certificate.Roots} (hr : r ∈ env.body.roots) (hkind : r.kind = .port) {c k : ℕ}
     (hd : r.demand = .port c k) {call : Graph.Call} (hcall : env.cx.calls[c]? = some call)
     {R : ℕ} (hR : R < height)
     (hon : ∀ s cc, r.gate = .bit s → Check.control env o s = .ok cc →
-      eval (rowView VT height R) cc ≠ 0)
-    {p : Certificate.Place} {ty : Graph.Scalar}
-    (hface : faces[call.results.1 + k - env.base.nodes]? = some (placed o p ty false))
+      eval (rowView ast VT height R) cc ≠ 0)
+    {p : Certificate.Place} {ty : Graph.Scalar} {cap budget least : ℕ}
+    (hface : faces[call.results.1 + k - env.base.nodes]? =
+      some ((placed o p ty false).through (Arena.of ast cap budget least)))
     (hcount : p.count ≤ 256) {out : Graph.Value} (hout : Fits out)
     (hword : ∀ a w, call.args[k]? = some a → argWord env faces a = .ok w →
-      eval (rowView VT height R) w = face out ∧ Proper w.terms)
+      eval (rowView ast VT height R) w = face out ∧ Proper w.terms)
     (hsome : ∃ val : Graph.Value, val.scalar = out.scalar ∧ Fits val ∧
-      Hold (rowView VT height R) (placed o p ty false) val) :
-    Hold (rowView VT height R) (placed o p ty false) out := by
+      Hold (rowView ast VT height R) (placed o p ty false) val) :
+    Hold (rowView ast VT height R) (placed o p ty false) out := by
   obtain ⟨wants, hwants, w', hw', -, hvan⟩ :=
     hgroups r hr (fun m' hk' _ => by rw [hkind] at hk'; cases hk')
   obtain ⟨call', a, w₁, w₂, ws, hcall', ha, hw₁, hw₂, rfl, hgated⟩ := port_template hkind hd hwants
   rw [hcall, Option.some.injEq] at hcall'
   subst hcall'
-  have hw₁' : w₁ = (placed o p ty false).wordOf := by
+  have hw₁' : w₁ = ((placed o p ty false).through (Arena.of ast cap budget least)).wordOf := by
     unfold argWord at hw₁
     simp only [hface] at hw₁
     split at hw₁
@@ -168,12 +171,18 @@ theorem port_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
   rw [List.mem_singleton] at hw'
   subst hw'
   obtain ⟨ew, pw⟩ := hword a w₂ ha hw₂
-  obtain ⟨ea, pa⟩ := add_eval (rowView VT height R) (placed_proper o p _ false hcount) pw
+  obtain ⟨ea, pa⟩ := add_eval (rowView ast VT height R)
+    (placed_through_proper o p _ false hcount _) pw
   have hx := gated_vanish hgated pa (hvan R hR) hon
   rw [ea] at hx
   obtain ⟨val, hs, hfit, hhold⟩ := hsome
   refine committed_hold _ hhold hfit hout hs fun _ => ?_
-  rw [← ew]
+  rw [← eval_wordOf_through (f := placed o p ty false) _
+    (fun _ _ hq => rowView_form ast cap budget least VT height R hq)
+    (fun b hb => by
+      obtain ⟨j, -, rfl⟩ := List.mem_map.mp hb
+      exact (cell_eval (fun _ => 0) _ false).2)
+    (by simp [placed, hcount]), ← ew]
   exact CharTwo.add_eq_zero.mp hx
 
 /-- On traces Π satisfies, a seat's request emits on rows of its table's trace: every row of the

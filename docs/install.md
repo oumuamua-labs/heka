@@ -77,8 +77,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-heka-rt = { version = "=0.1.0", path = "../heka/heka-rt" }
-heka-std = { version = "=0.1.0", path = "../heka/heka-std" }
+heka-rt = { version = "=0.2.0", path = "../heka/heka-rt" }
+heka-std = { version = "=0.2.0", path = "../heka/heka-std" }
 hekate-core = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
 hekate-math = { version = "=0.13.0", default-features = false }
 hekate-program = { version = "=0.40.0", default-features = false, features = ["blake3"] }

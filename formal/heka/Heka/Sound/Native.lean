@@ -76,21 +76,24 @@ theorem sameTable_ok {i : ℕ} {t ref : Table} (h : sameTable i t ref = .ok ()) 
 /-- A table whose roots have normal forms `ps` holds its roots on a trace exactly where every one
 of `ps` vanishes on every row, and each of `ps` has the coefficients of nonzero elements. -/
 theorem rootPolys_holds {u : Table} {ps : List Poly} (hps : rootPolys u = some ps)
-    (T : ℕ → ℕ → GF256) (height : ℕ) :
+    (T : ℕ → ℕ → GF256) (height : ℕ) (vals : ℕ → GF256) :
     (u.ast.Holds T height ↔
-      ∀ r, r < height → ∀ p ∈ ps, eval (assign (ProgramCell.read T height r)) p = 0) ∧
+      ∀ r, r < height → ∀ p ∈ ps, eval (assign (ProgramCell.read T height r) vals) p = 0) ∧
       ∀ p ∈ ps, Proper p.terms := by
   have hall := mapM_some hps
   have key : ∀ (read : ProgramCell → GF256),
       ((∀ i ∈ u.ast.roots, (u.ast.values read)[i]?.getD 0 = 0) ↔
-        ∀ p ∈ ps, eval (assign read) p = 0) ∧ ∀ p ∈ ps, Proper p.terms := by
+        ∀ p ∈ ps, eval (assign read vals) p = 0) ∧ ∀ p ∈ ps, Proper p.terms := by
     intro read
     clear hps
     generalize u.ast.roots = rs at hall ⊢
     induction hall with
     | nil => simp
     | cons hi _ ih =>
-      obtain ⟨he, hp⟩ := arena_eval u.ast rootCap read (Option.join_eq_some_iff.mp hi)
+      simp only [Option.map_eq_some_iff, Option.join_eq_some_iff] at hi
+      obtain ⟨⟨p, q⟩, hpq, rfl⟩ := hi
+      obtain ⟨⟨he, hp⟩, -⟩ := arena_eval u.ast rootCap tableBudget 0 (fun _ => false) read vals
+        (fun _ h => by cases h) hpq
       obtain ⟨ih₁, ih₂⟩ := ih
       refine ⟨?_, ?_⟩
       · rw [List.forall_mem_cons, List.forall_mem_cons, ih₁, ← he]
@@ -103,8 +106,8 @@ on. -/
 theorem sameTable_holds {i : ℕ} {t ref : Table} (h : sameTable i t ref = .ok ())
     (P : ℕ → ℕ → GF256) (n : ℕ) (pub : List GF256) : t.Holds P n pub ↔ ref.Holds P n pub := by
   obtain ⟨hl, hvl, hx, hb, hf, -, got, want, hg, hw, hs⟩ := sameTable_ok h
-  obtain ⟨hgh, -⟩ := rootPolys_holds hg (t.virtualTrace P) (2 ^ n)
-  obtain ⟨hwh, -⟩ := rootPolys_holds hw (ref.virtualTrace P) (2 ^ n)
+  obtain ⟨hgh, -⟩ := rootPolys_holds hg (t.virtualTrace P) (2 ^ n) fun _ => 0
+  obtain ⟨hwh, -⟩ := rootPolys_holds hw (ref.virtualTrace P) (2 ^ n) fun _ => 0
   have hvt : t.virtualTrace P = ref.virtualTrace P := by
     unfold Table.virtualTrace
     rw [hx]

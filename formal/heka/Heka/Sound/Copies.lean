@@ -30,31 +30,33 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {ast : ConstraintAst GF256}
+
 section Shift
 
 /-- A cell of the next row, read on a row below the last, is the cell read on the row after. -/
 theorem column_next (VT : ℕ → ℕ → GF256) {height r : ℕ} (hr : r + 1 < height)
     (o : Certificate.Offsets) (c : ℕ) :
-    eval (rowView VT height r) (column o c true) =
-      eval (rowView VT height (r + 1)) (column o c false) := by
+    eval (rowView ast VT height r) (column o c true) =
+      eval (rowView ast VT height (r + 1)) (column o c false) := by
   rw [(eval_column VT height (r + 1) o c).1]
-  obtain ⟨e, -⟩ := cell_eval (rowView VT height r) (o.columns + c) true
-  rw [column, e, rowView, assign_cell (ProgramCell.read VT height r) ⟨o.columns + c, true⟩]
+  obtain ⟨e, -⟩ := cell_eval (rowView ast VT height r) (o.columns + c) true
+  rw [column, e, rowView, assign_cell (ProgramCell.read VT height r) _ ⟨o.columns + c, true⟩]
   simp [ProgramCell.read, Nat.ne_of_lt hr]
 
 theorem whole_next (VT : ℕ → ℕ → GF256) {height r : ℕ} (hr : r + 1 < height)
     (o : Certificate.Offsets) (w : ℕ) (ty : Graph.Scalar) :
-    eval (rowView VT height r) (whole o w ty true) =
-      eval (rowView VT height (r + 1)) (whole o w ty false) := by
+    eval (rowView ast VT height r) (whole o w ty true) =
+      eval (rowView ast VT height (r + 1)) (whole o w ty false) := by
   have h128 : 2 ^ 128 < 2 ^ Coords.width GF256 := two_pow_lt_width (by norm_num)
   have pc : ∀ c next, Proper (column o c next).terms :=
     fun c next => (cell_eval (fun _ => 0) _ next).2
   unfold whole
   split
-  · obtain ⟨s1, ps1⟩ := scale_eval (rowView VT height r) h128 (pc (w + 1) true)
-    obtain ⟨a1, -⟩ := add_eval (rowView VT height r) (pc w true) ps1
-    obtain ⟨s2, ps2⟩ := scale_eval (rowView VT height (r + 1)) h128 (pc (w + 1) false)
-    obtain ⟨a2, -⟩ := add_eval (rowView VT height (r + 1)) (pc w false) ps2
+  · obtain ⟨s1, ps1⟩ := scale_eval (rowView ast VT height r) h128 (pc (w + 1) true)
+    obtain ⟨a1, -⟩ := add_eval (rowView ast VT height r) (pc w true) ps1
+    obtain ⟨s2, ps2⟩ := scale_eval (rowView ast VT height (r + 1)) h128 (pc (w + 1) false)
+    obtain ⟨a2, -⟩ := add_eval (rowView ast VT height (r + 1)) (pc w false) ps2
     rw [a1, a2, s1, s2, column_next VT hr, column_next VT hr]
   · exact column_next VT hr o w
 
@@ -62,8 +64,8 @@ theorem whole_next (VT : ℕ → ℕ → GF256) {height r : ℕ} (hr : r + 1 < h
 after. -/
 theorem wordOf_next (VT : ℕ → ℕ → GF256) {height r : ℕ} (hr : r + 1 < height)
     (o : Certificate.Offsets) (p : Certificate.Place) (ty : Graph.Scalar) (hc : p.count ≤ 256) :
-    eval (rowView VT height r) (placed o p ty true).wordOf =
-      eval (rowView VT height (r + 1)) (placed o p ty false).wordOf := by
+    eval (rowView ast VT height r) (placed o p ty true).wordOf =
+      eval (rowView ast VT height (r + 1)) (placed o p ty false).wordOf := by
   cases hw : p.word with
   | some w =>
     simp only [Faces.wordOf, placed, hw, Option.map_some, Option.getD_some]
@@ -77,8 +79,8 @@ theorem wordOf_next (VT : ℕ → ℕ → GF256) {height r : ℕ} (hr : r + 1 < 
       simp only [bits, List.mem_map, List.mem_range] at hb
       obtain ⟨k, -, rfl⟩ := hb
       exact (cell_eval (fun _ => 0) _ next).2
-    obtain ⟨e1, -⟩ := eval_pack (rowView VT height r) _ (hlen true) (hpr true)
-    obtain ⟨e2, -⟩ := eval_pack (rowView VT height (r + 1)) _ (hlen false) (hpr false)
+    obtain ⟨e1, -⟩ := eval_pack (rowView ast VT height r) _ (hlen true) (hpr true)
+    obtain ⟨e2, -⟩ := eval_pack (rowView ast VT height (r + 1)) _ (hlen false) (hpr false)
     rw [e1, e2]
     simp only [bits, List.length_map, List.length_range]
     apply pack_congr
@@ -107,6 +109,23 @@ theorem placed_proper (o : Certificate.Offsets) (p : Certificate.Place) (ty : Gr
     obtain ⟨k, -, rfl⟩ := hb
     exact pc _ next
 
+/-- A placement read through the arena gives its word in normal form. -/
+theorem placed_through_proper (o : Certificate.Offsets) (p : Certificate.Place)
+    (ty : Graph.Scalar) (next : Bool) (hc : p.count ≤ 256) (ar : Arena) :
+    Proper ((placed o p ty next).through ar).wordOf.terms := by
+  cases hw : p.word with
+  | some w =>
+    have h := placed_proper o p ty next hc
+    simp only [Faces.wordOf, placed, hw, Option.map_some, Option.getD_some] at h
+    simp only [Faces.wordOf, Faces.through, placed, hw, Option.map_some, Option.getD_some]
+    exact symbolOf_proper ar h
+  | none =>
+    simp only [Faces.wordOf, Faces.through, placed, hw, Option.map_none, Option.getD_none]
+    refine (eval_pack (fun _ => 0) _ (by simp [hc]) fun b hb => ?_).2
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hb
+    obtain ⟨k, -, rfl⟩ := List.mem_map.mp ha
+    exact symbolOf_proper ar (cell_eval (fun _ => 0) _ next).2
+
 end Shift
 
 section Carry
@@ -115,15 +134,15 @@ section Carry
 where the placement holds a value of the same type. -/
 theorem copy_step (VT : ℕ → ℕ → GF256) {height R : ℕ} (hR : R + 1 < height)
     {o : Certificate.Offsets} {p : Certificate.Place} {ty : Graph.Scalar} (hc : p.count ≤ 256)
-    (hroot : eval (rowView VT height R)
+    (hroot : eval (rowView ast VT height R)
       ((placed o p ty true).wordOf + (placed o p ty false).wordOf) = 0)
     {val val' : Graph.Value} (hv : Fits val) (hv' : Fits val') (hs : val'.scalar = val.scalar)
-    (hold : Hold (rowView VT height R) (placed o p ty false) val)
-    (hold' : Hold (rowView VT height (R + 1)) (placed o p ty false) val') :
-    Hold (rowView VT height (R + 1)) (placed o p ty false) val := by
+    (hold : Hold (rowView ast VT height R) (placed o p ty false) val)
+    (hold' : Hold (rowView ast VT height (R + 1)) (placed o p ty false) val') :
+    Hold (rowView ast VT height (R + 1)) (placed o p ty false) val := by
   refine committed_hold _ hold' hv' hv hs fun hne => ?_
   obtain ⟨ew, pw⟩ := eval_wordOf _ hold hv hne
-  obtain ⟨ea, -⟩ := add_eval (rowView VT height R) (placed_proper o p ty true hc) pw
+  obtain ⟨ea, -⟩ := add_eval (rowView ast VT height R) (placed_proper o p ty true hc) pw
   rw [ea] at hroot
   rw [← wordOf_next VT hR o p ty hc, ← ew]
   exact CharTwo.add_eq_zero.mp hroot
@@ -134,13 +153,13 @@ holds some value of the same type. -/
 theorem copy_carries (VT : ℕ → ℕ → GF256) {height : ℕ} {o : Certificate.Offsets}
     {p : Certificate.Place} {ty : Graph.Scalar} (hc : p.count ≤ 256) {start stop : ℕ}
     (hstop : stop < height) (hle : start ≤ stop)
-    (hroot : ∀ R, start ≤ R → R < stop → eval (rowView VT height R)
+    (hroot : ∀ R, start ≤ R → R < stop → eval (rowView ast VT height R)
       ((placed o p ty true).wordOf + (placed o p ty false).wordOf) = 0)
     {val : Graph.Value} (hv : Fits val)
     (hsome : ∀ R, start < R → R ≤ stop → ∃ val' : Graph.Value, val'.scalar = val.scalar ∧
-      Fits val' ∧ Hold (rowView VT height R) (placed o p ty false) val')
-    (hold : Hold (rowView VT height start) (placed o p ty false) val) :
-    Hold (rowView VT height stop) (placed o p ty false) val := by
+      Fits val' ∧ Hold (rowView ast VT height R) (placed o p ty false) val')
+    (hold : Hold (rowView ast VT height start) (placed o p ty false) val) :
+    Hold (rowView ast VT height stop) (placed o p ty false) val := by
   induction stop, hle using Nat.le_induction with
   | base => exact hold
   | succ m hm ih =>
@@ -499,19 +518,19 @@ theorem copied_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Off
     (hshapes : (t.fixed.all fun f => !(f.shape matches .lastRow | .custom _)) = true)
     (hfit : h.blocks * h.block ≤ 2 ^ nv)
     (hcop : copies env lv t o h n env.body = .ok ())
-    (hroots : roots env lv t o (arena t.ast rootCap) = .ok ())
+    {cap budget least : ℕ} (hroots : roots env lv t o (Arena.of t.ast cap budget least) = .ok ())
     (hbase : ∀ p ∈ env.body.faces, env.base.nodes ≤ p.index)
     {k q row : ℕ} (hread : (k, q, row) ∈ lv.reads.toList) (hk : k < env.table.nodes.length)
     {p : Certificate.Place}
     (hfind : env.body.faces.find? (·.index == env.base.nodes + k) = some p)
     (hc : p.count ≤ 256) {blk : ℕ} (hblk : blk < h.blocks) {val : Graph.Value} (hv : Fits val)
     (hsome : ∀ R, R < 2 ^ nv → ∃ val' : Graph.Value, val'.scalar = val.scalar ∧ Fits val' ∧
-      Hold (rowView (t.virtualTrace P) (2 ^ nv) R)
+      Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) R)
         (placed o p (((env.table.nodes[k]?).map (·.ty)).getD (.int 0)) false) val')
-    (hold : Hold (rowView (t.virtualTrace P) (2 ^ nv)
+    (hold : Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv)
       (blk * h.block + (env.frameRow ((env.scopes[k]?).getD none) q + env.row k)))
       (placed o p (((env.table.nodes[k]?).map (·.ty)).getD (.int 0)) false) val) :
-    Hold (rowView (t.virtualTrace P) (2 ^ nv) (blk * h.block + row))
+    Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) (blk * h.block + row))
       (placed o p (((env.table.nodes[k]?).map (·.ty)).getD (.int 0)) false) val := by
   set VT := t.virtualTrace P
   set ty := ((env.table.nodes[k]?).map (·.ty)).getD (.int 0)

@@ -37,7 +37,8 @@ theorem program_seats {cx : Context} {c : Certificate} {declared p : ℕ} {t : T
     t.virtualLayout = expandedLayout t ∧
     (t.fixed.all fun f => !(f.shape matches .lastRow | .custom _)) = true ∧
     ∀ s ∈ seated cx.graph c p, ∃ next calls,
-      checkSeat cx declared p t (arena t.ast rootCap) s next = .ok calls := by
+      checkSeat cx declared p t (Arena.of t.ast rootCap tableBudget symbolTerms) s next =
+        .ok calls := by
   unfold program at h
   simp only at h
   obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
@@ -73,9 +74,9 @@ theorem program_seats {cx : Context} {c : Certificate} {declared p : ℕ} {t : T
 
 /-- A seat accepted: each of its checks accepted, on the frames `iterations` gives it and the
 liveness of its environment. -/
-theorem checkSeat_ok {cx : Context} {declared p : ℕ} {t : Table} {polys : Array (Option Poly)}
+theorem checkSeat_ok {cx : Context} {declared p : ℕ} {t : Table} {ar : Arena}
     {s : Seated} {next : Certificate.Offsets} {calls : List (ℕ × ℕ)}
-    (h : checkSeat cx declared p t polys s next = .ok calls) :
+    (h : checkSeat cx declared p t ar s next = .ok calls) :
     s.offsets.columns ≤ next.columns ∧ s.offsets.boundaries ≤ next.boundaries ∧
     s.offsets.endpoints ≤ next.endpoints ∧
     records cx s.index s.table s.body = .ok () ∧
@@ -98,7 +99,7 @@ theorem checkSeat_ok {cx : Context} {declared p : ℕ} {t : Table} {polys : Arra
       pairOpened (seatEnv cx s frames) = .ok opens ∧
       boundaries (seatEnv cx s frames) lv t s.offsets next declared s.body opens = .ok () ∧
       buses (seatEnv cx s frames) t s.offsets next n s.height s.body opens = .ok calls ∧
-      roots (seatEnv cx s frames) lv t s.offsets polys = .ok () ∧
+      roots (seatEnv cx s frames) lv t s.offsets ar = .ok () ∧
       (seatEnv cx s frames).guarded = .ok () := by
   unfold checkSeat at h
   simp only at h

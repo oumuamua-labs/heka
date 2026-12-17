@@ -131,14 +131,14 @@ theorem eval_chainWord {words cells : List Poly} (pws : ∀ p ∈ words, Proper 
       rw [List.getElem?_eq_none (by omega)] at hk
       cases hk
     exact (scale_eval v (two_pow_lt_width (by omega)) (pcs c (List.mem_of_getElem? hk))).2
-  obtain ⟨e, p⟩ := foldl_add_eval v (words ++ cells.zipIdx.map fun (c, k) =>
-    Poly.scale (2 ^ (k + 1)) c) 0 (eval_zero v).2 (by
+  obtain ⟨e, p⟩ := sum_eval v (ps := words ++ cells.zipIdx.map fun (c, k) =>
+    Poly.scale (2 ^ (k + 1)) c) (by
       intro q hq
       rcases List.mem_append.mp hq with hq | hq
       · exact pws q hq
       · exact hscaled q hq)
   refine ⟨?_, p⟩
-  rw [chainWord, e, (eval_zero v).1, zero_add, List.map_append, List.sum_append]
+  rw [chainWord, e, List.map_append, List.sum_append]
   congr 1
   clear e p hscaled
   induction cells using List.reverseRecOn with

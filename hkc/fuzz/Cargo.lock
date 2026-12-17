@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "heka-rt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hekate-core",
  "hekate-math",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "heka-std"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hekate-core",
  "hekate-keccak",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "hkc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "heka-rt",

@@ -148,6 +148,11 @@ theorem virtualTrace_source {t : Table} {v : ℕ} {s : Source} (h : sourceOf t v
     rw [hexp] at h
     simp [Expander.virtualTrace, h]
 
+/-- `facesHold`'s sources read off `expanded` are `sourceOf`'s. -/
+theorem sourceIn_expanded (t : Table) (v : ℕ) : sourceIn (expanded t) v = sourceOf t v := by
+  unfold sourceIn expanded sourceOf
+  cases t.expander <;> simp
+
 theorem virtualTrace_virtualOf {t : Table} {s : Source} {v : ℕ} (h : virtualOf t s = some v)
     (P : ℕ → ℕ → GF256) (r : ℕ) : t.virtualTrace P v r = s.read P r := by
   unfold virtualOf at h
@@ -167,12 +172,13 @@ theorem virtualTrace_virtualOf {t : Table} {s : Source} {v : ℕ} (h : virtualOf
     simp [Expander.virtualTrace, List.getElem?_eq_getElem hlt, heq]
 
 /-- Column `c` of the table read on row `r`. -/
-theorem eval_column (VT : ℕ → ℕ → GF256) (height r : ℕ) (o : Certificate.Offsets) (c : ℕ) :
-    eval (rowView VT height r) (column o c false) = VT (o.columns + c) r ∧
+theorem eval_column {ast : ConstraintAst GF256} (VT : ℕ → ℕ → GF256) (height r : ℕ)
+    (o : Certificate.Offsets) (c : ℕ) :
+    eval (rowView ast VT height r) (column o c false) = VT (o.columns + c) r ∧
       Proper (column o c false).terms := by
-  obtain ⟨e, p⟩ := cell_eval (rowView VT height r) (o.columns + c) false
+  obtain ⟨e, p⟩ := cell_eval (rowView ast VT height r) (o.columns + c) false
   refine ⟨?_, p⟩
-  rw [column, e, rowView, assign_cell (ProgramCell.read VT height r) ⟨o.columns + c, false⟩]
+  rw [column, e, rowView, assign_cell (ProgramCell.read VT height r) _ ⟨o.columns + c, false⟩]
   simp [ProgramCell.read]
 
 theorem zero_of_toNat {x : GF256} (h : Coords.toNat x = 0) : x = 0 :=
@@ -417,20 +423,21 @@ theorem hold_placed {o : Certificate.Offsets} {p : Certificate.Place} {ty : Grap
 
 /-- A whole column read on a row: a `gf256`'s two halves, any other value's one column. -/
 theorem whole_eval (o : Certificate.Offsets) (w : ℕ) (ty : Graph.Scalar)
-    (VT : ℕ → ℕ → GF256) (height r : ℕ) (hV : V = rowView VT height r) :
+    {ast : ConstraintAst GF256} (VT : ℕ → ℕ → GF256) (height r : ℕ)
+    (hV : V = rowView ast VT height r) :
     eval V (whole o w ty false) =
       (if limbs ty == 2 then VT (o.columns + w) r + coef (2 ^ 128) * VT (o.columns + (w + 1)) r
         else VT (o.columns + w) r) ∧ Proper (whole o w ty false).terms := by
   subst hV
-  obtain ⟨e₀, p₀⟩ := eval_column VT height r o w
-  obtain ⟨e₁, p₁⟩ := eval_column VT height r o (w + 1)
+  obtain ⟨e₀, p₀⟩ := eval_column (ast := ast) VT height r o w
+  obtain ⟨e₁, p₁⟩ := eval_column (ast := ast) VT height r o (w + 1)
   unfold whole
   split
-  · obtain ⟨es, ps⟩ := scale_eval (rowView VT height r) (c := 2 ^ 128) (by
+  · obtain ⟨es, ps⟩ := scale_eval (rowView ast VT height r) (c := 2 ^ 128) (by
       have hw : Coords.width GF256 = 256 := rfl
       rw [hw]
       norm_num) p₁
-    obtain ⟨ea, pa⟩ := add_eval (rowView VT height r) p₀ ps
+    obtain ⟨ea, pa⟩ := add_eval (rowView ast VT height r) p₀ ps
     exact ⟨by rw [ea, es, e₀, e₁], pa⟩
   · exact ⟨e₀, p₀⟩
 
@@ -439,52 +446,78 @@ end Values
 section Tails
 
 theorem scale_cell_terms {v : ℕ} (hv : v ≠ 0) (c : ℕ) :
-    (Poly.scale v (Poly.cell c false)).terms = [([2 * c], v)] := by
+    (Poly.scale v (Poly.cell c false)).terms = [([3 * c], v)] := by
   have hc : coefMul v 1 = v := by
     unfold coefMul
     split <;> simp_all
   simp [Poly.scale, Poly.mul, Poly.const, Poly.ofTerms, Poly.combine, Poly.products,
     Poly.scaled, Poly.cell, hc, hv]
 
-theorem merge_last (m : Mono) (c : ℕ) :
-    ∀ (done L : List (Mono × ℕ)), (∀ t ∈ L, Mono.cmp t.1 m = .lt) →
-      Poly.merge done L [(m, c)] = done.reverse ++ L ++ [(m, c)]
-  | done, [], _ => by simp [Poly.merge, List.reverseAux_eq]
-  | done, t :: L, h => by
-    obtain ⟨m', c'⟩ := t
-    have ht := h (m', c') List.mem_cons_self
-    simp only at ht
-    rw [Poly.merge, ht]
-    simp only
-    rw [merge_last m c ((m', c') :: done) L (fun t ht' => h t (List.mem_cons_of_mem _ ht'))]
-    simp
-
 theorem cmp_single {a b : ℕ} (h : a < b) : Mono.cmp [a] [b] = .lt := by
   simp [Mono.cmp, compare_lt_iff_lt.mpr h]
 
-/-- `pack` of cells of increasing columns, in normal form: each cell once, the power of two of its
-place its coefficient. -/
-theorem pack_cells_terms (o : Certificate.Offsets) (first : ℕ) :
-    ∀ count, (Check.pack ((List.range count).map fun j => column o (first + j) false)).terms =
-      (List.range count).map fun j => ([2 * (o.columns + (first + j))], 2 ^ j)
-  | 0 => rfl
-  | count + 1 => by
-    have hsplit : Check.pack ((List.range (count + 1)).map fun j => column o (first + j) false) =
-        Check.pack ((List.range count).map fun j => column o (first + j) false) +
-          Poly.scale (2 ^ count) (column o (first + count) false) := by
-      rw [List.range_succ, List.map_append, List.map_singleton]
-      simp only [Check.pack, List.zipIdx_append, List.zipIdx_singleton, List.map_append,
-        List.map_singleton, List.foldl_append, List.foldl_cons, List.foldl_nil, List.length_map,
-        List.length_range, zero_add]
-    rw [hsplit]
-    show (Poly.merge [] _ _) = _
-    rw [pack_cells_terms o first count, column, scale_cell_terms (by positivity),
-      merge_last _ _ [] _ (fun t ht => by
-        simp only [List.mem_map, List.mem_range] at ht
-        obtain ⟨j, hj, rfl⟩ := ht
-        exact cmp_single (by omega))]
-    rw [List.range_succ, List.map_append]
+theorem cmp_single_gt {a b : ℕ} (h : a < b) : Mono.cmp [b] [a] = .gt := by
+  simp [Mono.cmp, compare_gt_iff_gt.mpr h]
+
+/-- `combine` onto `prev` keeps terms of nonzero coefficients
+whose monomials differ from each other and from `prev`'s. -/
+theorem combine_distinct : ∀ (L : List (Mono × ℕ)) (prev : Mono × ℕ) (older : List (Mono × ℕ)),
+    (∀ t ∈ L, t.2 ≠ 0) → (∀ t ∈ L, Mono.cmp t.1 prev.1 ≠ .eq) →
+      L.Pairwise (fun a b => Mono.cmp b.1 a.1 ≠ .eq) →
+      Poly.combine (prev :: older) L = (prev :: older).reverse ++ L
+  | [], _, _, _, _, _ => by simp [Poly.combine]
+  | (m, c) :: rest, (n, d), older, hc, hprev, hpw => by
+    have hm : Mono.cmp m n ≠ .eq := hprev (m, c) List.mem_cons_self
+    have hc0 : c ≠ 0 := hc (m, c) List.mem_cons_self
+    obtain ⟨hhead, hrest⟩ := List.pairwise_cons.mp hpw
+    have ih := combine_distinct rest (m, c) ((n, d) :: older)
+      (fun t ht => hc t (List.mem_cons_of_mem _ ht)) hhead hrest
+    simp only [Poly.combine, beq_iff_eq, hm, hc0, ↓reduceIte]
+    rw [ih]
     simp
+
+/-- `combine` keeps terms of nonzero coefficients whose monomials differ from each other. -/
+theorem combine_nil_distinct (L : List (Mono × ℕ)) (hc : ∀ t ∈ L, t.2 ≠ 0)
+    (hpw : L.Pairwise fun a b => Mono.cmp b.1 a.1 ≠ .eq) : Poly.combine [] L = L := by
+  cases L with
+  | nil => rfl
+  | cons x rest =>
+    obtain ⟨m, c⟩ := x
+    obtain ⟨hhead, hrest⟩ := List.pairwise_cons.mp hpw
+    have hc0 : c ≠ 0 := hc (m, c) List.mem_cons_self
+    simp only [Poly.combine, beq_iff_eq, hc0, ↓reduceIte]
+    rw [combine_distinct rest (m, c) [] (fun t ht => hc t (List.mem_cons_of_mem _ ht)) hhead
+      hrest]
+    rfl
+
+/-- `pack` of cells of increasing columns, in normal form: each
+cell once, the power of two of its place its coefficient. -/
+theorem pack_cells_terms (o : Certificate.Offsets) (first count : ℕ) :
+    (Check.pack ((List.range count).map fun j => column o (first + j) false)).terms =
+      (List.range count).map fun j => ([3 * (o.columns + (first + j))], 2 ^ j) := by
+  have hflat : ∀ n, (((List.range n).map fun j => column o (first + j) false).zipIdx.map
+        fun (b, k) => Poly.scale (2 ^ k) b).flatMap (·.terms) =
+      (List.range n).map fun j => ([3 * (o.columns + (first + j))], 2 ^ j) := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ n ih =>
+      rw [List.range_succ, List.map_append, List.zipIdx_append, List.map_append,
+        List.flatMap_append, ih, List.map_append]
+      simp [column, scale_cell_terms (Nat.two_pow_pos n).ne']
+  have hpw : ((List.range count).map fun j =>
+      (([3 * (o.columns + (first + j))], 2 ^ j) : Mono × ℕ)).Pairwise
+        fun a b => Mono.cmp a.1 b.1 ≠ .gt ∧ Mono.cmp b.1 a.1 ≠ .eq := by
+    rw [List.pairwise_map]
+    exact List.pairwise_lt_range.imp fun hij => by
+      rw [cmp_single (by omega), cmp_single_gt (by omega)]
+      exact ⟨by decide, by decide⟩
+  show Poly.combine [] (List.mergeSort _ _) = _
+  rw [hflat, List.mergeSort_of_pairwise (hpw.imp fun h => by simpa using h.1)]
+  exact combine_nil_distinct _ (fun t ht => by
+      obtain ⟨j, -, rfl⟩ := List.mem_map.mp ht
+      exact (Nat.two_pow_pos j).ne')
+    (hpw.imp fun h => h.2)
 
 /-- A tail whose template vanishes on a row holds its cells at zero there: they are bits, at most
 256 of them, which the template's normal form gives, and they pack to zero. -/
@@ -495,27 +528,27 @@ theorem tail_zero {t : Table} {P : ℕ → ℕ → GF256} {nv : ℕ} {pub : List
     (hproper : Proper
       (Check.pack ((List.range count).map fun j => column o (first + j) false)).terms)
     {r : ℕ} (hr : r < 2 ^ nv)
-    (hzero : eval (rowView (t.virtualTrace P) (2 ^ nv) r)
+    (hzero : eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) r)
       (Check.pack ((List.range count).map fun j => column o (first + j) false)) = 0) :
     ∀ j, j < count → t.virtualTrace P (o.columns + (first + j)) r = 0 := by
   have h256 : count ≤ 256 := by
     rcases Nat.eq_zero_or_pos count with h0 | hpos
     · omega
     · rw [pack_cells_terms] at hproper
-      have hc := (hproper ([2 * (o.columns + (first + (count - 1)))], 2 ^ (count - 1))
+      have hc := (hproper ([3 * (o.columns + (first + (count - 1)))], 2 ^ (count - 1))
         (List.mem_map.mpr ⟨count - 1, List.mem_range.mpr (by omega), rfl⟩)).2
       have hw : Coords.width GF256 = 256 := rfl
       rw [hw] at hc
       have := (Nat.pow_lt_pow_iff_right (by norm_num)).mp hc
       omega
-  set V := rowView (t.virtualTrace P) (2 ^ nv) r
+  set V := rowView t.ast (t.virtualTrace P) (2 ^ nv) r
   set bs := (List.range count).map fun j => column o (first + j) false with hbs
   have hbslen : bs.length = count := by simp [bs]
   have hpb : ∀ b ∈ bs, Proper b.terms := by
     intro b hb
     simp only [bs, List.mem_map, List.mem_range] at hb
     obtain ⟨k, -, rfl⟩ := hb
-    exact (eval_column (t.virtualTrace P) (2 ^ nv) r o _).2
+    exact (eval_column (ast := t.ast) (t.virtualTrace P) (2 ^ nv) r o _).2
   obtain ⟨ep, -⟩ := eval_pack V bs (by rw [hbslen]; exact h256) hpb
   rw [ep, hbslen] at hzero
   have hcell : ∀ j, j < count →
@@ -560,16 +593,16 @@ theorem placed_hold {env : Env} {t : Table} {o : Certificate.Offsets} {P : ℕ �
         (wordFit node.ty).accepts cty = true)
     (hpacked : ∀ w, p.word = some w →
       (env.body.roots.any fun r => r.kind == .packed && r.demand == .node p.index) = true →
-      ∀ r, r < 2 ^ nv → eval (rowView (t.virtualTrace P) (2 ^ nv) r)
+      ∀ r, r < 2 ^ nv → eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) r)
         (whole o w node.ty false +
           pack ((List.range p.count).map fun j => column o (p.first + j) false)) = 0)
     {r : ℕ} (hr : r < 2 ^ nv)
     (htails : ∀ z ∈ env.body.tails, ∀ j, j < z.2 →
       t.virtualTrace P (o.columns + (z.1 + j)) r = 0) :
     ∃ val : Graph.Value, val.scalar = node.ty ∧ val.number < 2 ^ val.width ∧
-      Hold (rowView (t.virtualTrace P) (2 ^ nv) r) (placed o p node.ty false) val := by
+      Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) r) (placed o p node.ty false) val := by
   set VT := t.virtualTrace P with hVT
-  set V := rowView VT (2 ^ nv) r with hV
+  set V := rowView t.ast VT (2 ^ nv) r with hV
   have colv : ∀ c, eval V (column o c false) = VT (o.columns + c) r :=
     fun c => (eval_column VT _ r o c).1
   have bitc : ∀ k, k < p.count → ∃ b, eval V (column o (p.first + k) false) = bit b :=
@@ -598,7 +631,7 @@ theorem placed_hold {env : Env} {t : Table} {o : Certificate.Offsets} {P : ℕ �
       intro b hb
       simp only [bs, List.mem_map, List.mem_range] at hb
       obtain ⟨k, -, rfl⟩ := hb
-      exact (eval_column VT (2 ^ nv) r o _).2
+      exact (eval_column (ast := t.ast) VT (2 ^ nv) r o _).2
     obtain ⟨ep, pp⟩ := eval_pack V bs (by rw [hbslen, hn]; exact h256) hpb
     obtain ⟨es, -⟩ := add_eval V pw pp
     rw [es] at hroot
@@ -621,7 +654,7 @@ theorem placed_hold {env : Env} {t : Table} {o : Certificate.Offsets} {P : ℕ �
   obtain ⟨_, hloop, hzeros⟩ := bind_ok.mp hfh
   have hbody := forIn_each (by yields) hloop p hp
   simp only [bind, Except.bind, pure, Except.pure, require, throw, throwThe,
-    MonadExceptOf.throw, hnode] at hbody
+    MonadExceptOf.throw, hnode, sourceIn_expanded] at hbody
   split at hbody
   · cases hbody
   rename_i hcolumn

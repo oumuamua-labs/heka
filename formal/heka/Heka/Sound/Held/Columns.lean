@@ -367,16 +367,17 @@ theorem source_bit_lt {t : Table} (hx : t.ExpanderFits) {v c k : ℕ}
 
 /-- A node reading fixed column `c`: its faces are the column's, for the faces its readers take. -/
 theorem faces_column {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
-    {entries : Array (Option Lowered)} (hpass : nodePass env o = .ok (faces, entries)) {k : ℕ}
+    {entries : Array (Option Lowered)} {ar : Arena}
+    (hpass : nodePass env o ar = .ok (faces, entries)) {k : ℕ}
     (hk : k < env.table.nodes.length) {c : ℕ} (hop : env.table.nodes[k].op = .column c) :
-    faces.getD k default = columnFaces env o c env.table.nodes[k].ty
-      (needsOf env (env.base.nodes + k)).1 (needsOf env (env.base.nodes + k)).2 := by
+    faces.getD k default = (columnFaces env o c env.table.nodes[k].ty
+      (needsOf env (env.base.nodes + k)).1 (needsOf env (env.base.nodes + k)).2).through ar := by
   obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hpass
-  have h := hsteps k (by omega) (by omega) hk
-  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), Option.getD_some]
+  obtain ⟨face, h, hview⟩ := hsteps k (by omega) (by omega) hk
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), Option.getD_some, hview]
   unfold nodeFaces at h
   simp only [hop, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-  exact h.1.symm
+  exact (congrArg (Faces.through ar) h.1).symm
 
 /-- Columns at distinct places are distinct polynomials. -/
 theorem cells_nodup (o : Certificate.Offsets) (first n : ℕ) :
@@ -595,12 +596,13 @@ theorem column_hots (hf : H.Facts)
     {values : List ℕ} (hvs : values = hot.values.map fun x => x.1 + x.2 * 2 ^ 128)
     {cells : List Poly}
     (hcs : cells = (List.range values.length).map fun j => column H.o (hot.first + j) false)
-    {gw gb : Poly → ℕ × Poly → Poly} (hgw : ∀ w c q, gw w (c, q) = w + Poly.scale c q)
-    (hgb : ∀ w c q, gb w (c, q) = w + q) (needWord needBits : Bool) :
+    {gw gb : ℕ × Poly → Poly} (hgw : ∀ c q, gw (c, q) = Poly.scale c q)
+    (hgb : ∀ c q, gb (c, q) = q) (needWord needBits : Bool) :
     Hold (H.view (H.blk * H.h.block + row))
-      ⟨if needWord then some (((values.zip cells).filter (·.1 != 0)).foldl gw 0) else none,
+      ⟨if needWord then some (Poly.sum (((values.zip cells).filter (·.1 != 0)).map gw)) else none,
         if needBits then (List.range (scalarBits ty)).map
-          (fun j => ((values.zip cells).filter (·.1.testBit j)).foldl gb 0) else []⟩ val := by
+          (fun j => Poly.sum (((values.zip cells).filter (·.1.testBit j)).map gb)) else []⟩
+      val := by
   obtain ⟨hlimbs, rds, hrds, hall⟩ := values_hot hf.valuesOk hh
   obtain ⟨h01, hone, hset, hnone⟩ :=
     hot_on hf hR (hall row val.number (hread rds hrds) H.blk hf.inside)
@@ -621,7 +623,7 @@ theorem column_hots (hf : H.Facts)
     (fun q hq => by
       rw [hcs] at hq
       obtain ⟨j, -, rfl⟩ := List.mem_map.mp hq
-      exact (eval_column (H.t.virtualTrace H.P) (2 ^ H.nv) 0 H.o _).2)
+      exact (eval_column (ast := H.t.ast) (H.t.virtualTrace H.P) (2 ^ H.nv) 0 H.o _).2)
     (hcs ▸ cells_nodup H.o hot.first values.length)
     (fun j hj => by rw [hcj j hj]; exact h01 j (by omega))
     (fun i j hi hj h1 h2 => by
@@ -680,7 +682,7 @@ theorem column_hold (hf : H.Facts)
     rw [hn]
     exact hmem
   rw [hrow] at hR ⊢
-  rw [faces_column hf.pass hk hop]
+  rw [faces_column hf.pass hk hop, view_through]
   unfold columnFaces
   simp only []
   have hplaced : ∀ p, H.env.body.columns.find? (·.index == c) = some p →
@@ -698,7 +700,7 @@ theorem column_hold (hf : H.Facts)
     have hc : hot.column = c := by simpa using List.find?_some hhot
     split
     · exact column_hots hf hh (hs.trans hty) (fun rds hr => hread _ rds hc hr) hR rfl rfl
-        (fun _ _ _ => rfl) (fun _ _ _ => rfl) _ _
+        (fun _ _ => rfl) (fun _ _ => rfl) _ _
     · rename_i hne
       cases hfix : H.env.body.columns.find? (·.index == c) with
       | none => simp [hfix] at hne

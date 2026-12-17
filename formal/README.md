@@ -53,7 +53,8 @@ that verdict alone.
    parents say, the run ends within its fuel, and every count fits a table hekate admits.
 2. C accounts for every column, root, fixed column, boundary and bus endpoint of Π exactly once,
    and each column has the type its use needs.
-3. Every group of roots is the constraint G demands, compared as polynomials in normal form.
+3. Every group of roots is the constraint G demands, compared as polynomials in normal form over
+   the cells and the nodes Π shares, within bounds past which the checker refuses the program.
 4. Every value G's run depends on is constrained on the rows where G computes it, and carried by
    copies to the rows where it is read, every one of those rows inside its block.
 5. Buses tie each call to one block of its callee.
@@ -114,9 +115,10 @@ hekate model its builds were made from.
 6. `tools/export.sh` and `tools/kernels.sh`: Lean's kernel replays every declaration from nothing,
    and nanoda, an independent kernel, checks it again.
 7. `tools/controls.sh`: each check refuses a violation planted for it.
-8. `heka-check` accepts every instance `heka.lock` lists. On them `heka-mutants` refuses each
-   one-place change to Π, C or G that breaks what the checker requires, with the refusal the change
-   expects, accepts each that breaks nothing, and fails on a change no instance has.
+8. `heka-check` accepts every instance `heka.lock` lists. On them `heka-mutants` refuses
+   each one-place change to Π, C or G that breaks what the checker requires, and its cap and
+   budgets tightened below what the instance needs, with the refusal the change expects, accepts
+   each change that breaks nothing within the bounds, and fails on a change no instance has.
 9. `tools/reproducible.sh`: two clean builds of `heka-check` are equal byte for byte and match the
    pin, built against the hekate model the pin names.
 10. `tools/versions.py`: heka's hekate dependencies are the releases the models transcribe, from

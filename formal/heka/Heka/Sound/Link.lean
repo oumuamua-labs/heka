@@ -31,6 +31,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {ast : ConstraintAst GF256}
+
 /-- Slot values read as one value of type `ty`, as `whole` reads its columns: the first plus
 `2¹²⁸` times the second for a two-limb type, the first alone otherwise. -/
 noncomputable def wholeOf (ty : Graph.Scalar) (xs : List GF256) : GF256 :=
@@ -39,9 +41,9 @@ noncomputable def wholeOf (ty : Graph.Scalar) (xs : List GF256) : GF256 :=
 /-- A whole word face reads its columns as `wholeOf` reads them. -/
 theorem whole_keyed (VT : ℕ → ℕ → GF256) (height R : ℕ) (o : Certificate.Offsets) (w : ℕ)
     (ty : Graph.Scalar) :
-    eval (rowView VT height R) (whole o w ty false) =
+    eval (rowView ast VT height R) (whole o w ty false) =
       wholeOf ty (((List.range (limbs ty)).map (w + ·)).map fun c => VT (o.columns + c) R) := by
-  rw [(whole_eval (rowView VT height R) o w ty VT height R rfl).1]
+  rw [(whole_eval (rowView ast VT height R) o w ty VT height R rfl).1]
   unfold wholeOf
   split
   · rename_i h2
@@ -55,8 +57,8 @@ theorem limbs_whole {ty : Graph.Scalar} {v : Graph.Value} (hs : v.scalar = ty)
     wholeOf ty ((List.range (limbs ty)).map fun k => Coords.ofNat (limbOf ty v.number k)) =
       face v := by
   let VT : ℕ → ℕ → GF256 := fun c _ => Coords.ofNat (limbOf ty v.number c)
-  have h := (whole_face VT 1 0 ⟨0, 0, 0, 0, 0⟩ (w := 0) hs hfit (fun k _ => by
-    simp [VT])).1
+  have h := (whole_face (ast := ⟨#[], []⟩) VT 1 0 ⟨0, 0, 0, 0, 0⟩ (w := 0) hs hfit
+    (fun k _ => by simp [VT])).1
   rw [whole_keyed] at h
   rw [← h]
   simp [VT]
@@ -65,7 +67,7 @@ theorem limbs_whole {ty : Graph.Scalar} {v : Graph.Value} (hs : v.scalar = ty)
 `wholeOf` reads them. -/
 theorem hold_keyed {VT : ℕ → ℕ → GF256} {height R : ℕ} {o : Certificate.Offsets}
     {p : Certificate.Place} {ty : Graph.Scalar} {u : Graph.Value}
-    (hh : Hold (rowView VT height R) (placed o p ty false) u) (hs : u.scalar = ty)
+    (hh : Hold (rowView ast VT height R) (placed o p ty false) u) (hs : u.scalar = ty)
     (hfit : Fits u) {cs : List ℕ}
     (hcs : (∃ w, p.word = some w ∧ cs = (List.range (limbs ty)).map (w + ·)) ∨
       (p.word = none ∧ p.count = 1 ∧ cs = [p.first])) :

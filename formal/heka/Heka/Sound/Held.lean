@@ -77,22 +77,23 @@ theorem hold_empty (V : ℕ → GF256) (v : Graph.Value) : Hold V ⟨none, []⟩
 /-- A node the node pass neither lowers nor builds faces for: its faces are its placement where
 C commits it, and none otherwise. -/
 theorem faces_kept {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
-    {entries : Array (Option Lowered)} (hpass : nodePass env o = .ok (faces, entries)) {k : ℕ}
+    {entries : Array (Option Lowered)} {ar : Arena}
+    (hpass : nodePass env o ar = .ok (faces, entries)) {k : ℕ}
     (hk : k < env.table.nodes.length)
     (hop : (∃ s, env.table.nodes[k].op = .input s) ∨
       env.table.nodes[k].op = .hint ∨ env.table.nodes[k].op = .stream ∨
       env.table.nodes[k].op = .state ∨ (∃ i, env.table.nodes[k].op = .returned i) ∨
       env.table.nodes[k].op = .placeholder ∨ env.table.nodes[k].op = .recurred) :
     faces.getD k default =
-      (ownFaces env o (env.base.nodes + k) env.table.nodes[k].ty).getD ⟨none, []⟩ := by
+      ((ownFaces env o (env.base.nodes + k) env.table.nodes[k].ty).getD ⟨none, []⟩).through ar := by
   obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hpass
-  have h := hsteps k (by omega) (by omega) hk
-  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), Option.getD_some]
+  obtain ⟨face, h, hview⟩ := hsteps k (by omega) (by omega) hk
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), Option.getD_some, hview]
   unfold nodeFaces at h
   rcases hop with ⟨s, hop⟩ | hop | hop | hop | ⟨i, hop⟩ | hop | hop <;>
     simp only [hop, Bool.false_or, Bool.not_false, Bool.true_or, ↓reduceIte, pure,
       Except.pure, Except.ok.injEq, Prod.mk.injEq] at h <;>
-    exact h.1.symm
+    exact (congrArg (Faces.through ar) h.1).symm
 
 /-- A gate's control column, as `fits` holds it: a `Bit` column. -/
 theorem gate_layout {cx : Context} {b : Certificate.Body} {table : ℕ} {layout : List ColumnType}
@@ -535,13 +536,14 @@ theorem entry_equal {ty : Graph.Scalar} {inputs : List Input} {e : Entry}
 
 /-- An `=` its assertion alone reads and nothing commits: no faces of its own. -/
 theorem faces_asserted {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
-    {entries : Array (Option Lowered)} (hpass : nodePass env o = .ok (faces, entries)) {k : ℕ}
+    {entries : Array (Option Lowered)} {ar : Arena}
+    (hpass : nodePass env o ar = .ok (faces, entries)) {k : ℕ}
     (hk : k < env.table.nodes.length) {name : List Char}
     (hop : env.table.nodes[k].op = .prim name) (hna : asserted env (env.base.nodes + k) = true) :
     faces.getD k default = ⟨none, []⟩ := by
   obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hpass
-  have h := hsteps k (by omega) (by omega) hk
-  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), Option.getD_some]
+  obtain ⟨face, h, hview⟩ := hsteps k (by omega) (by omega) hk
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), Option.getD_some, hview]
   have hnone : (env.body.faces.find? (·.index == env.base.nodes + k)) = none := by
     unfold asserted at hna
     simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at hna
@@ -549,7 +551,8 @@ theorem faces_asserted {env : Env} {o : Certificate.Offsets} {faces : Array Face
   unfold nodeFaces at h
   simp only [hop, hna, Bool.true_or, Bool.or_true, ↓reduceIte, hnone, Option.map_none,
     Option.getD_none, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-  exact h.1.symm
+  rw [← h.1]
+  rfl
 
 /-- An `=` its assertion alone reads is `=`. -/
 theorem asserted_name {env : Env} {m : ℕ} (hna : asserted env m = true) {name : List Char}
@@ -719,7 +722,7 @@ namespace Held
 variable (H : Held)
 
 /-- Row `R` of the trace, as the checker's variables read it. -/
-def view (R : ℕ) : ℕ → GF256 := rowView (H.t.virtualTrace H.P) (2 ^ H.nv) R
+noncomputable def view (R : ℕ) : ℕ → GF256 := rowView H.t.ast (H.t.virtualTrace H.P) (2 ^ H.nv) R
 
 /-- Node `k`'s row in frame `p` of its scope, in the held block. -/
 def row (k p : ℕ) : ℕ :=
@@ -763,11 +766,12 @@ structure Facts : Prop where
   shapes : (H.t.fixed.all fun f => !(f.shape matches .lastRow | .custom _)) = true
   fit : H.h.blocks * H.h.block ≤ 2 ^ H.nv
   inside : H.blk < H.h.blocks
-  pass : nodePass H.env H.o = .ok (H.faces, H.entries)
+  pass : nodePass H.env H.o (Arena.of H.t.ast rootCap tableBudget symbolTerms) =
+    .ok (H.faces, H.entries)
   facesOk : facesHold H.env H.t H.o = .ok ()
   copiesOk : copies H.env H.lv H.t H.o H.h H.n H.env.body = .ok ()
   valuesOk : values H.env H.lv.live H.t H.o H.h H.n H.env.body = .ok ()
-  rootsOk : roots H.env H.lv H.t H.o (arena H.t.ast rootCap) = .ok ()
+  rootsOk : roots H.env H.lv H.t H.o (Arena.of H.t.ast rootCap tableBudget symbolTerms) = .ok ()
   liveOk : liveness H.env = .ok H.lv
   guardedOk : H.env.guarded = .ok ()
   blockOk : inBlock H.env H.lv H.h = .ok ()
@@ -795,11 +799,18 @@ structure Facts : Prop where
 
 variable {H}
 
+/-- Faces hold a value on a row of the trace read through the table's arena exactly where they hold it. -/
+theorem view_through {R : ℕ} {f : Faces} {v : Graph.Value} :
+    Hold (H.view R) (f.through (Arena.of H.t.ast rootCap tableBudget symbolTerms)) v ↔
+      Hold (H.view R) f v :=
+  rowView_through
+
 /-- The run simulation's agreement gives the trace's: each value it holds fits, and its faces hold
 it. -/
 theorem agrees_reads {g : Graph} {pl : Graph.Placed} {tape : List (Option Graph.Value)}
     {r : Graph.Run} {sc : Option ℕ} {q n : ℕ} (ha : (H.sim g pl tape).Agrees r sc q n) :
-    Agrees H.env H.lv H.faces (H.t.virtualTrace H.P) (2 ^ H.nv) H.h.block H.blk pl r sc q n := by
+    Agrees H.env H.lv H.faces H.t.ast (H.t.virtualTrace H.P) (2 ^ H.nv) H.h.block H.blk pl r sc q
+      n := by
   intro k hk p hp hl
   obtain ⟨v, hv, hs, hfit, hhold, -⟩ := ha k hk p hp hl
   exact ⟨v, hv, hs, hfit, hhold⟩
@@ -832,10 +843,10 @@ theorem gate_on (hf : H.Facts) {r : Certificate.Roots} (hr : r ∈ H.env.body.ro
     rw [Nat.add_mul, Nat.one_mul] at hmul
     have := hf.fit
     omega
-  obtain ⟨e, p⟩ := eval_column (H.t.virtualTrace H.P) (2 ^ H.nv) (H.blk * H.h.block + row) H.o
-    control
+  obtain ⟨e, p⟩ := eval_column (ast := H.t.ast) (H.t.virtualTrace H.P) (2 ^ H.nv)
+    (H.blk * H.h.block + row) H.o control
   refine ⟨?_, p⟩
-  show eval (rowView _ _ _) _ = 1
+  show eval (rowView _ _ _ _) _ = 1
   rw [e]
   have hpinned := pinned_value hf.trace.2.2.2 hf.shapes hpin hR H.n
   have hbit := cell_contains hf.trace hf.expander hf.layout
@@ -1043,7 +1054,7 @@ theorem bit_held (hf : H.Facts) {g : Graph} (hc : H.env.cx.consts = g.consts.toA
       simpa using List.find?_some hfo
     obtain ⟨hlo, hhi⟩ := hf.range pf hp
     have hsk : s - H.env.base.nodes < H.env.table.nodes.length := by omega
-    rw [faces_committed hf.pass hf.facesOk hsk hp hpidx hfo] at hhold
+    rw [faces_committed hf.pass hf.facesOk hsk hp hpidx hfo, view_through] at hhold
     rcases hhold.2.2 with h0 | ⟨-, hbits⟩
     · simp [placed] at h0
       omega
@@ -1360,7 +1371,7 @@ theorem hints (hf : H.Facts) (g : Graph) (pl : Graph.Placed) (tape : List (Optio
       show Hold _ (H.faces.getD k default) val
       rw [hfaces]
       simp only [ownFaces, hfind, Option.map_some, Option.getD_some]
-      exact hvh
+      exact view_through.mpr hvh
   · exact ⟨v0, hs0, hf0, fun h => absurd h hl⟩
 
 end Held

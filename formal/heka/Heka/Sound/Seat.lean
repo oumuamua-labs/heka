@@ -28,6 +28,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {ast : ConstraintAst GF256}
+
 section Seats
 
 /-- A seat of table `p` of Π: a table of G at its index, which C seats there with its records. -/
@@ -214,7 +216,7 @@ theorem fits_claim {table : ℕ} {layout : List ColumnType} {first width : ℕ} 
   split at hx
   · rename_i ty hty
     rw [require_ok] at hx
-    exact ⟨ty, hty, hx⟩
+    exact ⟨ty, by simpa using hty, hx⟩
   · cases hx
 
 /-- A face's columns as `fits` holds them: each bit on a `Bit` column, each limb of its word on a
@@ -335,7 +337,7 @@ theorem tails_zero {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offs
     (hgroups : ∀ r ∈ env.body.roots, (∀ m, r.kind = .entry → r.demand = .node m → False) →
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
-          ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView (t.virtualTrace P) (2 ^ nv) row) p = 0)
+          ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) row) p = 0)
     (hdem : demanded env lv entries = .ok ())
     (hbits : ∀ z ∈ env.body.tails, ∀ j, j < z.2 →
       t.virtualLayout[o.columns + (z.1 + j)]? = some .bit) :
@@ -365,12 +367,12 @@ theorem packed_vanish {env : Env} {o : Certificate.Offsets} {faces : Array Faces
     (hgroups : ∀ r ∈ env.body.roots, (∀ m, r.kind = .entry → r.demand = .node m → False) →
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
-          ∀ row, row < height → ∀ p ∈ w, eval (rowView VT height row) p = 0)
+          ∀ row, row < height → ∀ p ∈ w, eval (rowView ast VT height row) p = 0)
     {p : Certificate.Place} (hfind : env.body.faces.find? (·.index == p.index) = some p)
     {node : Graph.Node} (hnode : env.table.nodes[p.index - env.base.nodes]? = some node) :
     ∀ w, p.word = some w →
       (env.body.roots.any fun r => r.kind == .packed && r.demand == .node p.index) = true →
-      ∀ r, r < height → eval (rowView VT height r)
+      ∀ r, r < height → eval (rowView ast VT height r)
         (whole o w node.ty false +
           pack ((List.range p.count).map fun j => column o (p.first + j) false)) = 0 := by
   intro w hw hany r hr
@@ -401,7 +403,7 @@ theorem placed_some {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Off
     (hgroups : ∀ r ∈ env.body.roots, (∀ m, r.kind = .entry → r.demand = .node m → False) →
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
-          ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView (t.virtualTrace P) (2 ^ nv) row) p = 0)
+          ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) row) p = 0)
     (hdem : demanded env lv entries = .ok ()) {width : ℕ}
     (hfits : ∀ cs ∈ claims env.cx env.body,
       fits env.index t.virtualLayout o.columns width cs = .ok ())
@@ -415,7 +417,7 @@ theorem placed_some {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Off
     (hnode : env.table.nodes[p.index - env.base.nodes]? = some node) {R : ℕ}
     (hR : R < 2 ^ nv) :
     ∃ val : Graph.Value, val.scalar = node.ty ∧ Fits val ∧
-      Hold (rowView (t.virtualTrace P) (2 ^ nv) R) (placed o p node.ty false) val := by
+      Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) (placed o p node.ty false) val := by
   have hfind := find_index hinc hp
   obtain ⟨hbits, hword⟩ := face_layout hfits hp
   obtain ⟨h1, h2⟩ := hrange p hp

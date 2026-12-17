@@ -10,11 +10,11 @@ public import Heka.Check.Types
 # The checker
 
 The checker accepts an instance only where the program Π is the circuit the staged graph G
-demands under the certificate C's placement, and it believes none of C's claims. Every check of
-rows, roots, boundaries and buses reads one correspondence: which table of Π each table of G sits
-in, from which column, root and fixed column, and which record of C places each column and names
-each root's demand. A wrong correspondence would make those checks compare the wrong cells, which
-is why each part of it is held to Π and to G before anything reads it.
+demands under the certificate C's placement, and it believes none of C's claims. Every check
+of rows, roots, boundaries and buses reads one correspondence: which table of Π each table
+of G sits in, from which column, root and fixed column, and which record of C places each
+column and names each root's demand. A wrong correspondence would make those checks compare
+the wrong cells, which is why each part of it is held to Π and to G before anything reads it.
 
 The checks run in order and refuse at the first departure, naming it (`Refusal`):
 
@@ -83,12 +83,13 @@ The checks run in order and refuse at the first departure, naming it (`Refusal`)
   calls before it end, as C records them (`ranks`).
 - Every root holds what G demands of it (`Heka.Check.Roots`). Each group of roots C names is
   rebuilt from G and C's placement, a template per kind and per lowering, and its roots in Π must
-  equal it as polynomials in normal form, each up to a nonzero constant (`Heka.Check.Poly`).
+  equal it as polynomials in normal form over the cells and the nodes Π shares, each up to a
+  nonzero constant (`Heka.Check.Poly`), within bounds past which the checker refuses the program.
   Every group G's run needs must be among them, and every committed value's faces must be its
   value, which is what the lowerings' theorems assume of their operands.
 
-Pins are not held to rows: they only restrict, and no comparison with G's run reads a value off
-its live rows.
+Pins are not held to rows: they only restrict, and no
+comparison with G's run reads a value off its live rows.
 -/
 
 @[expose] public section
@@ -99,8 +100,8 @@ open Statement Hekate
 
 section Columns
 
-/-- What a placed column must be: a `Bit` column, a column at least as wide as a word, or a
-column of one type. -/
+/-- What a placed column must be: a `Bit` column, a column
+at least as wide as a word, or a column of one type. -/
 inductive Fit where
   | bit
   | atLeast (bits : ℕ)
@@ -156,9 +157,9 @@ def claims (cx : Context) (b : Certificate.Body) : List (List Claim) :=
     b.tails.map (fun t => bitClaims "tail" t.1 t.2) ++
     b.zeros.map (fun z => bitClaims "zero" z.1 z.2)
 
-/-- The virtual layout hekate's verifier holds a table to (`validate_virtual_columns`): each bit an
-entry expands and each control bit a `Bit` column, each column an entry passes through its
-storage, and the layout itself where the table has no expander. -/
+/-- The virtual layout hekate's verifier holds a table to (`validate_virtual_columns`):
+each bit an entry expands and each control bit a `Bit` column, each column an entry
+passes through its storage, and the layout itself where the table has no expander. -/
 def expandedLayout (t : Table) : List ColumnType :=
   match t.expander with
   | some x => x.entries.flatMap fun e =>
@@ -168,19 +169,20 @@ def expandedLayout (t : Table) : List ColumnType :=
     | .controlBits count => List.replicate count .bit
   | none => t.layout
 
-/-- Each claim's column inside the table's `width` columns and of the type its use needs, read
-off the virtual layout from the table's first column `first`. -/
+/-- Each claim's column inside the table's `width` columns and of the type its
+use needs, read off the virtual layout from the table's first column `first`. -/
 def fits (table : ℕ) (layout : List ColumnType) (first width : ℕ) (cs : List Claim) : Checked :=
+  let types := layout.toArray
   cs.forM fun c => do
     require (c.column < width) (.column table c.column s!"{c.record} past the table's columns")
-    match layout[first + c.column]? with
+    match types[first + c.column]? with
     | some ty =>
       require (c.fit.accepts ty) (.column table c.column s!"{c.record} on a {typeText ty} column")
     | none => throw (.column table c.column s!"{c.record} past the program's columns")
 
-/-- The columns from 0 below `width`, each claimed by exactly one record: where the claimed
-columns in order first depart from 0, 1, 2, the column there is claimed twice or the one expected
-is claimed by none. -/
+/-- The columns from 0 below `width`, each claimed by exactly one record:
+where the claimed columns in order first depart from 0, 1, 2, the column
+there is claimed twice or the one expected is claimed by none. -/
 def covers (table width : ℕ) (records : List (List Claim)) : Checked := do
   let columns := records.flatMap fun cs => (cs.map (·.column)).eraseDups
   let sorted := columns.mergeSort
@@ -208,18 +210,18 @@ where
     | [], _ => false
     | e :: es, v => if v < e.sources.length then e.reuse else go es (v - e.sources.length)
 
-/-- Whether a fixed column of G placed with whole column `word`, counted from the table's first
-column `first` of `t`, has its bits fixed too: where it has no word, or a word column of its own
-rather than a view of its bits or a control bit. -/
+/-- Whether a fixed column of G placed with whole column `word`, counted from
+the table's first column `first` of `t`, has its bits fixed too: where it has no
+word, or a word column of its own rather than a view of its bits or a control bit. -/
 def ownBits (t : Table) (first : ℕ) (word : Option ℕ) : Bool :=
   match word with
   | none => true
   | some w => !isView t (first + w) && t.virtualLayout[first + w]? != some .bit
 
-/-- The columns of a table the placement fixes, counted from the table's first column `first` of
-`t`: each selector's control bit; a fixed column of G's word and, where it has bits of its own
-(`ownBits`), its bits; the one-hot bits of a column not riding its clock; every clock bit and
-every zero. -/
+/-- The columns of a table the placement fixes, counted from the table's
+first column `first` of `t`: each selector's control bit; a fixed column of
+G's word and, where it has bits of its own (`ownBits`), its bits; the one-hot
+bits of a column not riding its clock; every clock bit and every zero. -/
 def fixedColumns (cx : Context) (t : Table) (first : ℕ) (b : Certificate.Body) : List ℕ :=
   let ofColumn (p : Certificate.Place) : List ℕ :=
     let ty := ((cx.columns[p.index]?).map (·.ty)).getD (.int 0)
@@ -247,8 +249,8 @@ def serves : Certificate.Kind → Certificate.Demand → Bool
   | .tail, .tail _ => true
   | _, _ => false
 
-/-- The selectors a gate reads, and whether its form fits a group of `kind`: a pin's names the
-rows its value lives on, every other group's the rows it holds on. -/
+/-- The selectors a gate reads, and whether its form fits a group of `kind`: a pin's
+names the rows its value lives on, every other group's the rows it holds on. -/
 def selectors (kind : Certificate.Kind) : Certificate.Gate → Option (List ℕ)
   | .always => if kind == .pin then none else some []
   | .never => if kind == .pin then some [] else none
@@ -314,11 +316,10 @@ end Records
 
 section Rows
 
-/-- The rows the gate of a group of roots must set in one block, the ones G's run needs the
-group's constraint on: a node's own row where its guard marks the iteration, the last row of
-each iteration before the exit that a path takes first, the opening row of each run, the row an
-asserted value is ready on where its effect runs, a call's row where it runs, and the row of a
-stream's element. -/
+/-- The rows the gate of a group of roots must set in one block, the ones G's run needs the group's
+constraint on: a node's own row where its guard marks the iteration, the last row of each iteration
+before the exit that a path takes first, the opening row of each run, the row an asserted value is
+ready on where its effect runs, a call's row where it runs, and the row of a stream's element. -/
 def needed (env : Env) (b : Certificate.Body) (r : Certificate.Roots) :
     Except Refusal (List ℕ) := do
   let base := env.base
@@ -409,12 +410,11 @@ def reads (env : Env) (live : Array (Array Bool)) (b : Certificate.Body) (column
       | none =>
         throw (refuse s!"node {env.base.nodes + k} reads fixed column {column} outside its loop")
 
-/-- Every fixed column of G that a table places holds, in every block, the value each node reads
-off it live (`reads`): its whole columns limb by limb; its bits, none or one per bit of its value,
-where they are its own (`ownBits`), and otherwise the views of its word's column; and its one-hot
-bits each 0 or 1, at most one of them set, the value of the one set or zero being it, the sum the
-roots read its word and bits off and the item a gather picks, each value's two limbs below
-2¹²⁸. -/
+/-- Every fixed column of G that a table places holds, in every block, the value each node reads off
+it live (`reads`): its whole columns limb by limb; its bits, none or one per bit of its value, where
+they are its own (`ownBits`), and otherwise the views of its word's column; and its one-hot bits
+each 0 or 1, at most one of them set, the value of the one set or zero being it, the sum the roots
+read its word and bits off and the item a gather picks, each value's two limbs below 2¹²⁸. -/
 def values (env : Env) (live : Array (Array Bool)) (t : Table) (o : Certificate.Offsets)
     (h : Certificate.Height) (n : ℕ) (b : Certificate.Body) : Checked := do
   let refuse := Refusal.record env.index
@@ -462,9 +462,9 @@ def values (env : Env) (live : Array (Array Bool)) (t : Table) (o : Certificate.
         require (on.all (· ≤ 1) && (on.filter (· == 1)).length ≤ 1 && sum == v)
           (refuse s!"the one-hot bits of fixed column {hot.column} leave its value off row {row}")
 
-/-- The copy gate of node `k` of the table, counted from its first, set on every row from `own` up
-to the one before `read`, in every block: the copy roots carry the node's value from its own row
-to the row it is read on. -/
+/-- The copy gate of node `k` of the table, counted from its first, set on
+every row from `own` up to the one before `read`, in every block: the copy
+roots carry the node's value from its own row to the row it is read on. -/
 def carried (env : Env) (t : Table) (o : Certificate.Offsets) (h : Certificate.Height) (n : ℕ)
     (b : Certificate.Body) (gate : Option Certificate.Gate) (k own read : ℕ) : Checked := do
   let refuse := Refusal.record env.index
@@ -543,11 +543,11 @@ def inBlock (env : Env) (lv : Liveness) (h : Certificate.Height) : Checked := do
     require (row < h.block)
       (refuse s!"node {env.base.nodes + k} is read on row {row}, past its block of {h.block}")
 
-/-- Every gated group of roots of the table holds on every row G's run needs it on (`needed`): the
-control bit of each selector its gate reads set there, as the program fixes it, in every block of
-the table's height. A transition reads the next row, and every row it is needed on has its next
-row in the same block: on a block's last row the next row would be another block's, or on the
-table's last row row 0 at one height and a padding row at a taller one. -/
+/-- Every gated group of roots of the table holds on every row G's run needs it on (`needed`):
+the control bit of each selector its gate reads set there, as the program fixes it, in every
+block of the table's height. A transition reads the next row, and every row it is needed
+on has its next row in the same block: on a block's last row the next row would be another
+block's, or on the table's last row row 0 at one height and a padding row at a taller one. -/
 def gated (env : Env) (t : Table) (o : Certificate.Offsets) (h : Certificate.Height) (n : ℕ)
     (b : Certificate.Body) : Checked := do
   let refuse := Refusal.record env.index
@@ -579,8 +579,8 @@ end Rows
 
 section Boundaries
 
-/-- The part of `v` limb `k` of a value of type `ty` holds: its low or high half for a `gf256`,
-all of it otherwise. -/
+/-- The part of `v` limb `k` of a value of type `ty` holds:
+its low or high half for a `gf256`, all of it otherwise. -/
 def limbOf (ty : Graph.Scalar) (v k : ℕ) : ℕ :=
   if limbs ty == 2 then (if k == 0 then v % 2 ^ 128 else v / 2 ^ 128) else v
 
@@ -588,8 +588,8 @@ def limbOf (ty : Graph.Scalar) (v k : ℕ) : ℕ :=
 def faceOf (env : Env) (b : Certificate.Body) (k : ℕ) : Option Certificate.Place :=
   b.faces.find? (·.index == env.base.nodes + k)
 
-/-- The columns that hold node `k`'s value whole, one per limb: its whole columns, or its one bit
-column where it is a bit kept in bits, as hkc's `whole` reads a placement. -/
+/-- The columns that hold node `k`'s value whole, one per limb: its whole columns, or
+its one bit column where it is a bit kept in bits, as hkc's `whole` reads a placement. -/
 def wholeColumns (env : Env) (b : Certificate.Body) (k : ℕ) : Option (List ℕ) := do
   let p ← faceOf env b k
   let node ← env.table.nodes[k]?
@@ -597,8 +597,8 @@ def wholeColumns (env : Env) (b : Certificate.Body) (k : ℕ) : Option (List ℕ
   | some w => pure ((List.range (limbs node.ty)).map (w + ·))
   | none => if p.count == 1 then pure [p.first] else none
 
-/-- The tape slots a reader of type `ty` at `slot` takes: a `gf256` both its halves take, as G's
-run lays its inputs out (`layout`). -/
+/-- The tape slots a reader of type `ty` at `slot` takes: a `gf256`
+both its halves take, as G's run lays its inputs out (`layout`). -/
 def tapeSlots (ty : Graph.Scalar) (slot : ℕ) : List ℕ :=
   match ty with
   | .field .gf256 => [slot, slot + 1]
@@ -1166,12 +1166,12 @@ def seated (g : Graph) (c : Certificate) (p : ℕ) : List Seated :=
     | _ => none
   all.mergeSort fun a b => a.offsets.columns ≤ b.offsets.columns
 
-/-- A table of G C seats in table `p` of Π, from its offsets to `next`, the next seat's or the
-table's end: its offsets in order, its records its own, every column it claims of the type its use
-needs and covered once, its roots and fixed columns the program's from its offsets, its height a
-power of two its blocks fit, the table evaluated in order, its fixed values, copies, gated rows,
+/-- A table of G C seats in table `p` of Π, from its offsets to `next`, the next seat's or
+the table's end: its offsets in order, its records its own, every column it claims of the type its
+use needs and covered once, its roots and fixed columns the program's from its offsets, its height
+a power of two its blocks fit, the table evaluated in order, its fixed values, copies, gated rows,
 boundaries, endpoints and roots held. Gives each call of the table with the times it runs. -/
-def checkSeat (cx : Context) (declared p : ℕ) (t : Table) (polys : Array (Option Poly))
+def checkSeat (cx : Context) (declared p : ℕ) (t : Table) (ar : Arena)
     (s : Seated) (next : Certificate.Offsets) : Except Refusal (List (ℕ × ℕ)) := do
   let o := s.offsets
   require (o.columns ≤ next.columns && o.boundaries ≤ next.boundaries &&
@@ -1218,7 +1218,7 @@ def checkSeat (cx : Context) (declared p : ℕ) (t : Table) (polys : Array (Opti
   let opens ← pairOpened env
   boundaries env lv t o next declared s.body opens
   let calls ← buses env t o next n h s.body opens
-  roots env lv t o polys
+  roots env lv t o ar
   pure calls
 
 /-- Table `p` of Π holds the tables C seats there, each from its offsets, tiling its columns,
@@ -1240,7 +1240,7 @@ def program (cx : Context) (c : Certificate) (declared p : ℕ) (t : Table) :
     (seats.drop 1).map (·.offsets) ++
       [⟨t.virtualLayout.length, t.ast.roots.length, t.fixed.length, t.boundaries.length,
         t.buses.length⟩]
-  let polys := arena t.ast rootCap
+  let ar := Arena.of t.ast rootCap tableBudget symbolTerms
   let admitted (v : ℕ) : Bool :=
     decide (FixedColumn.ValidAll t.fixed t.virtualLayout v) && t.boundaries.all (·.row < 2 ^ v)
   for s in seats do
@@ -1252,7 +1252,7 @@ def program (cx : Context) (c : Certificate) (declared p : ℕ) (t : Table) :
     | none => pure ()
   let mut runs := []
   for (s, next) in seats.zip ends do
-    let calls ← checkSeat cx declared p t polys s next
+    let calls ← checkSeat cx declared p t ar s next
     runs := runs ++ calls.map fun (i, times) => (s.index, i, times)
   pure runs
 

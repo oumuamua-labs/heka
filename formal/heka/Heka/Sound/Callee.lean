@@ -41,8 +41,8 @@ gives. -/
 theorem program_runs {cx : Context} {c : Certificate} {declared p : ℕ} {t : Table}
     {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t = .ok runs) {i : ℕ}
     (hi : i < (seated cx.graph c p).length) {calls : List (ℕ × ℕ)}
-    (hc : checkSeat cx declared p t (arena t.ast rootCap) (seated cx.graph c p)[i]
-      (seatEnd cx c p t i) = .ok calls) :
+    (hc : checkSeat cx declared p t (Arena.of t.ast rootCap tableBudget symbolTerms)
+      (seated cx.graph c p)[i] (seatEnd cx c p t i) = .ok calls) :
     ∀ x ∈ calls, ((seated cx.graph c p)[i].index, x.1, x.2) ∈ runs := by
   intro x hx
   unfold program at h

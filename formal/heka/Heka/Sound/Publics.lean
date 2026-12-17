@@ -366,7 +366,7 @@ theorem Held.whole_limbs {H : Held} (hf : H.Facts) {k : ℕ} {columns : List ℕ
       have hp : p ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
       have hpidx : p.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
       rw [hnode, Option.map_some, Option.getD_some] at hs
-      rw [faces_committed hf.pass hf.facesOk hk hp hpidx hfo] at hold
+      rw [faces_committed hf.pass hf.facesOk hk hp hpidx hfo, Held.view_through] at hold
       have hcx : H.env.cx.nodes[p.index]? = some H.env.table.nodes[k] := by
         have := context_nodes hf.tableAt hk
         rw [← hf.context, ← hf.baseOf] at this

@@ -235,6 +235,7 @@ theorem Held.committed_value {H : Held} (hf : H.Facts) {k : ℕ} {p : Certificat
   have hp : p ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
   have hpidx : p.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
   rw [faces_committed hf.pass hf.facesOk hk hp hpidx hfo]
+  simp only [Held.view_through]
   exact hf.placedSome p hp _
     (by rw [hpidx, Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk]) R hR
 

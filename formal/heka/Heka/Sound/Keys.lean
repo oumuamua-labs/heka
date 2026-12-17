@@ -282,7 +282,7 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       · obtain ⟨pf, hfo, hcs⟩ := keyColumns_face hk (fun c hc => hcol ⟨c, hc⟩) hkc
         have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
         have hpidx : pf.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
-        rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo] at hhold
+        rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo, rowView_through] at hhold
         rw [hnty] at hhold hcs
         exact hold_keyed hhold hvty hfit hcs
   | const cc =>
@@ -324,7 +324,7 @@ theorem own_keyed_hold {H : Held} (hf : H.Facts) {k : ℕ} (hk : k < H.env.table
   obtain ⟨pf, hfo, hcs⟩ := keyColumns_face hk hcol hkc
   have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
   have hpidx : pf.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
-  rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo]
+  rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo, Held.view_through]
   have hnodep : H.env.table.nodes[pf.index - H.env.base.nodes]? = some H.env.table.nodes[k] := by
     rw [hpidx, Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk]
   obtain ⟨u, hus, hfu, hhu⟩ := hf.placedSome pf hpmem _ hnodep R hR
@@ -582,7 +582,7 @@ theorem tapeHeld_args {H : Held} (hf : H.Facts) (h0 : H.env.index ≠ 0)
     rw [hcomp, hu] at hwhole
     have huv := face_inj (hus.trans (typed_scalar htyped).symm) hfu hfit hwhole
     subst huv
-    rw [hfaces]
+    rw [hfaces, Held.view_through]
     exact hhu
   · obtain ⟨hs, hsa⟩ : ∃ hs : s < H.env.table.nodes.length,
         Graph.Arg.node a ∈ H.env.table.nodes[s].args := by
