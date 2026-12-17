@@ -13,6 +13,7 @@
 570c0120d28489eadfd9c89eedc5b9a784b358deb949fdb1345d72db22e99376 heka_rt::kernel::Index
 650bd0d8d40b6a6d64a4c58e497d6bf046e22b3269c33c0ae2d3c3daa37ff3e0 hkc::eval::prim::Site::check
 7437e04b4cfb2a2549570735f4f8f90d44f5e093056a91c826b44aece4e7b097 hkc::eval::stage::text
+7edd8f8f8e1a0a4bae3784f8fa7393a8d63b2e2e1d7a712208e81aba832d56b8 hkc::eval::assembly::certificate
 8bf79d505b460bd15e9f933f6214e95239aa1ac31b58622fc31182bda89a16dc hkc::eval::prim::chain
 8d8140cf17a8c59ce87290691012ffb4a79606df221ece157c2e87577ed097f1 hkc::eval::prim::Site::give
 a2ac9b79b6ac6dea0d8af0622be3aa5f35665a15ef7ab35f6c3524c498acbccf hkc::eval::stage::Constant::coordinates
@@ -33,7 +34,6 @@ ddf6d93fd10d8d7914703ac67de30877f597870a3ae86d296845ecf17df8d6db heka_rt::shape:
 e13c85de0f6b17e0cf587e49f31445db2f9bca28330d536350eaf04ee74517b7 heka_rt::kernel::Gate
 e65a2990d73468408f68fec76caca0e6b3284a54a4894f271620e51cdb2dd265 hkc::eval::prim::Site::give_bit
 e7543be4040d9a77ce3f0c79010f404580c49faed2e5f4a03422071cbf8bba21 hkc::eval::term::Op
-ee35c2e94b53a1779e4b48baa048f98cbb8e07ab197c99015e3f171c221b4e07 hkc::eval::assembly::certificate
 eeb7f7b712834b294b23f1c3ce77aa29cee36fe0aa5433f71583ded4ae8837ae hkc::eval::prim
 efcf9688d546deb7308ba614245bf5b1dd7856b6365093251b0592e616895216 hkc::eval::prim::inverse
 f4a058b07ed51b4dd286a362af18d3ff3789fdecf8339584bde5456340a01d5f hkc::eval::prim::linear
