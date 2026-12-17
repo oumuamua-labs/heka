@@ -19,6 +19,12 @@ data already lives.
 > experiments and your own projects are free under AGPL-3.0. A closed product, or one under MIT or Apache-2.0 takes a
 > commercial license.
 
+## ⚠️ Security Warning
+
+This workspace has not been independently audited and may contain bugs and security flaws.
+
+USE AT YOUR OWN RISK!
+
 ## License
 
 Licensed under either of Apache License, Version 2.0 [LICENSE-APACHE](LICENSE-APACHE) or MIT license
