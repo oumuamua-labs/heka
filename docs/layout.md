@@ -12,8 +12,9 @@ decides, the metadata that overrides it and how `hkc report` shows the result.
 
 A witness value commits when the prover supplies it, as an input, a loop state, a hint, a call's
 result or a `commit`, and when `publish`, a bus or another row reads it. A value whose expression
-would push a constraint past degree 3 or `:terms-per-cell` terms commits too, and operations such as
-sums and divisions commit cells of their own.
+would push a constraint past degree 3 commits too, as does a nonlinear value that two or more
+expressions read, once its cell saves them more than `:terms-per-cell` terms. A linear value takes no
+cell for its length. Operations such as sums and divisions commit cells of their own.
 
 A committed value has two faces, its word and its bits, and its column offers the faces its readers
 take. A word read only whole takes one column of its width, a word read only through its bits takes
@@ -142,8 +143,8 @@ guide.layout/fib: 6 rows of 16, 21 bytes per row
 `^{:budget {:bytes-per-row n :terms-per-cell n}}` on a `defcircuit`, `^:table` or `^:mount`
 
 `:budget` bounds a definition's table. `:bytes-per-row` refuses a table wider than `n` bytes, and
-`:terms-per-cell` sets how many terms a shared expression may hold before it takes a cell of its
-own, 28 when left out.
+`:terms-per-cell` sets how many terms a nonlinear value's cell must save its readers before the
+value commits, 28 when left out. A linear value never commits for its terms.
 
 ```clojure
 (defcircuit ^{:budget {:bytes-per-row 64}} bounded [^:secret ^u32 x]
