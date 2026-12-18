@@ -175,11 +175,21 @@ impl Page {
             };
 
             let statics = self.values(line, instance.get("statics"));
-            let vectors = instance.get("vectors").and_then(toml::Value::as_array);
 
-            for vector in vectors.into_iter().flatten() {
+            for vector in self.vectors(line, instance, "accepted") {
                 let inputs = self.values(line, Some(vector));
                 self.prove(&item, circuit, &statics, &inputs);
+            }
+
+            for vector in self.vectors(line, instance, "refused") {
+                let inputs = self.values(line, Some(vector));
+                match self.interp.run(circuit, &statics, &inputs) {
+                    Err(RunError::Assertion { .. }) => {}
+                    Err(RunError::Error(diagnostic)) => {
+                        self.fail(line, diagnostic.display(&self.sources))
+                    }
+                    Ok(_) => self.fail(line, "evaluator accepts a vector the page refuses"),
+                }
             }
         }
     }
@@ -281,6 +291,17 @@ impl Page {
                 item.line,
                 format!("is refused with\n{}", message.join("\n")),
             );
+        }
+    }
+
+    fn vectors<'t>(&self, line: usize, instance: &'t toml::Value, key: &str) -> &'t [toml::Value] {
+        match instance.get(key) {
+            None => &[],
+            Some(toml::Value::Array(vectors)) => vectors,
+            Some(_) => self.fail(
+                line,
+                format!("an instance lists its `{key}` vectors inline"),
+            ),
         }
     }
 

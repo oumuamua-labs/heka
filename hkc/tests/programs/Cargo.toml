@@ -63,7 +63,7 @@ circuit = "app.sponge/native"
 name = "claim"
 circuit = "app.claim/claim"
 statics = ["2"]
-vectors = [[
+accepted = [[
     "{:id 1 :balance 100 :salt [3 4]}",
     "{:bits [0 1] :sibs [[1 2 3 4 5 6 7 8] [8 7 6 5 4 3 2 1]]}",
     "(ns claim.root (:require [app.claim :as claim] [lib.merkle :as merkle])) (merkle/root (claim/leaf {:id 1 :balance 100 :salt [3 4]}) (as (merkle/Path 2) {:bits [0 1] :sibs [[1 2 3 4 5 6 7 8] [8 7 6 5 4 3 2 1]]}))",
@@ -87,17 +87,17 @@ circuit = "app.field/squares"
 [[package.metadata.heka.instance]]
 name = "divide"
 circuit = "app.divide/divide"
-vectors = [["100", "7", "(as gf64 9)"], ["100", "0", "(as gf64 0)"]]
+accepted = [["100", "7", "(as gf64 9)"], ["100", "0", "(as gf64 0)"]]
 
 [[package.metadata.heka.instance]]
 name = "encoded"
 circuit = "app.itype/encoded"
-vectors = [["{:op 19 :rd 1 :funct3 0 :rs1 2 :imm 5}", "5308563"]]
+accepted = [["{:op 19 :rd 1 :funct3 0 :rs1 2 :imm 5}", "5308563"]]
 
 [[package.metadata.heka.instance]]
 name = "checked"
 circuit = "app.itype/checked"
-vectors = [["5308563", "{:op 19 :rd 1 :funct3 0 :rs1 2 :imm 5}"]]
+accepted = [["5308563", "{:op 19 :rd 1 :funct3 0 :rs1 2 :imm 5}"]]
 
 [[package.metadata.heka.instance]]
 name = "chain"

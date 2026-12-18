@@ -836,6 +836,26 @@ fn discover_refuses_bad_instances() {
              the package",
         ),
         (
+            "name = \"fib\"\ncircuit = \"a/b\"\naccepted = { file = \"/vectors/fib.hkd\" }",
+            "package `bad`: instance `fib`: vector file /vectors/fib.hkd names no `.hkd` file \
+             inside the package",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\nrefused = { file = \"vectors/../../fib.hkd\" }",
+            "package `bad`: instance `fib`: vector file vectors/../../fib.hkd names no `.hkd` \
+             file inside the package",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\naccepted = { file = \"vectors/fib.hk\" }",
+            "package `bad`: instance `fib`: vector file vectors/fib.hk names no `.hkd` file \
+             inside the package",
+        ),
+        (
+            "name = \"fib\"\ncircuit = \"a/b\"\nrefused = { file = \"fib.hkd\", blake3 = \"00\" }",
+            "package `bad`: `[package.metadata.heka]`: expected vectors of Heka source or \
+             `{ file = \"<path>.hkd\" }` with no other key",
+        ),
+        (
             "name = \"fib\"\ncircuit = \"a/b\"\nstatics = [{ file = \"fib.hkd\", blake3 = \"00\" }]",
             "package `bad`: `[package.metadata.heka]`: expected Heka source or \
              `{ file = \"<path>.hkd\" }` with no other key",

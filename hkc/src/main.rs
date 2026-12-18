@@ -131,6 +131,26 @@ enum Command {
         #[arg(long, default_value = "Cargo.toml")]
         manifest_path: PathBuf,
     },
+
+    /// Evaluates an expression in a namespace of the package, or runs
+    /// listed vectors through the evaluator alone, compiling nothing.
+    Eval {
+        /// Instance whose vectors run, every listed one when none is named.
+        #[arg(long, value_name = "NAME", conflicts_with = "namespace")]
+        instance: Vec<String>,
+
+        /// Cargo manifest of package whose namespaces and instances are read.
+        #[arg(long, default_value = "Cargo.toml")]
+        manifest_path: PathBuf,
+
+        /// Namespace of the package the expression is evaluated in.
+        #[arg(requires = "expression")]
+        namespace: Option<String>,
+
+        /// Heka forms, the last one's value printed as Heka data.
+        #[arg(allow_hyphen_values = true)]
+        expression: Option<String>,
+    },
 }
 
 /// The compiler pass `ir` prints.
@@ -191,6 +211,17 @@ fn main() -> ExitCode {
             },
             &manifest_path,
         ),
+        Command::Eval {
+            instance,
+            manifest_path,
+            namespace,
+            expression,
+        } => match (namespace, expression) {
+            (Some(namespace), Some(expression)) => {
+                print(eval_text(&manifest_path, &namespace, &expression))
+            }
+            _ => evaluate(&instance, &manifest_path),
+        },
     }
 }
 
@@ -573,6 +604,69 @@ fn test(options: &Options, manifest: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn evaluate(names: &[String], manifest: &Path) -> ExitCode {
+    let evaluated = Project::discover(manifest)
+        .map_err(|diagnostic| diagnostic.display(&SourceMap::default()).to_string())
+        .and_then(|project| test::evaluate(&project, names));
+
+    let evaluated = match evaluated {
+        Ok(evaluated) => evaluated,
+        Err(message) => {
+            eprint!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(error) = io::stdout().lock().write_all(evaluated.report.as_bytes()) {
+        eprintln!("error: cannot write to stdout: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    for failure in &evaluated.failures {
+        eprint!("{failure}");
+    }
+
+    match evaluated.departures {
+        0 if evaluated.failures.is_empty() => ExitCode::SUCCESS,
+        0 => ExitCode::FAILURE,
+        1 => {
+            eprintln!("error: 1 listed vector departs from its listing");
+            ExitCode::FAILURE
+        }
+        count => {
+            eprintln!("error: {count} listed vectors depart from their listings");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn eval_text(manifest: &Path, namespace: &str, expression: &str) -> Result<String, String> {
+    let mut sources = SourceMap::default();
+
+    let shown =
+        |diagnostic: Diagnostic, sources: &SourceMap| diagnostic.display(sources).to_string();
+
+    let project = Project::discover(manifest).map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    let mut interp =
+        Interpreter::new(Limits::default()).map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    project
+        .load_namespace(&mut interp, &mut sources, namespace)
+        .map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    let file = sources
+        .load("expression", expression.as_bytes().to_vec())
+        .map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    let printed = interp
+        .evaluate_in(&sources, file, namespace)
+        .and_then(|value| interp.print(&value))
+        .map_err(|diagnostic| shown(diagnostic, &sources))?;
+
+    Ok(format!("{printed}\n"))
 }
 
 fn report_text(manifest: &Path) -> Result<String, String> {

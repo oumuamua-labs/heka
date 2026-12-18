@@ -63,6 +63,37 @@ impl fmt::Display for Static {
     }
 }
 
+/// Vectors an instance lists under one key of its manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "expected vectors of Heka source or `{ file = \"<path>.hkd\" }` with no other key"
+)]
+pub enum Listed {
+    /// Per vector, one Heka source per non-static parameter.
+    Sources(Vec<Vec<String>>),
+
+    /// Package-relative `.hkd` file that evaluates to a vector of vectors.
+    File { file: String },
+}
+
+impl Default for Listed {
+    fn default() -> Self {
+        Self::Sources(Vec::new())
+    }
+}
+
+/// One vector of a circuit's inputs, as evaluated.
+#[derive(Debug)]
+pub struct Vector {
+    /// Names the vector in messages, by its quoted sources or its file and index.
+    pub data: String,
+
+    /// Values of its inputs, in parameter order.
+    pub inputs: Vec<Value>,
+}
+
 /// Static argument as evaluated, beside the path of its file
 /// and the blake3 digest of the bytes it was evaluated from.
 #[derive(Debug)]
@@ -297,7 +328,7 @@ impl Project {
                     (sources.load(&name, text.as_bytes().to_vec())?, None)
                 }
                 Static::File { file } => {
-                    let (id, digest) = self.load_static(sources, file)?;
+                    let (id, digest) = self.load_hkd(sources, file, "static file")?;
 
                     (id, Some((file.clone(), digest)))
                 }
@@ -312,41 +343,107 @@ impl Project {
         Ok(loaded)
     }
 
-    fn load_static(
+    /// Evaluates the vectors an instance lists under `key`, each source
+    /// and file after the namespaces it requires, as `load` loads an entry.
+    pub fn load_vectors(
+        &self,
+        interp: &mut Interpreter,
+        sources: &mut SourceMap,
+        listed: &Listed,
+        key: &str,
+    ) -> Result<Vec<Vector>, Diagnostic> {
+        let file = match listed {
+            Listed::Sources(vectors) => {
+                let mut loaded = Vec::with_capacity(vectors.len());
+                for (at, vector) in vectors.iter().enumerate() {
+                    let mut inputs = Vec::with_capacity(vector.len());
+                    for (index, text) in vector.iter().enumerate() {
+                        let name = format!("{key} vector {at}, input {index}");
+                        let file = sources.load(&name, text.as_bytes().to_vec())?;
+
+                        self.own_namespace(sources, file)?;
+
+                        inputs.push(self.load(interp, sources, file)?);
+                    }
+
+                    let quoted: Vec<String> = vector
+                        .iter()
+                        .map(|text| crate::emit::quoted(text))
+                        .collect();
+
+                    loaded.push(Vector {
+                        data: format!("[{}]", quoted.join(", ")),
+                        inputs,
+                    });
+                }
+
+                return Ok(loaded);
+            }
+            Listed::File { file } => file,
+        };
+
+        let (id, _) = self.load_hkd(sources, file, "vector file")?;
+
+        self.own_namespace(sources, id)?;
+
+        let value = self.load(interp, sources, id)?;
+
+        let fail = |message: String| Diagnostic::error(None, message);
+
+        let Some(vectors) = value.items() else {
+            return Err(fail(format!(
+                "vector file {file} evaluates to no vector of vectors"
+            )));
+        };
+
+        vectors
+            .iter()
+            .enumerate()
+            .map(|(at, vector)| match vector.items() {
+                Some(inputs) => Ok(Vector {
+                    data: format!("{file}, vector {at}"),
+                    inputs: inputs.to_vec(),
+                }),
+                None => Err(fail(format!(
+                    "vector {at} of vector file {file} is no vector of inputs"
+                ))),
+            })
+            .collect()
+    }
+
+    fn load_hkd(
         &self,
         sources: &mut SourceMap,
         file: &str,
+        noun: &str,
     ) -> Result<(FileId, blake3::Hash), Diagnostic> {
         let fail = |message: String| Diagnostic::error(None, message);
 
         let Some(target) = &self.target else {
-            return Err(fail(format!(
-                "static file {file} names no file of a package"
-            )));
+            return Err(fail(format!("{noun} {file} names no file of a package")));
         };
 
         if !inside(Path::new(file)) {
             return Err(fail(format!(
-                "static file {file} names no file inside the package"
+                "{noun} {file} names no file inside the package"
             )));
         }
 
-        let unreadable =
-            |error: io::Error| fail(format!("cannot read static file {file}: {error}"));
+        let unreadable = |error: io::Error| fail(format!("cannot read {noun} {file}: {error}"));
 
         let dir = fs::canonicalize(&target.dir).map_err(unreadable)?;
         let path = fs::canonicalize(target.dir.join(file)).map_err(unreadable)?;
 
         if !path.starts_with(&dir) {
             return Err(fail(format!(
-                "static file {file} leaves the package at {}",
+                "{noun} {file} leaves the package at {}",
                 target.dir.display()
             )));
         }
 
         if path.extension().is_none_or(|ext| ext != "hkd") {
             return Err(fail(format!(
-                "static file {file} resolves to {}, which is no `.hkd` file",
+                "{noun} {file} resolves to {}, which is no `.hkd` file",
                 path.display()
             )));
         }
@@ -355,6 +452,41 @@ impl Project {
         let digest = blake3::hash(&text);
 
         Ok((sources.load_module(&dir, file, text)?, digest))
+    }
+
+    /// Refuses a vector that opens the prelude's or a module's namespace,
+    /// where its defs would change the code the evaluator runs.
+    fn own_namespace(&self, sources: &SourceMap, file: FileId) -> Result<(), Diagnostic> {
+        let mut forest = Forest::default();
+
+        let declared = match read_first(&mut forest, sources, file)? {
+            Some(first) => header(&forest, first)?,
+            None => None,
+        };
+
+        let Some(declared) = declared else {
+            return Ok(());
+        };
+
+        let name = forest.name(declared.name);
+        let relative = module_path(name);
+
+        let owner = self
+            .roots
+            .iter()
+            .position(|root| root.join(&relative).is_file())
+            .map(|root| self.owners[root]);
+
+        let held = match (name == CORE, owner) {
+            (true, _) => String::from("Heka's prelude"),
+            (false, Some(owner)) => format!("module of {}", self.who(owner)),
+            (false, None) => return Ok(()),
+        };
+
+        Err(Diagnostic::error(
+            Some(declared.name_span),
+            format!("vector opens a namespace of its own, and `{name}` is {held}"),
+        ))
     }
 
     fn order(
@@ -546,10 +678,13 @@ pub struct Instance {
     #[serde(default)]
     pub statics: Vec<Static>,
 
-    /// Inputs `hkc test` runs beside those it draws, per vector one
-    /// Heka source per non-static parameter, in parameter order.
+    /// Vectors the evaluator must accept.
     #[serde(default)]
-    pub vectors: Vec<Vec<String>>,
+    pub accepted: Listed,
+
+    /// Vectors the evaluator must refuse.
+    #[serde(default)]
+    pub refused: Listed,
 }
 
 /// Package `hkc build` writes into, the directory its
@@ -952,16 +1087,24 @@ fn target(package: &Package, target_directory: &Path) -> Result<Target, Diagnost
             )));
         }
 
-        for entry in &instance.statics {
-            let Static::File { file } = entry else {
-                continue;
-            };
+        let statics = instance.statics.iter().filter_map(|entry| match entry {
+            Static::File { file } => Some(("static file", file)),
+            Static::Source(_) => None,
+        });
 
+        let listed = [&instance.accepted, &instance.refused]
+            .into_iter()
+            .filter_map(|listed| match listed {
+                Listed::File { file } => Some(("vector file", file)),
+                Listed::Sources(_) => None,
+            });
+
+        for (noun, file) in statics.chain(listed) {
             let path = Path::new(file);
 
             if !inside(path) || path.extension().is_none_or(|ext| ext != "hkd") {
                 return Err(fail(format!(
-                    "instance `{}`: static file {file} names no `.hkd` file inside the package",
+                    "instance `{}`: {noun} {file} names no `.hkd` file inside the package",
                     instance.name
                 )));
             }

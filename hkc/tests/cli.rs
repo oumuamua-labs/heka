@@ -78,6 +78,22 @@ const SEVENS: &str = "[package]\nname = \"seven\"\nversion = \"0.1.0\"\nedition 
                       [[package.metadata.heka.instance]]\nname = \"seven\"\n\
                       circuit = \"app.seven/seven\"\n\n[workspace]\n";
 
+const CALC: &str = "(ns app.calc (:require [app.words :as w]))\n\
+                    (def ^:private base 40)\n\
+                    (defn plus [x] (+ base x))\n";
+
+const WORDS: &str = "(ns app.words)\n(def two 2)\n";
+
+const PAY: &str = "(ns app.pay)\n(defcircuit pay [^:secret ^u32 x] (assert= x 7))\n";
+
+const KEYS: &str = "(ns app.keys (:require [app.pay :as p]))\n(def x 7)\n";
+
+const PAYS: &str = "[package]\nname = \"pay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                    [[package.metadata.heka.instance]]\nname = \"pay\"\n\
+                    circuit = \"app.pay/pay\"\n\
+                    accepted = [[\"(ns v (:require [app.keys :as k])) k/x\"], \
+                    [\"(ns v (:require [app.keys :as k])) (inc 6)\"]]\n\n[workspace]\n";
+
 const BLAKE2B: &str = include_str!("sizes/blake2b.hk");
 const BLAKE3: &str = include_str!("sizes/blake3.hk");
 
@@ -148,6 +164,21 @@ fn fib_project(manifest: &str) -> TempDir {
     lock(&dir);
 
     dir
+}
+
+fn locked_project(files: &[(&str, &str)]) -> TempDir {
+    let dir = project(files);
+    lock(&dir);
+
+    dir
+}
+
+fn sevens(listed: &str) -> String {
+    SEVENS.replacen(
+        "circuit = \"app.seven/seven\"\n",
+        &format!("circuit = \"app.seven/seven\"\n{listed}"),
+        1,
+    )
 }
 
 fn file_project(ten: &str) -> TempDir {
@@ -1312,8 +1343,7 @@ fn test_needs_accepted_vector() {
     assert!(
         stderr(&output).ends_with(
             "error: the evaluator refuses every vector, and none proves; \
-             give the instance `vectors` it accepts\n\
-             note: in instance `seven`\n"
+             list one it accepts under `accepted`\nnote: in instance `seven`\n"
         ),
         "{}",
         stderr(&output)
@@ -1322,12 +1352,7 @@ fn test_needs_accepted_vector() {
 
 #[test]
 fn test_refuses_long_vector() {
-    let manifest = SEVENS.replacen(
-        "circuit = \"app.seven/seven\"\n",
-        "circuit = \"app.seven/seven\"\nvectors = [[\"7\", \"8\"]]\n",
-        1,
-    );
-
+    let manifest = sevens("accepted = [[\"7\", \"8\"]]\n");
     let dir = harnessed(&manifest, &[("src/lib.rs", ""), ("hk/app/seven.hk", SEVEN)]);
     let output = hkc(&dir, &["test"]);
 
@@ -1346,12 +1371,7 @@ fn test_refuses_long_vector() {
 
 #[test]
 fn harness_checks_refused_vectors() {
-    let manifest = SEVENS.replacen(
-        "circuit = \"app.seven/seven\"\n",
-        "circuit = \"app.seven/seven\"\nvectors = [[\"7\"]]\n",
-        1,
-    );
-
+    let manifest = sevens("accepted = [[\"7\"]]\n");
     let dir = harnessed(&manifest, &[("src/lib.rs", ""), ("hk/app/seven.hk", SEVEN)]);
     let text = printed(&dir);
 
@@ -1397,7 +1417,7 @@ fn harness_pins_lock_id() {
 fn harness_binds_statics_in_order() {
     let manifest = "[package]\nname = \"shift\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
                     [[package.metadata.heka.instance]]\nname = \"shift\"\n\
-                    circuit = \"app.shift/c\"\nstatics = [\"3\"]\nvectors = [[\"5\"]]\n\n\
+                    circuit = \"app.shift/c\"\nstatics = [\"3\"]\naccepted = [[\"5\"]]\n\n\
                     [workspace]\n";
     let shift =
         "(ns app.shift)\n\n(defcircuit c [^:secret ^u32 x ^:static k]\n  (publish (-% x k)))\n";
@@ -1592,12 +1612,13 @@ fn missing_file_static_names_instance() {
 #[test]
 fn build_pins_runtime() {
     let pinned = format!("={}", heka_rt::VERSION);
+    let caret = heka_rt::VERSION.rsplit_once('.').unwrap().0;
     let line = format!("heka-rt = {{ version = \"{pinned}\", path = \"stubs/heka-rt\" }}");
 
     for (declared, refusal) in [
         (
-            String::from("heka-rt = { version = \"0.1\", path = \"stubs/heka-rt\" }"),
-            format!("depends on heka-rt ^0.1, and hkc builds against heka-rt {pinned}\n"),
+            format!("heka-rt = {{ version = \"{caret}\", path = \"stubs/heka-rt\" }}"),
+            format!("depends on heka-rt ^{caret}, and hkc builds against heka-rt {pinned}\n"),
         ),
         (
             String::new(),
@@ -1621,17 +1642,18 @@ fn build_pins_runtime() {
 #[test]
 fn build_pins_std() {
     let pinned = format!("={}", heka_std::VERSION);
+    let caret = heka_std::VERSION.rsplit_once('.').unwrap().0;
 
     for (declared, refusal) in [
         (
-            "heka-std = { version = \"0.1\", path = \"stubs/heka-std\" }\n",
+            format!("heka-std = {{ version = \"{caret}\", path = \"stubs/heka-std\" }}\n"),
             format!(
-                "depends on heka-std ^0.1, and hkc builds against heka-std {pinned}\n\
+                "depends on heka-std ^{caret}, and hkc builds against heka-std {pinned}\n\
                  note: in instance `absorb`\n"
             ),
         ),
         (
-            "",
+            String::new(),
             format!(
                 "lacks the dependency heka-std = \"{pinned}\" its emitted Rust reads\n\
                  note: in instance `absorb`\n"
@@ -1781,5 +1803,348 @@ fn heka_check_takes_compressions_in_one_row() {
         "hkc build's largest process peaked at {} MiB: past 4 GiB, hkc and heka-check side by \
          side can pass the 8 GiB a build may take",
         peak >> 20
+    );
+}
+
+#[test]
+fn eval_prints_value_in_namespace() {
+    let dir = locked_project(&[
+        ("Cargo.toml", MANIFEST),
+        ("src/lib.rs", ""),
+        ("hk/app/calc.hk", CALC),
+        ("hk/app/words.hk", WORDS),
+    ]);
+
+    let summed = hkc(&dir, &["eval", "app.calc", "(plus w/two)"]);
+
+    assert!(summed.status.success(), "{}", stderr(&summed));
+    assert_eq!(stdout(&summed), "42\n");
+
+    let private = hkc(&dir, &["eval", "app.calc", "base"]);
+
+    assert!(private.status.success(), "{}", stderr(&private));
+    assert_eq!(stdout(&private), "40\n");
+
+    let negative = hkc(&dir, &["eval", "app.calc", "-2"]);
+
+    assert!(negative.status.success(), "{}", stderr(&negative));
+    assert_eq!(stdout(&negative), "-2\n");
+}
+
+#[test]
+fn eval_reports_error_with_trace() {
+    let dir = locked_project(&[
+        ("Cargo.toml", MANIFEST),
+        ("src/lib.rs", ""),
+        ("hk/app/calc.hk", CALC),
+        ("hk/app/words.hk", WORDS),
+    ]);
+
+    let calc = fs::canonicalize(dir.path().join("hk/app/calc.hk")).unwrap();
+    let failed = hkc(&dir, &["eval", "app.calc", "(plus :k)"]);
+
+    assert!(!failed.status.success());
+    assert_eq!(stdout(&failed), "");
+    assert_eq!(
+        stderr(&failed),
+        format!(
+            "{}:3:16: error: `+` takes numbers, got keyword\n\
+             expression:1:1: note: called from here\n",
+            calc.display()
+        )
+    );
+
+    let opened = hkc(&dir, &["eval", "app.calc", "(ns other) 1"]);
+
+    assert!(!opened.status.success());
+    assert_eq!(
+        stderr(&opened),
+        "expression:1:5: error: an `ns` form opens a namespace, \
+         and these forms run in `app.calc`\n"
+    );
+}
+
+#[test]
+fn eval_runs_listed_vectors() {
+    let manifest = sevens("accepted = [[\"7\"]]\nrefused = [[\"8\"]]\n");
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/seven.hk", SEVEN),
+    ]);
+
+    let seven = fs::canonicalize(dir.path().join("hk/app/seven.hk")).unwrap();
+    let output = hkc(&dir, &["eval"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "instance `seven`\n  \
+             accepted 0, [\"7\"]: accepted, as listed\n  \
+             refused 0, [\"8\"]: refused, as listed\n    \
+             {}:4:3: error: `assert=` failed: the values differ\n",
+            seven.display()
+        )
+    );
+}
+
+#[test]
+fn eval_fails_on_departing_vectors() {
+    let manifest = sevens("accepted = [[\"8\"]]\nrefused = [[\"7\"]]\n");
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/seven.hk", SEVEN),
+    ]);
+
+    let output = hkc(&dir, &["eval", "--instance", "seven"]);
+    let report = stdout(&output);
+
+    assert!(!output.status.success());
+    assert!(
+        report.contains("accepted 0, [\"8\"]: refused, where the manifest lists it accepted\n"),
+        "{report}"
+    );
+    assert!(report.contains("note: left:  (as u32 8)\n"), "{report}");
+    assert!(
+        report.contains("refused 0, [\"7\"]: accepted, where the manifest lists it refused\n"),
+        "{report}"
+    );
+    assert_eq!(
+        stderr(&output),
+        "error: 2 listed vectors depart from their listings\n"
+    );
+}
+
+#[test]
+fn eval_reads_vector_files() {
+    let manifest = sevens(
+        "accepted = { file = \"vectors/seven.hkd\" }\nrefused = { file = \"vectors/eight.hkd\" }\n",
+    );
+
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/seven.hk", SEVEN),
+        ("vectors/seven.hkd", "[[7] [(+ 3 4)]]\n"),
+        ("vectors/eight.hkd", "[[8]]\n"),
+    ]);
+
+    let seven = fs::canonicalize(dir.path().join("hk/app/seven.hk")).unwrap();
+    let output = hkc(&dir, &["eval"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "instance `seven`\n  \
+             accepted 0, vectors/seven.hkd, vector 0: accepted, as listed\n  \
+             accepted 1, vectors/seven.hkd, vector 1: accepted, as listed\n  \
+             refused 0, vectors/eight.hkd, vector 0: refused, as listed\n    \
+             {}:4:3: error: `assert=` failed: the values differ\n",
+            seven.display()
+        )
+    );
+}
+
+#[test]
+fn eval_loads_what_vector_requires() {
+    let dir = locked_project(&[
+        ("Cargo.toml", PAYS),
+        ("src/lib.rs", ""),
+        ("hk/app/pay.hk", PAY),
+        ("hk/app/keys.hk", KEYS),
+    ]);
+
+    let output = hkc(&dir, &["eval"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "instance `pay`\n  \
+         accepted 0, [\"(ns v (:require [app.keys :as k])) k/x\"]: accepted, as listed\n  \
+         accepted 1, [\"(ns v (:require [app.keys :as k])) (inc 6)\"]: accepted, as listed\n"
+    );
+}
+
+#[test]
+fn manifest_refuses_vectors_key() {
+    let manifest = sevens("vectors = [[\"7\"]]\n");
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/seven.hk", SEVEN),
+    ]);
+
+    let output = hkc(&dir, &["eval"]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("unknown field `vectors`"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn test_holds_accepted_listing() {
+    let dir = harnessed(
+        &sevens("accepted = [[\"8\"]]\n"),
+        &[("src/lib.rs", ""), ("hk/app/seven.hk", SEVEN)],
+    );
+    let seven = fs::canonicalize(dir.path().join("hk/app/seven.hk")).unwrap();
+    let seven = seven.display();
+    let output = hkc(&dir, &["test"]);
+
+    assert!(!output.status.success());
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "error: the evaluator refuses `accepted` vector 0, [\"8\"]\n\
+             {seven}:4:3: error: `assert=` failed: the values differ\n\
+             {seven}:4:3: note: left:  (as u32 8)\n\
+             {seven}:4:3: note: right: 7\n\
+             note: in instance `seven`\n"
+        )
+    );
+    assert!(!dir.path().join("tests/heka.rs").exists());
+}
+
+#[test]
+fn test_holds_refused_listing() {
+    let dir = harnessed(
+        &sevens("refused = [[\"7\"]]\n"),
+        &[("src/lib.rs", ""), ("hk/app/seven.hk", SEVEN)],
+    );
+    let output = hkc(&dir, &["test"]);
+
+    assert!(!output.status.success());
+    assert_eq!(
+        stderr(&output),
+        "error: the evaluator accepts `refused` vector 0, [\"7\"]\n\
+         note: in instance `seven`\n"
+    );
+    assert!(!dir.path().join("tests/heka.rs").exists());
+}
+
+#[test]
+fn eval_refuses_vector_in_program_namespace() {
+    let manifest = sevens("accepted = { file = \"vectors/seven.hkd\" }\n");
+
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/seven.hk", SEVEN),
+        ("vectors/seven.hkd", "(ns app.seven)\n[[7]]\n"),
+    ]);
+
+    let vectors = fs::canonicalize(dir.path().join("vectors/seven.hkd")).unwrap();
+    let output = hkc(&dir, &["eval"]);
+
+    assert!(!output.status.success());
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "{}:1:5: error: vector opens a namespace of its own, and `app.seven` is module of \
+             package `seven`\nnote: in instance `seven`\n",
+            vectors.display()
+        )
+    );
+}
+
+#[test]
+fn eval_refuses_vector_in_unloaded_module() {
+    let manifest = sevens("accepted = [[\"(ns app.words) 7\"]]\n");
+
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/seven.hk", SEVEN),
+        ("hk/app/words.hk", WORDS),
+    ]);
+
+    let output = hkc(&dir, &["eval"]);
+
+    assert!(!output.status.success());
+    assert_eq!(
+        stderr(&output),
+        "accepted vector 0, input 0:1:5: error: vector opens a namespace of its own, and \
+         `app.words` is module of package `seven`\nnote: in instance `seven`\n"
+    );
+}
+
+#[test]
+fn eval_refuses_package_without_instances() {
+    let dir = locked_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", "")]);
+    let output = hkc(&dir, &["eval"]);
+    let refusal = stderr(&output);
+
+    assert!(!output.status.success());
+    assert!(refusal.starts_with("error: "), "{refusal}");
+    assert!(
+        refusal.ends_with("Cargo.toml lists no `[[package.metadata.heka.instance]]`\n"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn eval_reports_instances_past_failure() {
+    let manifest = sevens("accepted = [[\"7\"]]\n").replacen(
+        "[workspace]",
+        "[[package.metadata.heka.instance]]\nname = \"lost\"\n\
+         circuit = \"app.seven/seven\"\naccepted = { file = \"vectors/lost.hkd\" }\n\n\
+         [workspace]",
+        1,
+    );
+
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/seven.hk", SEVEN),
+    ]);
+
+    let output = hkc(&dir, &["eval"]);
+    let failure = stderr(&output);
+
+    assert!(!output.status.success());
+    assert_eq!(
+        stdout(&output),
+        "instance `seven`\n  accepted 0, [\"7\"]: accepted, as listed\n"
+    );
+    assert!(
+        failure.starts_with("error: cannot read vector file vectors/lost.hkd: "),
+        "{failure}"
+    );
+    assert!(failure.ends_with("note: in instance `lost`\n"), "{failure}");
+}
+
+#[test]
+fn eval_fails_on_vector_it_cannot_run() {
+    let manifest = sevens("refused = [[\"7\", \"8\"]]\n");
+
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/seven.hk", SEVEN),
+    ]);
+
+    let seven = fs::canonicalize(dir.path().join("hk/app/seven.hk")).unwrap();
+    let output = hkc(&dir, &["eval"]);
+
+    assert!(!output.status.success());
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "instance `seven`\n  \
+             refused 0, [\"7\", \"8\"]: the evaluator cannot run it\n    \
+             {}:3:1: error: expected 1 argument, got 2\n",
+            seven.display()
+        )
+    );
+    assert_eq!(
+        stderr(&output),
+        "error: 1 listed vector departs from its listing\n"
     );
 }

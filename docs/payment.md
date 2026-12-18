@@ -168,7 +168,7 @@ Alice's values in the package's `Cargo.toml`.
 [[package.metadata.heka.instance]]
 name = "pay"
 circuit = "app.payment/pay"
-vectors = [[
+accepted = [[
   "(ns v (:require [app.alice :as a])) a/secret",
   "(ns v (:require [app.alice :as a])) a/note",
   "(ns v (:require [app.alice :as a])) a/path",
@@ -177,19 +177,26 @@ vectors = [[
 ]]
 ```
 
-Each string in a vector is Heka source for one argument of the circuit, here read from Alice's
-namespace. `hkc build` compiles the payment into the package's Rust, which exports its program id
-as `PROGRAM_ID`, and pins the id in `heka.lock`. `hkc test` holds the Rust to the pin, and a
-deployment passes `PROGRAM_ID` to hekate's verifier, which refuses a program that hashes otherwise.
+Each string in a vector is Heka source for one argument of the circuit,
+here read from Alice's namespace, and `accepted` holds the evaluator to
+accepting the vector. A `.hkd` file of the package can list the vectors instead,
+`accepted = { file = "vectors/pay.hkd" }`, its one `ns` form requiring `app.alice` for
+all of them and its value the vectors, `[[a/secret a/note a/path a/payment a/change]]`.
+
+`hkc build` compiles the payment into the package's Rust, which exports its program id as
+`PROGRAM_ID`, and pins the id in `heka.lock`. `hkc test` holds the Rust to the pin, and a deployment
+passes `PROGRAM_ID` to hekate's verifier, which refuses a program that hashes otherwise.
 
 ```sh
+hkc eval --instance pay
 hkc build
 hkc test --instance pay
 ```
 
-`hkc test` runs the payment in the evaluator, fills the witness, checks it with preflight and proves
-it with and without zero knowledge. Then it checks that preflight catches 128 random mutations of
-each table and that the verifier rejects one tampered trace.
+`hkc eval` runs the vector in the evaluator alone and prints what the payment publishes,
+compiling nothing. `hkc test` runs the payment in the evaluator, fills the witness, checks it
+with preflight and proves it with and without zero knowledge. Then it checks that preflight
+catches 128 random mutations of each table and that the verifier rejects one tampered trace.
 
 ## Try to cheat
 

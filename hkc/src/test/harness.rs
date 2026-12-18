@@ -248,7 +248,7 @@ pub(super) fn file(hasher: &str, blocks: &[Tower], refused: bool, tests: &str) -
 }
 
 /// Prints the test of vector `at` of instance `name` at `path`, `data`
-/// as its manifest form, calling `witness`, then on an accepted vector
+/// naming it in messages, calling `witness`, then on an accepted vector
 /// `instance` and, where `pinned` holds its id, the checks that prove.
 pub(super) fn test(
     name: &str,

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use hkc::eval::{Interpreter, Limits};
+use hkc::project::Vector;
 use hkc::source::SourceMap;
 use hkc::test;
 use libfuzzer_sys::fuzz_target;
@@ -145,16 +146,27 @@ fuzz_target!(|bytes: &[u8]| {
     };
 
     let mut cases = Vec::with_capacity(vectors.len());
-    for (at, vector) in vectors.iter().enumerate() {
-        match test::case(
-            &mut interp,
-            &mut sources,
-            &assembly,
-            CIRCUIT,
-            &[],
-            at,
-            vector,
-        ) {
+    for (at, texts) in vectors.iter().enumerate() {
+        let mut inputs = Vec::with_capacity(texts.len());
+        for (index, text) in texts.iter().enumerate() {
+            let name = format!("fuzz vector {at}, input {index}");
+            let Ok(file) = sources.load(&name, text.as_bytes().to_vec()) else {
+                return;
+            };
+
+            let Ok(value) = interp.load(&sources, file) else {
+                return;
+            };
+
+            inputs.push(value);
+        }
+
+        let vector = Vector {
+            data: format!("[{}]", texts.join(", ")),
+            inputs,
+        };
+
+        match test::case(&mut interp, &sources, &assembly, CIRCUIT, &[], vector, None) {
             Ok(case) => cases.push(case),
             Err(_) => return,
         }

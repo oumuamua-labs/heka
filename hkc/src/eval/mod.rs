@@ -406,6 +406,50 @@ impl Interpreter {
         outcome
     }
 
+    /// Evaluates the forms of `file` in the loaded namespace
+    /// `name`, its aliases and private vars in scope, and gives
+    /// the last one's value; an `ns` form among them is refused.
+    pub fn evaluate_in(
+        &mut self,
+        sources: &SourceMap,
+        file: FileId,
+        name: &str,
+    ) -> core::result::Result<Value, Diagnostic> {
+        let forms = read(&mut self.forest, sources, file)?;
+
+        let declared = match forms.first() {
+            Some(&first) => header(&self.forest, first)?,
+            None => None,
+        };
+
+        if let Some(declared) = declared {
+            return Err(Diagnostic::error(
+                Some(declared.name_span),
+                format!("an `ns` form opens a namespace, and these forms run in `{name}`"),
+            ));
+        }
+
+        let current = self
+            .namespaces
+            .iter()
+            .position(|namespace| namespace.loaded && self.forest.name(namespace.name) == name)
+            .ok_or_else(|| Diagnostic::error(None, format!("namespace `{name}` is not loaded")))?;
+
+        self.meter.restart();
+
+        self.trace.clear();
+        self.detail.clear();
+        self.notes.clear();
+
+        self.current = current;
+
+        let outcome = self.evaluate(&forms, None);
+
+        self.current = self.user;
+
+        outcome
+    }
+
     /// Tells whether a namespace of this name is loaded.
     pub fn has_namespace(&self, name: &str) -> bool {
         self.namespaces
