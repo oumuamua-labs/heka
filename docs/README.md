@@ -9,8 +9,8 @@ it, proves it and tries to cheat with it.
 2. [Reading Heka](syntax.md)
 3. [Your first Heka program](payment.md)
 
-The reference gives every name of the language an entry, and Heka's tests run every Heka example on
-these pages.
+The reference gives every name of the language and every command of
+`hkc` an entry, and Heka's tests run every Heka example on these pages.
 
 | Page                         | What it covers                                                |
 |:-----------------------------|:--------------------------------------------------------------|
@@ -24,3 +24,4 @@ these pages.
 | [Sequences](sequences.md)    | Clojure's library of sequences, maps and sets                 |
 | [Tables](tables.md)          | tables, mounts, protocols and natives                         |
 | [Layout](layout.md)          | what commits, how it is stored and how the report reads       |
+| [hkc](hkc.md)                | instances, commands and what a build writes                   |
