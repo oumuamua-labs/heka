@@ -559,6 +559,30 @@ vector.
 ;=> "owner"
 ```
 
+### `utf8`
+
+`(utf8 s)` gives the UTF-8 bytes of a string as `[u8 n]`, `n` its length in bytes.
+
+```clojure
+(utf8 "Heka")
+;=> [(as u8 72) (as u8 101) (as u8 107) (as u8 97)]
+```
+
+### `hex`
+
+`(hex s)` gives the bytes a string spells in hex, two digits a byte in either case, as `[u8 n]`.
+
+```clojure
+(hex "00Ff")
+;=> [(as u8 0) (as u8 255)]
+
+(hex "abc")
+;! error: `hex` reads two digits a byte, and its string holds 3 characters
+
+(hex "0g")
+;! error: `hex` reads hex digits alone, and its string holds 'g' at offset 1
+```
+
 ## Predicates
 
 Each predicate gives a bit.

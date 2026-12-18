@@ -177,6 +177,12 @@ pub(crate) enum Fault {
     /// An array of the wrong length.
     Length { expected: u64, got: u64 },
 
+    /// A `hex` string with an odd count of characters.
+    HexCount(u64),
+
+    /// A character of a `hex` string that is no hex digit, and its offset.
+    HexDigit { found: char, offset: u64 },
+
     /// A static integer outside the range of a type.
     DoesNotFit { value: Static, into: Tag },
 
@@ -637,6 +643,13 @@ pub(crate) fn message(interp: &Interpreter, fault: Fault) -> String {
         Fault::Length { expected, got } => {
             format!("expected {}, got {got}", counted(expected, "item"))
         }
+        Fault::HexCount(count) => format!(
+            "`hex` reads two digits a byte, and its string holds {}",
+            counted(count, "character")
+        ),
+        Fault::HexDigit { found, offset } => format!(
+            "`hex` reads hex digits alone, and its string holds {found:?} at offset {offset}"
+        ),
         Fault::DoesNotFit { value, into } => {
             format!(
                 "{} does not fit {}",

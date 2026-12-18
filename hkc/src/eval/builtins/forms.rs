@@ -11,18 +11,20 @@ use crate::eval::machine::{Expander, expander, rewrite};
 use crate::eval::native;
 use crate::eval::term::{Op, Scalar, Term};
 use crate::eval::types::decimal;
-use crate::eval::value::{Function, Kind, Repr, Symbol, Text, Value};
+use crate::eval::value::{Function, Kind, Repr, Symbol, Text, Value, Word};
 use crate::source::Span;
 use crate::syntax::forest::{Datum, valid_name};
 
 use super::arith::equal;
-use super::{Builtin, Driver, Step, argument};
+use super::{Builtin, Driver, Step, argument, vector};
 
 pub(super) static BUILTINS: &[Builtin] = &[
     Builtin::pure("str", 0, None, string),
     Builtin::pure("symbol", 1, Some(2), symbol),
     Builtin::pure("keyword", 1, Some(2), keyword),
     Builtin::pure("name", 1, Some(1), name),
+    Builtin::pure("utf8", 1, Some(1), utf8),
+    Builtin::pure("hex", 1, Some(1), hex),
     Builtin::effect("gensym", 0, Some(1), gensym),
     Builtin::expansion("macroexpand-1", macroexpand_1),
     Builtin::expansion("macroexpand", macroexpand),
@@ -238,6 +240,49 @@ fn name(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
     };
 
     Ok(Value(Repr::Str(Text::new(local))))
+}
+
+fn utf8(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+    match &args[0].0 {
+        Repr::Str(text) => byte_vector(interp, text.bytes()),
+        _ => Err(argument("utf8", "string", &args[0])),
+    }
+}
+
+fn hex(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {
+    let Repr::Str(text) = &args[0].0 else {
+        return Err(argument("hex", "string", &args[0]));
+    };
+
+    let mut digits = Vec::with_capacity(text.len());
+    for (offset, found) in text.chars().enumerate() {
+        let Some(digit) = found.to_digit(16) else {
+            return Err(Fault::HexDigit {
+                found,
+                offset: offset as u64,
+            }
+            .into());
+        };
+
+        digits.push(digit as u8);
+    }
+
+    if digits.len() % 2 == 1 {
+        return Err(Fault::HexCount(digits.len() as u64).into());
+    }
+
+    byte_vector(
+        interp,
+        digits.chunks(2).map(|pair| (pair[0] << 4) | pair[1]),
+    )
+}
+
+fn byte_vector(interp: &mut Interpreter, bytes: impl Iterator<Item = u8>) -> Result<Value> {
+    let items = bytes
+        .map(|byte| Value(Repr::Word(Word::new(8, u64::from(byte)))))
+        .collect();
+
+    vector(interp, items)
 }
 
 fn gensym(interp: &mut Interpreter, args: &[Value], _: Span) -> Result<Value> {

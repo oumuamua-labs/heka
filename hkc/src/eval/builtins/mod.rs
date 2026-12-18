@@ -443,7 +443,7 @@ mod tests {
 
     use super::*;
 
-    const PRELUDE: [&str; 150] = [
+    const PRELUDE: [&str; 152] = [
         "*",
         "*%",
         "+",
@@ -511,6 +511,7 @@ mod tests {
         "gf8",
         "hash-map",
         "hash-set",
+        "hex",
         "identity",
         "if-not",
         "inc",
@@ -584,6 +585,7 @@ mod tests {
         "u8",
         "update",
         "update-in",
+        "utf8",
         "vals",
         "vec",
         "vector",
