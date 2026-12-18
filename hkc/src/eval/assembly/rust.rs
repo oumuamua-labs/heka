@@ -23,7 +23,7 @@ use crate::eval::types::{self, StructType, Type};
 use crate::eval::value::{Repr, Value};
 use crate::project::KEYWORDS;
 
-use super::bus::{Bus, Key};
+use super::bus::{Bus, Key, slot_label};
 use super::{Assembly, Pin, column_type};
 
 /// Fields of the binary tower in degree order, the
@@ -682,7 +682,7 @@ impl<'a> Rust<'a> {
             )?;
 
             for (slot, &key) in assembly.buses.keys(endpoint).iter().enumerate() {
-                let label = format!("{} {slot}", endpoint.bus.name());
+                let label = slot_label(slot);
                 match key {
                     Key::Column(column) => {
                         w.write_str("(Source::Column(")?;

@@ -159,9 +159,7 @@ impl Buses {
                 Key::Constant(value) => Source::Const(value),
             };
 
-            let label = intern(format!("{} {slot}", endpoint.bus.name()));
-
-            sources.push((source, label.as_bytes()));
+            sources.push((source, intern(slot_label(slot)).as_bytes()));
         }
 
         sources.push((Source::EmitRank(endpoint.side), EMIT_RANK_LABEL));
@@ -258,6 +256,13 @@ impl Bus {
 pub(super) enum Key {
     Column(u32),
     Constant(u128),
+}
+
+/// Label of value slot `slot` on every bus. hekate charges
+/// each distinct label against a bundle's label budget, and
+/// a slot's position alone fixes its β power.
+pub(super) fn slot_label(slot: usize) -> String {
+    slot.to_string()
 }
 
 fn service(table: &str, name: &str) -> Bus {
