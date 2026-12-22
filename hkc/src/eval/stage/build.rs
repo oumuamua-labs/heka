@@ -9,6 +9,7 @@ use std::ops::Range;
 use heka_rt::field::Limbs;
 use heka_rt::shape::{Settled, range};
 
+use crate::eval::check::fault::CheckFault;
 use crate::eval::check::{Checked, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::term::{Arg, Op, Phase, Scalar, TermId};
@@ -645,7 +646,7 @@ pub(super) fn build(
             false => {
                 if let (Source::Term(term), Scalar::Int(_)) = (request.source, request.ty) {
                     let span = checked.graph.data(TermId::new(term)).span;
-                    return Err(Error::from(Fault::OpenWidth(None)).at(span));
+                    return Err(Error::from(CheckFault::OpenWidth(None)).at(span));
                 }
 
                 let encoder = mem::replace(&mut request.encoder, Encoder::new(request.ty));

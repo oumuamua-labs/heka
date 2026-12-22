@@ -5,6 +5,7 @@
 mod build;
 mod slice;
 
+pub(super) mod fault;
 pub(super) mod shape;
 pub(super) mod text;
 
@@ -19,11 +20,12 @@ use crate::diag::Diagnostic;
 use crate::source::{SourceMap, Span};
 
 use super::check::{Checked, EffectKind, Protocol};
-use super::fault::{Error, Fault, Result};
+use super::fault::{Error, Result};
 use super::term::{Arg, Op, Phase, Scalar, Seed};
 use super::value::{Field, Static, Word};
 use super::{Interpreter, VarId};
 
+use fault::StageFault;
 use slice::Slice;
 
 /// The index of no loop, term, node, constant or column.
@@ -446,7 +448,7 @@ impl Plan {
         match at {
             NONE => Ok(NONE),
             _ if self.witness[at as usize] => Ok(at),
-            _ => Err(Error::from(Fault::SliceWitness).at(checked.loops[at as usize].span)),
+            _ => Err(Error::from(StageFault::SliceWitness).at(checked.loops[at as usize].span)),
         }
     }
 

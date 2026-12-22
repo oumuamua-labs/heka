@@ -11,6 +11,7 @@ use heka_rt::shape::range;
 
 use crate::eval::Interpreter;
 use crate::eval::builtins::{self, Builtin};
+use crate::eval::check::fault::CheckFault;
 use crate::eval::check::{Arm, Checked, EffectKind, Looped};
 use crate::eval::fault::{Error, Fault, Result, Tag};
 use crate::eval::prim::Entry;
@@ -19,6 +20,7 @@ use crate::eval::types;
 use crate::eval::value::{Field, Repr, Value, Word};
 use crate::source::Span;
 
+use super::fault::StageFault;
 use super::shape::Encoder;
 use super::{NONE, Plan, Strided};
 
@@ -240,7 +242,7 @@ impl Wants {
 
                 let ty = match checked.graph.resolve(data.ty) {
                     Scalar::Int(_) if !index => {
-                        return Err(Error::from(Fault::OpenWidth(None)).at(data.span));
+                        return Err(Error::from(CheckFault::OpenWidth(None)).at(data.span));
                     }
                     ty => ty,
                 };
@@ -298,7 +300,7 @@ impl Wants {
     ) -> Result<Context> {
         let rows = match owner {
             Some(at) if !plan.witness[at as usize] => {
-                return Err(Error::from(Fault::SliceEffect).at(span));
+                return Err(Error::from(StageFault::SliceEffect).at(span));
             }
             Some(at) => at,
             None => NONE,
@@ -731,7 +733,7 @@ impl<'a> Slice<'a> {
             let path = self.path(looped)?;
 
             if path.is_none() && self.onward(looped)? {
-                return Err(Error::from(Fault::UnrollTrip(looped.unroll)).at(looped.span));
+                return Err(Error::from(StageFault::UnrollTrip(looped.unroll)).at(looped.span));
             }
 
             let grown = self.record(at, trip, path)?;
@@ -775,7 +777,7 @@ impl<'a> Slice<'a> {
 
         match self.trips[at as usize] {
             Some(known) if known != trip && plan.witness[at as usize] => {
-                Err(Error::from(Fault::TripChanges).at(looped.span))
+                Err(Error::from(StageFault::TripChanges).at(looped.span))
             }
             _ => {
                 self.trips[at as usize] = Some(trip);
@@ -908,10 +910,12 @@ impl<'a> Slice<'a> {
             self.decided[scope] as usize,
             self.decided[scope + 1] as usize,
         );
+
         for assertion in &self.assertions[start..end] {
             let guards = &self.checked.guards[range(assertion.guards)];
+
             if self.holds(guards)? && !self.bit(assertion.register)? {
-                return Err(Error::from(Fault::FixedAssertion).at(assertion.span));
+                return Err(Error::from(StageFault::FixedAssertion).at(assertion.span));
             }
         }
 
