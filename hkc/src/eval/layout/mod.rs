@@ -6,12 +6,15 @@ mod demand;
 mod place;
 mod text;
 
+pub(super) mod fault;
+
 pub use text::Text;
 
+use fault::LayoutFault;
 use heka_rt::field::Limbs;
 use heka_rt::shape::range;
 
-use super::fault::{Error, Fault, Result};
+use super::fault::{Error, Result};
 use super::prim::{Entry, Need, Refusal};
 use super::schedule::Schedule;
 use super::stage::{Rows, Staged};
@@ -495,7 +498,7 @@ pub(crate) fn layout(
         });
 
         if let Some((budget, key)) = past {
-            let fault = Fault::Budget {
+            let fault = LayoutFault::Budget {
                 bytes: plan.bytes,
                 budget,
                 cuts: cut,
@@ -518,12 +521,12 @@ pub(super) fn form(op: Op) -> &'static str {
 }
 
 /// Gives the fault that entry of form `op` reports for `refusal`.
-pub(super) fn entry_fault(op: &'static str, refusal: Refusal) -> Fault {
+pub(super) fn entry_fault(op: &'static str, refusal: Refusal) -> LayoutFault {
     match refusal {
         Refusal::Count { .. } | Refusal::Cells { .. } | Refusal::Pieces { .. } => {
-            Fault::Miscount(op)
+            LayoutFault::Miscount(op)
         }
-        Refusal::Face { .. } | Refusal::Need => Fault::Faces(op),
+        Refusal::Face { .. } | Refusal::Need => LayoutFault::Faces(op),
     }
 }
 

@@ -12,6 +12,7 @@ use heka_rt::shape::range;
 use crate::eval::assembly::rows::Grid;
 use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
+use crate::eval::layout::fault::LayoutFault;
 use crate::eval::layout::{
     BUDGET, Band, Budget, Gate, Gates, Lives, Override, Ports, Selection, Start, Storage,
     TERMS_PER_CELL, entry_fault, form,
@@ -143,7 +144,7 @@ impl Demand {
                 _ => continue,
             };
 
-            let refused = || Error::from(Fault::Lowering(form(op))).at(node.span);
+            let refused = || Error::from(LayoutFault::Lowering(form(op))).at(node.span);
 
             inputs.clear();
 
@@ -624,7 +625,7 @@ impl Demand {
 
                 let row = schedule
                     .ready_in(term.index() as u32, effect.owner)
-                    .ok_or_else(|| Error::from(Fault::Unready(reader)).at(effect.span))?;
+                    .ok_or_else(|| Error::from(LayoutFault::Unready(reader)).at(effect.span))?;
 
                 readers.push(((effect.owner, row), arg));
             }
@@ -727,7 +728,7 @@ impl Demand {
                 let node = &staged.nodes()[at];
                 let inputs = &args[range(node.args)];
 
-                let miscounted = || Error::from(Fault::Miscount(form(node.op))).at(node.span);
+                let miscounted = || Error::from(LayoutFault::Miscount(form(node.op))).at(node.span);
 
                 let degree = match (self.entries[at], node.op) {
                     (Some(_), _) if self.asserted[at] => inputs
@@ -989,7 +990,9 @@ impl Demand {
                 (EffectKind::Assert, Some(&Arg::Term(term))) => {
                     let row = schedule
                         .ready_in(term.index() as u32, effect.owner)
-                        .ok_or_else(|| Error::from(Fault::Unready("assert")).at(effect.span))?;
+                        .ok_or_else(|| {
+                            Error::from(LayoutFault::Unready("assert")).at(effect.span)
+                        })?;
 
                     let band = Band {
                         scope: effect.owner,
@@ -1833,7 +1836,7 @@ impl<'a> Cover<'a> {
         };
 
         if self.spans.last().is_some_and(|&(_, to)| to >= limit) {
-            return Err(Fault::Rows.into());
+            return Err(LayoutFault::Rows.into());
         }
 
         let rows: u64 = self
