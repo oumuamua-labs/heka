@@ -10,6 +10,7 @@ use crate::eval::types;
 use crate::eval::value::{Kind, Repr, Value, pair};
 use crate::source::Span;
 
+use super::fault::CheckFault;
 use super::{EffectKind, derived, each_leaf, exposed, idle, note, rebuild, same_shape, scalar};
 
 /// Builds the term a pairwise operation computes on
@@ -110,7 +111,7 @@ pub(crate) fn stream(
 
     if term.phase == Phase::Witness {
         note(interp, term);
-        return Err(Fault::WitnessIndex(Tag::of(at)).into());
+        return Err(CheckFault::WitnessIndex(Tag::of(at)).into());
     }
 
     let items: &[Value] = match &coll.0 {
@@ -124,7 +125,7 @@ pub(crate) fn stream(
 
     for item in rest {
         if !same_shape(&mut interp.meter, first, item)? {
-            return Err(Fault::Ragged.into());
+            return Err(CheckFault::Ragged.into());
         }
     }
 
@@ -171,7 +172,7 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Re
     exposed(interp, Fault::UnderWitness("publish"))?;
 
     if !value.holds_term() {
-        return Err(Fault::Known(Phase::Static).into());
+        return Err(CheckFault::Known(Phase::Static).into());
     }
 
     let Interpreter { check, meter, .. } = interp;
@@ -203,7 +204,7 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Re
                 note(interp, term);
             }
 
-            Err(Fault::Known(phase).into())
+            Err(CheckFault::Known(phase).into())
         }
         None => {
             check.effect(EffectKind::Publish, start, span, types::of(value));
@@ -216,7 +217,7 @@ pub(crate) fn publish(interp: &mut Interpreter, value: &Value, span: Span) -> Re
 /// Gives each number in `value` a witness term the prover fills
 /// from it, which the check refuses at its end if no constraint reads.
 pub(crate) fn hint(interp: &mut Interpreter, value: &Value, span: Span) -> Result<Value> {
-    exposed(interp, Fault::HintUnderWitness)?;
+    exposed(interp, CheckFault::HintUnderWitness)?;
 
     rebuild(interp, value, &mut |interp, leaf| {
         let check = interp.check.as_deref_mut().ok_or_else(idle)?;
@@ -224,11 +225,11 @@ pub(crate) fn hint(interp: &mut Interpreter, value: &Value, span: Span) -> Resul
         let ty = match &leaf.0 {
             Repr::Term(Term {
                 ty: Scalar::Int(_), ..
-            }) => return Err(Fault::IntegerHint.into()),
+            }) => return Err(CheckFault::IntegerHint.into()),
             Repr::Term(term) => term.ty,
             Repr::Word(word) => Scalar::Word(word.width()),
             Repr::Field(field) => Scalar::Field(field.tower()),
-            _ => return Err(Fault::IntegerHint.into()),
+            _ => return Err(CheckFault::IntegerHint.into()),
         };
 
         let arg = check.graph.arg(leaf)?;
@@ -252,7 +253,7 @@ pub(crate) fn hint(interp: &mut Interpreter, value: &Value, span: Span) -> Resul
 /// Forces each term in `value` into a column, refusing a static value.
 pub(crate) fn commit(interp: &mut Interpreter, value: &Value, span: Span) -> Result<Value> {
     if !value.holds_term() {
-        return Err(Fault::StaticCommit.into());
+        return Err(CheckFault::StaticCommit.into());
     }
 
     rebuild(interp, value, &mut |interp, leaf| match leaf.term() {
@@ -301,7 +302,7 @@ fn column_type<'a>(
     if matches!(kind, Kind::Word(_) | Kind::Field(_))
         && column.clone().any(|value| matches!(value.0, Repr::Int(_)))
     {
-        return Err(Fault::UntypedItem(op, kind.tag()).into());
+        return Err(CheckFault::UntypedItem(op, kind.tag()).into());
     }
 
     for value in column.clone() {

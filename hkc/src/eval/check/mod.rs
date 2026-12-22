@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub(super) mod fault;
 pub(crate) mod ops;
 
 use std::fmt;
@@ -21,9 +22,11 @@ use super::types::{self, Record, uint_name};
 use super::value::{Field, Function, Kind, Map, Repr, Static, Value, Word, key_eq, pair};
 use super::{Interpreter, Meter, VarId};
 
+use fault::CheckFault;
+
 /// Most paths the copies of one unrolled loop take,
 /// each one its own gate and transitions in the circuit.
-pub(super) const MAX_PATHS: usize = 1024;
+const MAX_PATHS: usize = 1024;
 
 /// The graph a check of one circuit built, and what its run recorded
 /// about loops, table calls and effects, which staging reads.
@@ -779,7 +782,7 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
 
     if let Some(&hint) = check.hints.iter().find(|&&hint| !live.contains(hint)) {
         let span = check.graph.data(hint).span;
-        return Err(Error::from(Fault::UnreadHint).at(span));
+        return Err(Error::from(CheckFault::UnreadHint).at(span));
     }
 
     for pending in &check.pending {
@@ -824,7 +827,7 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
                 (check.graph.resolve(ty) == Scalar::Int(root)).then_some(name)
             });
 
-            return Err(Error::from(Fault::OpenWidth(name)).at(data.span));
+            return Err(Error::from(CheckFault::OpenWidth(name)).at(data.span));
         }
     }
 
@@ -845,7 +848,7 @@ pub(crate) fn conclude(interp: &mut Interpreter) -> Result<Checked> {
     if let Some((name, span, test)) = exposed {
         note(interp, test);
 
-        return Err(Error::from(Fault::CheckedUnderWitness(name)).at(span));
+        return Err(Error::from(CheckFault::CheckedUnderWitness(name)).at(span));
     }
 
     Ok(Checked {
@@ -940,7 +943,7 @@ pub(crate) fn leave_arm(interp: &mut Interpreter) -> Vec<Call> {
 
 /// Refuses with `fault` under a witness condition, with a
 /// note naming the witness value the condition reads.
-pub(crate) fn exposed(interp: &mut Interpreter, fault: Fault) -> Result<()> {
+pub(crate) fn exposed(interp: &mut Interpreter, fault: impl Into<Error>) -> Result<()> {
     match interp
         .check
         .as_deref()
@@ -1022,7 +1025,7 @@ pub(crate) fn needs(
 
     note(interp, term);
 
-    Err(Fault::Needs {
+    Err(CheckFault::Needs {
         op,
         what,
         got: Tag::of(value),
@@ -1187,7 +1190,7 @@ pub(crate) fn guarded(
     match (twice, then.first().or(otherwise.first())) {
         (Some((first, second)), _) => {
             let var = interp.var(first.var);
-            let fault = Fault::BothArms(var.ns, var.name);
+            let fault = CheckFault::BothArms(var.ns, var.name);
 
             interp.notes.push((
                 first.span,
@@ -1203,7 +1206,7 @@ pub(crate) fn guarded(
         }
         (None, Some(call)) => {
             let var = interp.var(call.var);
-            let fault = Fault::WitnessCall(var.ns, var.name);
+            let fault = CheckFault::WitnessCall(var.ns, var.name);
 
             note(interp, test);
 
@@ -1352,12 +1355,12 @@ pub(crate) fn recur(
     looping.ends.push(looping.guards.len());
 
     if looping.unroll > 1 && looping.ends.len() > MAX_PATHS {
-        return Err(Error::from(Fault::UnrollPaths(looping.unroll)).at(looping.span));
+        return Err(Error::from(CheckFault::UnrollPaths(looping.unroll)).at(looping.span));
     }
 
     match looping.marker {
         Some(marker) => Ok(Recur::Marked(Value(Repr::Term(marker)))),
-        None => Err(Fault::Progress("pass").into()),
+        None => Err(CheckFault::Progress("pass").into()),
     }
 }
 
@@ -1373,7 +1376,7 @@ pub(crate) fn copied(interp: &mut Interpreter, index: usize) -> Result<()> {
 
             Ok(())
         }
-        None => Err(Fault::Progress("copy").into()),
+        None => Err(CheckFault::Progress("copy").into()),
     }
 }
 
@@ -1408,7 +1411,7 @@ pub(crate) fn finish(interp: &mut Interpreter, index: usize, value: Value) -> Re
     }
 
     if recurred(interp, &value) {
-        return Err(Error::from(Fault::NoExit).at(span));
+        return Err(Error::from(CheckFault::NoExit).at(span));
     }
 
     pinned_states(interp, index)?;
@@ -1585,7 +1588,7 @@ fn open(interp: &mut Interpreter, var: VarId, function: &Rc<Function>) -> Result
         };
 
         if binding.ty.is_none() {
-            return Err(Error::from(Fault::TableParameter(name)).at(binding.span));
+            return Err(Error::from(CheckFault::TableParameter(name)).at(binding.span));
         }
 
         params.push(placeholder(interp, SeedKind::Argument, name, binding.span)?);
@@ -1892,7 +1895,7 @@ fn scalar<'a>(
 }
 
 fn idle() -> Error {
-    Fault::Progress("check").into()
+    CheckFault::Progress("check").into()
 }
 
 fn start_passes(interp: &mut Interpreter, index: usize) -> Result<Vec<Value>> {
@@ -1911,7 +1914,7 @@ fn start_passes(interp: &mut Interpreter, index: usize) -> Result<Vec<Value>> {
         .any(|outer| outer.symbolic && outer.unroll > 1 && outer.table == table);
 
     if nested {
-        return Err(Error::from(Fault::UnrollNested).at(span));
+        return Err(Error::from(CheckFault::UnrollNested).at(span));
     }
 
     let Looping {
@@ -2150,7 +2153,7 @@ fn settle(interp: &mut Interpreter, index: usize) -> Result<bool> {
             })?;
 
             if !fits {
-                return Err(Error::from(Fault::Grows(binding.name)).at(binding.span));
+                return Err(Error::from(CheckFault::Grows(binding.name)).at(binding.span));
             }
         }
     }
@@ -2217,7 +2220,7 @@ fn join_leaf(
     let typed = matches!(known.kind, Kind::Word(_) | Kind::Field(_));
 
     if binding.ty.is_none() && bare && typed {
-        return Err(Fault::UntypedState(binding.name, known.kind.tag()).into());
+        return Err(CheckFault::UntypedState(binding.name, known.kind.tag()).into());
     }
 
     Ok(moved)
@@ -2387,7 +2390,7 @@ fn merge(interp: &mut Interpreter, test: Term, a: &Value, b: &Value, span: Span)
             let mut entries = Vec::with_capacity(x.entries().len());
             for ((p, v), (q, w)) in x.entries().iter().zip(y.entries()) {
                 if !key_eq(p, q, &mut interp.meter)? {
-                    return Err(Fault::ArmShapes.into());
+                    return Err(CheckFault::ArmShapes.into());
                 }
 
                 entries.push((p.clone(), merge(interp, test, v, w, span)?));
@@ -2399,12 +2402,12 @@ fn merge(interp: &mut Interpreter, test: Term, a: &Value, b: &Value, span: Span)
         }
         (Repr::List(_) | Repr::Vector(_) | Repr::Record(_) | Repr::Map(_), _)
         | (_, Repr::List(_) | Repr::Vector(_) | Repr::Record(_) | Repr::Map(_)) => {
-            Err(Fault::ArmShapes.into())
+            Err(CheckFault::ArmShapes.into())
         }
-        _ if numeric(a) || numeric(b) => Err(Fault::ArmShapes.into()),
+        _ if numeric(a) || numeric(b) => Err(CheckFault::ArmShapes.into()),
         _ => match key_eq(a, b, &mut interp.meter)? {
             true => Ok(a.clone()),
-            false => Err(Fault::Unselectable(Tag::of(a)).into()),
+            false => Err(CheckFault::Unselectable(Tag::of(a)).into()),
         },
     }
 }
@@ -2423,7 +2426,7 @@ fn choose(interp: &mut Interpreter, test: Term, a: &Value, b: &Value, span: Span
     };
 
     if let Some(tag) = joined {
-        return Err(Fault::UntypedArm(tag).into());
+        return Err(CheckFault::UntypedArm(tag).into());
     }
 
     if a.term().is_none() && b.term().is_none() && equal_numbers(a, b) {
