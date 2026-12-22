@@ -6,8 +6,9 @@ use heka_rt::field::Limbs;
 use heka_rt::shape::{Settled, range};
 
 use crate::eval::check::EffectKind;
-use crate::eval::fault::{Fault, Result};
+use crate::eval::fault::Result;
 use crate::eval::layout::Band;
+use crate::eval::layout::fault::LayoutFault;
 use crate::eval::schedule::{Height, Schedule};
 use crate::eval::stage::shape::Encoder;
 use crate::eval::stage::{Rows, Staged, Table};
@@ -273,7 +274,7 @@ impl Fill {
 
     fn put(&mut self, from: u32, to: u32, value: Limbs) -> Result<()> {
         if from < self.row || to >= self.height {
-            return Err(Fault::Rows.into());
+            return Err(LayoutFault::Rows.into());
         }
 
         while self.row < from {

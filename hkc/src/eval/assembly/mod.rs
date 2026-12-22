@@ -12,6 +12,7 @@ mod text;
 
 pub mod vectors;
 
+pub(super) mod fault;
 pub(super) mod rows;
 
 pub use certificate::Certificate;
@@ -42,7 +43,8 @@ use hekate_program::{
 
 use super::Interpreter;
 use super::check::{EffectKind, Signature};
-use super::fault::{self, Error, Fault, Result};
+use super::fault::{Error, Fault, Result, diagnostic};
+use super::layout::fault::LayoutFault;
 use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Lives, Start, Storage};
 use super::native;
 use super::prim::Build;
@@ -53,6 +55,7 @@ use crate::diag::Diagnostic;
 use crate::source::{SourceMap, Span};
 
 use bus::Buses;
+use fault::AssemblyFault;
 use rows::Grid;
 
 /// Constraint system and witness plan of every table of one layout.
@@ -103,7 +106,7 @@ impl Assembly {
         &'a self,
         interp: &'a Interpreter,
     ) -> core::result::Result<Rust<'a>, Diagnostic> {
-        Rust::new(self, interp).map_err(|error| fault::diagnostic(interp, error))
+        Rust::new(self, interp).map_err(|error| diagnostic(interp, error))
     }
 
     /// Builds the main table's circuit program, each called
@@ -124,7 +127,7 @@ impl Assembly {
             + 'static,
         <F as PackableField>::Packed: Copy + Send + Sync,
     {
-        let refused = |table, error| fault::diagnostic(interp, self.refused(table, None, error));
+        let refused = |table, error| diagnostic(interp, self.refused(table, None, error));
 
         let mut main = self
             .hosting::<F>(0)
@@ -182,7 +185,7 @@ impl Assembly {
         interp: &mut Interpreter,
         inputs: &[Value],
     ) -> core::result::Result<(ProgramInstance<F>, ProgramWitness<F>), Diagnostic> {
-        plan::witness(self, interp, inputs).map_err(|error| fault::diagnostic(interp, error))
+        plan::witness(self, interp, inputs).map_err(|error| diagnostic(interp, error))
     }
 
     /// Gives the circuit's non-static `inputs` as the types
@@ -195,7 +198,7 @@ impl Assembly {
         interp: &mut Interpreter,
         inputs: &[Value],
     ) -> core::result::Result<Vec<Value>, Diagnostic> {
-        plan::coerced(self, interp, inputs).map_err(|error| fault::diagnostic(interp, error))
+        plan::coerced(self, interp, inputs).map_err(|error| diagnostic(interp, error))
     }
 
     /// Returns the Rust path of each native the program
@@ -413,7 +416,7 @@ impl Assembly {
                 .find(|&degree| degree > BUDGET);
 
             if let Some(degree) = past {
-                let error = Error::from(Fault::Degree(degree));
+                let error = Error::from(AssemblyFault::Degree(degree));
                 return Err(match group.span {
                     Some(span) => error.at(span),
                     None => error,
@@ -614,7 +617,7 @@ impl Assembly {
     }
 
     fn refused(&self, table: usize, span: Option<Span>, error: errors::Error) -> Error {
-        let error = Error::from(Fault::Circuit(error));
+        let error = Error::from(AssemblyFault::Circuit(error));
         match span.or(self.sheets[table].defined) {
             Some(span) => error.at(span),
             None => error,
@@ -1045,7 +1048,7 @@ fn replay(layout: &Layout, table: usize, placed: &mut Placed) -> Result<()> {
                     let &(_, holder) = starts
                         .iter()
                         .find(|&&(at, _)| at == start + offset)
-                        .ok_or(Error::from(Fault::Reused))?;
+                        .ok_or(Error::from(AssemblyFault::Reused))?;
 
                     placed.view(holder, virtuals + offset);
                 }
@@ -1263,7 +1266,7 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
             None => streamed(layout, grid, placed, at as u32),
         };
 
-        let unplaced = || Error::from(Fault::Unplaced("^:public")).at(node.span);
+        let unplaced = || Error::from(AssemblyFault::Unplaced("^:public")).at(node.span);
 
         let (column, row) = slot.ok_or_else(unplaced)?;
         for limb in 0..node.ty.limbs() {
@@ -1272,7 +1275,7 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
         }
     }
 
-    let mut refused = None;
+    let mut refused: Option<(Fault, Span)> = None;
 
     grid.publishes(staged, &mut |at, iteration| {
         let effect = &staged.effects()[at as usize];
@@ -1287,7 +1290,10 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
 
         for &arg in &staged.args()[range(effect.args)] {
             let Arg::Term(term) = arg else {
-                refused = refused.or(Some((Fault::Unplaced("publish"), effect.span)));
+                refused = refused.or(Some((
+                    AssemblyFault::Unplaced("publish").into(),
+                    effect.span,
+                )));
                 continue;
             };
 
@@ -1301,8 +1307,16 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
                         pins.sites.push(effect.span);
                     }
                 }
-                (None, _) => refused = refused.or(Some((Fault::Unplaced("publish"), effect.span))),
-                (_, None) => refused = refused.or(Some((Fault::Unready("publish"), effect.span))),
+                (None, _) => {
+                    refused = refused.or(Some((
+                        AssemblyFault::Unplaced("publish").into(),
+                        effect.span,
+                    )))
+                }
+                (_, None) => {
+                    refused =
+                        refused.or(Some((LayoutFault::Unready("publish").into(), effect.span)))
+                }
             }
         }
     });

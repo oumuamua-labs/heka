@@ -8,13 +8,14 @@ use hekate_core::errors;
 use hekate_program::circuit::Col;
 use hekate_program::permutation::{EMIT_RANK_LABEL, PermutationCheckSpec, Side, Source};
 
-use crate::eval::fault::{Error, Fault, Result};
+use crate::eval::fault::{Error, Result};
 use crate::eval::layout::{Layout, Ports};
 use crate::eval::native::LINKED;
 use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, Scalar};
 use crate::source::Span;
 
+use super::fault::AssemblyFault;
 use super::{Placed, Sheet, intern, whole};
 
 #[derive(Debug, Default)]
@@ -294,7 +295,7 @@ fn column(layout: &Layout, placed: &Placed, node: u32) -> Result<(Key, Option<Ke
         _ => super::column(layout, placed, node),
     };
 
-    let column = column.ok_or_else(|| Error::from(Fault::Unplaced("bus")).at(data.span))?;
+    let column = column.ok_or_else(|| Error::from(AssemblyFault::Unplaced("bus")).at(data.span))?;
 
     Ok(match data.ty {
         Scalar::Field(Tower::B256) => (Key::Column(column), Some(Key::Column(column + 1))),

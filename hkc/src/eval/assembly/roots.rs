@@ -10,13 +10,15 @@ use heka_rt::plan::Columns;
 use heka_rt::shape::range;
 
 use crate::eval::check::{EffectKind, Protocol};
-use crate::eval::fault::{Error, Fault, Result};
+use crate::eval::fault::{Error, Result};
+use crate::eval::layout::fault::LayoutFault;
 use crate::eval::layout::{Gate, Lives, Start, entry_fault, form};
 use crate::eval::prim::{self, Entry, Faces, Gating, Need, Out, Roots, Trace};
 use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, Scalar, TermId};
 use crate::source::Span;
 
+use super::fault::AssemblyFault;
 use super::{Assembly, Demand, Kind, Written, tower, width};
 
 /// Tower coordinates of `X`, generator of `gf256` over `gf128`,
@@ -184,7 +186,7 @@ impl<B: Trace> Writer<'_, B> {
         let data = &staged.nodes()[node as usize];
         let op = form(data.op);
 
-        let refused = || Error::from(Fault::Faces(op)).at(data.span);
+        let refused = || Error::from(LayoutFault::Faces(op)).at(data.span);
 
         let args = staged.args()[range(data.args)]
             .get(..entry.operands())
@@ -313,7 +315,8 @@ impl<B: Trace> Writer<'_, B> {
         let layout = &assembly.layout;
         let staged = layout.schedule().staged();
         let data = &staged.nodes()[node as usize];
-        let unplaced = || Error::from(Fault::Unplaced("nth")).at(data.span);
+
+        let unplaced = || Error::from(AssemblyFault::Unplaced("nth")).at(data.span);
 
         let args = &staged.args()[range(data.args)];
 
@@ -388,7 +391,7 @@ impl<B: Trace> Writer<'_, B> {
         let staged = self.assembly.layout.schedule().staged();
         let data = &staged.nodes()[node as usize];
 
-        let unplaced = || Error::from(Fault::Unplaced("commit")).at(data.span);
+        let unplaced = || Error::from(AssemblyFault::Unplaced("commit")).at(data.span);
 
         let value = *staged.args()[range(data.args)]
             .first()
@@ -413,7 +416,7 @@ impl<B: Trace> Writer<'_, B> {
         }
 
         let Some(defined) = self.out.word else {
-            return Err(Error::from(Fault::Faces(form(data.op))).at(data.span));
+            return Err(Error::from(LayoutFault::Faces(form(data.op))).at(data.span));
         };
 
         let value = self.word(columns, data.ty, Row::This);
@@ -639,7 +642,7 @@ impl<B: Trace> Writer<'_, B> {
             }
 
             let Some(&arg) = staged.args()[range(effect.args)].first() else {
-                return Err(Error::from(Fault::Miscount("assert")).at(effect.span));
+                return Err(Error::from(LayoutFault::Miscount("assert")).at(effect.span));
             };
 
             let (kind, root) = match arg {
@@ -647,7 +650,7 @@ impl<B: Trace> Writer<'_, B> {
                     let operands = &staged.args()[range(staged.nodes()[term.index()].args)];
 
                     let (Some(&x), Some(&y)) = (operands.first(), operands.get(1)) else {
-                        return Err(Error::from(Fault::Miscount("assert=")).at(effect.span));
+                        return Err(Error::from(LayoutFault::Miscount("assert=")).at(effect.span));
                     };
 
                     let x = self.arg_word(x, "assert=", effect.span)?;
@@ -686,7 +689,7 @@ impl<B: Trace> Writer<'_, B> {
             let args = &staged.args()[range(call.args)];
 
             if args.len() != call.results.1 as usize {
-                return Err(Error::from(Fault::Miscount("call")).at(call.span));
+                return Err(Error::from(LayoutFault::Miscount("call")).at(call.span));
             }
 
             let gate = layout.selection().calls[at];
@@ -723,7 +726,7 @@ impl<B: Trace> Writer<'_, B> {
             let data = &staged.nodes()[stream as usize];
 
             let Some(&element) = staged.args()[range(data.args)].get(k as usize) else {
-                return Err(Error::from(Fault::Miscount("nth")).at(data.span));
+                return Err(Error::from(LayoutFault::Miscount("nth")).at(data.span));
             };
 
             let value = self.word(assembly.placed.values[stream as usize], data.ty, Row::This);
@@ -796,7 +799,7 @@ impl<B: Trace> Writer<'_, B> {
 
         match (self.words[local], count) {
             (Some(word), _) => Ok(word),
-            (None, 0) => Err(Error::from(Fault::Unplaced(reader)).at(span)),
+            (None, 0) => Err(Error::from(AssemblyFault::Unplaced(reader)).at(span)),
             (None, _) => Ok(prim::word_of(
                 self.backend,
                 Faces {
@@ -822,7 +825,7 @@ impl<B: Trace> Writer<'_, B> {
 
         match bit < count {
             true => Ok(self.bits[(first + bit) as usize]),
-            false => Err(Error::from(Fault::Unplaced(reader)).at(span)),
+            false => Err(Error::from(AssemblyFault::Unplaced(reader)).at(span)),
         }
     }
 

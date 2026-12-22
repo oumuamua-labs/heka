@@ -15,7 +15,7 @@ use hekate_core::trace::ColumnType;
 use hekate_program::permutation::Side;
 
 use crate::eval::Interpreter;
-use crate::eval::fault::{Error, Fault, Result};
+use crate::eval::fault::{Error, Result};
 use crate::eval::layout::Expansion;
 use crate::eval::native::{LINKED, Linked};
 use crate::eval::term::{Scalar, SeedKind};
@@ -24,6 +24,7 @@ use crate::eval::value::{Repr, Value};
 use crate::project::KEYWORDS;
 
 use super::bus::{Bus, Key, slot_label};
+use super::fault::AssemblyFault;
 use super::{Assembly, Pin, column_type};
 
 /// Fields of the binary tower in degree order, the
@@ -70,10 +71,10 @@ impl<'a> Rust<'a> {
             let name = match seed.name {
                 Some(name) => {
                     let rust = ident(interp.forest.name(name))
-                        .ok_or_else(|| refused(Fault::RustName(name)))?;
+                        .ok_or_else(|| refused(AssemblyFault::RustName(name)))?;
 
                     if reserved(&rust) || params.iter().any(|param: &Param| param.name == rust) {
-                        return Err(refused(Fault::RustClash(name)));
+                        return Err(refused(AssemblyFault::RustClash(name)));
                     }
 
                     rust
@@ -1176,7 +1177,7 @@ fn table_of(assembly: &Assembly, table: usize) -> Result<Table> {
                     .iter()
                     .rev()
                     .find(|&&(first, _)| first <= start)
-                    .ok_or(Fault::Rust(
+                    .ok_or(AssemblyFault::Rust(
                         "whole view of columns no expanded group commits",
                     ))?;
 
@@ -1233,7 +1234,7 @@ fn collect<'a>(
     interp: &Interpreter,
     ty: &'a Value,
     structs: &mut Vec<Struct<'a>>,
-) -> core::result::Result<(), Fault> {
+) -> core::result::Result<(), AssemblyFault> {
     match &ty.0 {
         Repr::Type(Type::Uint(_)) => Ok(()),
         Repr::Type(Type::Field(_)) => Ok(()),
@@ -1246,10 +1247,10 @@ fn collect<'a>(
 
             let mut fields: Vec<String> = Vec::with_capacity(data.fields.len());
             for &(field, ref ty) in &data.fields {
-                let rust = ident(names.name(field)).ok_or(Fault::RustName(field))?;
+                let rust = ident(names.name(field)).ok_or(AssemblyFault::RustName(field))?;
 
                 if fields.contains(&rust) {
-                    return Err(Fault::RustClash(field));
+                    return Err(AssemblyFault::RustClash(field));
                 }
 
                 fields.push(rust);
@@ -1267,11 +1268,11 @@ fn collect<'a>(
                 && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
 
             if !printable {
-                return Err(Fault::RustName(data.name));
+                return Err(AssemblyFault::RustName(data.name));
             }
 
             if structs.iter().any(|known| known.name == name) {
-                return Err(Fault::RustClash(data.name));
+                return Err(AssemblyFault::RustClash(data.name));
             }
 
             structs.push(Struct {
@@ -1285,7 +1286,7 @@ fn collect<'a>(
         }
         _ => match types::array(ty) {
             Some((element, _)) => collect(interp, element, structs),
-            None => Err(Fault::Rust("type")),
+            None => Err(AssemblyFault::Rust("type")),
         },
     }
 }
@@ -1310,14 +1311,14 @@ fn published<'a>(
         let ty = effect
             .ty
             .and_then(|at| assembly.signature.published.get(at as usize))
-            .ok_or_else(|| refused(Fault::Rust("published value")))?;
+            .ok_or_else(|| refused(AssemblyFault::Rust("published value")))?;
 
         collect(interp, ty, structs).map_err(refused)?;
 
         let grouped = match count {
             1 => ty.clone(),
             _ => Value::vector(vec![ty.clone(), Value::count(count)])
-                .map_err(|_| refused(Fault::Rust("published value")))?,
+                .map_err(|_| refused(AssemblyFault::Rust("published value")))?,
         };
 
         published.push((grouped, count as u32));

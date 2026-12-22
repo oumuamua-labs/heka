@@ -20,6 +20,7 @@ use crate::eval::Interpreter;
 use crate::eval::check::Protocol;
 use crate::eval::fault::{Error, Fault, Result, Tag};
 use crate::eval::layout;
+use crate::eval::layout::fault::LayoutFault;
 use crate::eval::native::LINKED;
 use crate::eval::prim::{Build, Entry};
 use crate::eval::stage::{self, Constant, Staged};
@@ -75,7 +76,7 @@ impl Lowering<'_> {
                 _ => (plan::Op::Zero, (0, 0)),
             },
             Op::Gather if args.is_empty() => {
-                return Err(Error::from(Fault::Miscount("nth")).at(data.span));
+                return Err(Error::from(LayoutFault::Miscount("nth")).at(data.span));
             }
             Op::Gather => (
                 plan::Op::Gather,
