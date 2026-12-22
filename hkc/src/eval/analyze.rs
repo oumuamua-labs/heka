@@ -11,7 +11,7 @@ use super::expr::{
     Bind, Binding, Capture, Clause, Def, DefKind, ExprId, Lambda, LambdaId, Marks, Node, Shape,
     Slice, StructDef,
 };
-use super::fault::{Error, Fault, Result};
+use super::fault::{Error, Fault, Result, counted};
 use super::layout::{Budget, Override, PINNED, Storage};
 use super::machine::{apply, constant, expand_macro};
 use super::prim::Need;
@@ -22,6 +22,97 @@ use super::{Interpreter, Known, VarId};
 /// What `:budget` takes, as its refusals name it.
 const BUDGET_FORM: &str = "`{:bytes-per-row count :terms-per-cell count}`, \
                            either key or both, count 1 or more";
+
+/// Tells why the analyzer stopped on a fault evaluation does not raise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnalysisFault {
+    /// Qualified symbol naming loaded namespace not required here.
+    Unrequired(Sym),
+
+    /// Private var named from another namespace, by namespace and name.
+    Private(Sym, Sym),
+
+    /// Form defining var below the top level of namespace.
+    Nested(Sym),
+
+    /// `recur` with wrong number of values.
+    RecurArity { expected: u32, got: u32 },
+
+    /// Syntax quote inside another.
+    NestedQuote,
+
+    /// Qualified symbol where local name goes.
+    Qualified(Sym),
+
+    /// Definition named with character outside printable ASCII.
+    Ascii(Sym),
+
+    /// Forms nested deeper than the analyzer allows once macros expanded.
+    Nesting(u64),
+
+    /// `hint` whose form carries no `^:unsafe`.
+    UnmarkedHint,
+
+    /// `^:unsafe` on form other than `hint`.
+    StrayUnsafe,
+}
+
+impl AnalysisFault {
+    /// Gives the message of the fault's diagnostic, without its notes.
+    pub(crate) fn message(self, interp: &Interpreter) -> String {
+        let name = |sym: Sym| interp.forest.name(sym);
+
+        match self {
+            Self::Unrequired(sym) => format!(
+                "`{}` is loaded, and this namespace does not require it",
+                name(sym)
+            ),
+            Self::Private(ns, sym) => {
+                format!("`{}/{}` is private to `{}`", name(ns), name(sym), name(ns))
+            }
+            Self::Nested(form) => format!(
+                "`{}` defines a var only at the top level of a namespace",
+                name(form)
+            ),
+            Self::RecurArity { expected, got } => {
+                format!(
+                    "`recur` takes {} here, got {got}",
+                    counted(expected.into(), "value")
+                )
+            }
+            Self::NestedQuote => String::from("syntax quote inside another is not supported"),
+            Self::Qualified(sym) => format!(
+                "`{}` is qualified, and a local name has no namespace",
+                name(sym)
+            ),
+            Self::Ascii(sym) => format!(
+                "`{}` cannot name a definition: a definition's qualified name enters bus ids, \
+                 which take printable ASCII only",
+                name(sym)
+            ),
+            Self::Nesting(limit) => {
+                format!("forms nest deeper than {limit} levels once their macros expand")
+            }
+            Self::UnmarkedHint => String::from(
+                "`hint` leaves its value to the prover: mark the form `^:unsafe (hint ...)`, \
+                 or compute the value through a primitive that fixes it",
+            ),
+            Self::StrayUnsafe => String::from("`^:unsafe` marks a `hint` form and nothing else"),
+        }
+    }
+}
+
+impl From<AnalysisFault> for Fault {
+    fn from(fault: AnalysisFault) -> Self {
+        Self::Analysis(fault)
+    }
+}
+
+impl From<AnalysisFault> for Error {
+    fn from(fault: AnalysisFault) -> Self {
+        Fault::Analysis(fault).into()
+    }
+}
 
 /// The next step of the analyzer.
 enum Mode {
@@ -480,7 +571,7 @@ impl<'a> Analyzer<'a> {
 
         if !self.atom(datum) {
             if self.nesting == MAX_DEPTH {
-                return Err(fail(Fault::Nesting(u64::from(MAX_DEPTH)), span));
+                return Err(fail(AnalysisFault::Nesting(u64::from(MAX_DEPTH)), span));
             }
 
             self.nesting += 1;
@@ -647,7 +738,7 @@ impl<'a> Analyzer<'a> {
         let hint = self.head(datum) == Some(self.known.hint);
 
         if hint && !self.marked(datum)? {
-            return Err(fail(Fault::UnmarkedHint, span));
+            return Err(fail(AnalysisFault::UnmarkedHint, span));
         }
 
         match self.interp.forest.kind(datum) {
@@ -753,7 +844,7 @@ impl<'a> Analyzer<'a> {
                 && [known.def, known.defmacro, known.defcircuit, known.defstruct]
                     .contains(&head) =>
             {
-                Err(fail(Fault::Nested(head), span))
+                Err(fail(AnalysisFault::Nested(head), span))
             }
             _ if head == known.quote => match count {
                 2 => self.constant(self.item(items, 1), span),
@@ -1134,7 +1225,7 @@ impl<'a> Analyzer<'a> {
         let got = (self.count(items) - 1) as u32;
 
         if got != expected {
-            return Err(fail(Fault::RecurArity { expected, got }, span));
+            return Err(fail(AnalysisFault::RecurArity { expected, got }, span));
         }
 
         self.items(items, 1, Build::Recur(span))
@@ -1583,7 +1674,7 @@ impl<'a> Analyzer<'a> {
         let span = self.interp.forest.span(datum);
 
         if self.marked(datum)? {
-            return Err(fail(Fault::StrayUnsafe, span));
+            return Err(fail(AnalysisFault::StrayUnsafe, span));
         }
 
         let (shape, items) = match self.interp.forest.kind(datum) {
@@ -1601,7 +1692,7 @@ impl<'a> Analyzer<'a> {
             Kind::Quoted(Quote::Splice, _) => {
                 return Err(fail(Fault::Form("~@", "a collection around it"), span));
             }
-            Kind::Quoted(Quote::Syntax, _) => return Err(fail(Fault::NestedQuote, span)),
+            Kind::Quoted(Quote::Syntax, _) => return Err(fail(AnalysisFault::NestedQuote, span)),
             Kind::Quoted(Quote::Plain, inner) => {
                 let quote = Value(Repr::Symbol(Symbol::plain(self.known.quote)));
                 let head = self.push(Node::Const(quote), span)?;
@@ -1898,7 +1989,10 @@ impl<'a> Analyzer<'a> {
 
     fn typed(&mut self, pattern: Datum, fill: Fill) -> Result<Option<(Datum, Wait)>> {
         if self.marked(pattern)? {
-            return Err(fail(Fault::StrayUnsafe, self.interp.forest.span(pattern)));
+            return Err(fail(
+                AnalysisFault::StrayUnsafe,
+                self.interp.forest.span(pattern),
+            ));
         }
 
         match self.annotation(pattern)? {
@@ -2318,7 +2412,7 @@ impl<'a> Analyzer<'a> {
         let (ns, local) = self.split(sym)?;
 
         if ns.is_some_and(|ns| ns != self.interp.namespace_name()) {
-            return Err(fail(Fault::Qualified(sym), span));
+            return Err(fail(AnalysisFault::Qualified(sym), span));
         }
 
         let printable = self
@@ -2329,11 +2423,17 @@ impl<'a> Analyzer<'a> {
             .all(|byte| byte.is_ascii_graphic());
 
         if !printable {
-            return Err(fail(Fault::Ascii(local), self.interp.forest.span(name)));
+            return Err(fail(
+                AnalysisFault::Ascii(local),
+                self.interp.forest.span(name),
+            ));
         }
 
         if self.marked(name)? {
-            return Err(fail(Fault::StrayUnsafe, self.interp.forest.span(name)));
+            return Err(fail(
+                AnalysisFault::StrayUnsafe,
+                self.interp.forest.span(name),
+            ));
         }
 
         let var = self.interp.define(self.interp.current, local)?;
@@ -2480,7 +2580,7 @@ impl<'a> Analyzer<'a> {
         let var = self.interp.var(id);
 
         match var.private && var.ns != self.interp.namespace_name() {
-            true => Err(fail(Fault::Private(var.ns, var.name), span)),
+            true => Err(fail(AnalysisFault::Private(var.ns, var.name), span)),
             false => Ok(id),
         }
     }
@@ -2489,7 +2589,7 @@ impl<'a> Analyzer<'a> {
         match ns {
             Some(qualifier) if self.interp.scope(qualifier).is_none() => {
                 match self.interp.namespace(qualifier) {
-                    Some(_) => Fault::Unrequired(qualifier),
+                    Some(_) => AnalysisFault::Unrequired(qualifier).into(),
                     None => Fault::UnknownNamespace(qualifier),
                 }
             }
@@ -2555,7 +2655,10 @@ impl<'a> Analyzer<'a> {
             let hint = hints && self.head(datum) == Some(self.known.hint);
 
             if !hint && self.marked(datum)? {
-                return Err(fail(Fault::StrayUnsafe, self.interp.forest.span(datum)));
+                return Err(fail(
+                    AnalysisFault::StrayUnsafe,
+                    self.interp.forest.span(datum),
+                ));
             }
 
             let forest = &self.interp.forest;
@@ -2748,7 +2851,7 @@ impl<'a> Analyzer<'a> {
             }
             Kind::Symbol(sym) => match self.split(sym)? {
                 (None, name) => Ok(name),
-                (Some(_), _) => Err(fail(Fault::Qualified(sym), span)),
+                (Some(_), _) => Err(fail(AnalysisFault::Qualified(sym), span)),
             },
             _ => Err(fail(Fault::Form("a binding", "a symbol"), span)),
         }
@@ -2848,6 +2951,8 @@ pub(crate) fn marks(interp: &mut Interpreter, datum: Datum) -> Result<()> {
     Analyzer::new(interp).stray(datum, true)
 }
 
-fn fail(fault: Fault, span: Span) -> Error {
-    Error::from(fault).at(span)
+fn fail(fault: impl Into<Error>, span: Span) -> Error {
+    let error: Error = fault.into();
+
+    error.at(span)
 }

@@ -26,6 +26,35 @@ const MAIN_ROWS: u32 = 1 << MAX_FOLD_ARITY_LOG;
 /// The scope of table top, outside every loop.
 const TOP: u32 = u32::MAX;
 
+/// Tells why scheduling stopped, or why a later
+/// pass stopped on a fault scheduling also raises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScheduleFault {
+    /// Table that outgrows 2^31 rows.
+    TableRows,
+}
+
+impl ScheduleFault {
+    /// Gives the message of the fault's diagnostic, without its notes.
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::TableRows => String::from("table outgrows 2^31 rows"),
+        }
+    }
+}
+
+impl From<ScheduleFault> for Fault {
+    fn from(fault: ScheduleFault) -> Self {
+        Self::Schedule(fault)
+    }
+}
+
+impl From<ScheduleFault> for Error {
+    fn from(fault: ScheduleFault) -> Self {
+        Fault::Schedule(fault).into()
+    }
+}
+
 /// Staged graph with its rows. Each table stacks blocks of equal rows,
 /// and each loop, node and call counts its row from its scope's block.
 #[derive(Debug)]
@@ -367,7 +396,7 @@ impl Timeline {
                 let total = u64::from(target.blocks) + emits;
 
                 if total * u64::from(target.block) > u64::from(MAX_ROWS) {
-                    return Err(Error::from(Fault::TableRows).at(call.span));
+                    return Err(Error::from(ScheduleFault::TableRows).at(call.span));
                 }
 
                 target.blocks = total as u32;
@@ -667,5 +696,5 @@ fn caller_rows(protocol: Protocol) -> u32 {
 
 fn bounded(rows: Option<u32>, span: Span) -> Result<u32> {
     rows.filter(|&rows| rows <= MAX_ROWS)
-        .ok_or_else(|| Error::from(Fault::TableRows).at(span))
+        .ok_or_else(|| Error::from(ScheduleFault::TableRows).at(span))
 }
