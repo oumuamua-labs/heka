@@ -34,6 +34,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- The public inputs G's run reads, in slot order with their types, are the checker's
 `publicInputs` of the table. -/
 theorem publicInputs_map (env : Env) :
@@ -92,8 +94,9 @@ theorem run_eq {g : Graph} {pl : Graph.Placed} (hpl : g.placed[0]? = some pl)
 
 /-- On a program `check` accepts, every trace Π satisfies holds a run of G that publishes the
 trace's public vector. Where G has no hint, the run takes no choice. -/
-theorem main_run {g : Graph} {π : Program} {c : Certificate} (hcheck : check g π c = .ok ())
-    {hs : Heights} {x : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π hs x T) :
+theorem main_run {g : Graph} {π : Program} {c : Certificate}
+    (hcheck : check g π c cutBound = .ok ()) {hs : Heights} {x : List GF256}
+    {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π hs x T) :
     ∃ inputs cs, (g.run inputs cs).map (·.flatMap publicLimbs) = some x ∧
       (Hintless g → cs = []) := by
   obtain ⟨hfuel, -, hseats, -, -, -, ⟨hgt, body, hhead, hb1⟩, -, -⟩ := check_ok hcheck
@@ -118,7 +121,9 @@ theorem main_run {g : Graph} {π : Program} {c : Certificate} (hcheck : check g 
         (Graph.layout inputs)) = true := by
     rw [hfit, htyped _ htab.symm hbase.symm, Bool.and_self]
   obtain ⟨cells, hslots, hpub, hrows⟩ := hS.boundaries_pub hsat hidx0
-  obtain ⟨inParts, entries, pubParts, hsplit, hin, hwalk, hcells⟩ := slots_split hslots
+  obtain ⟨inParts, entries, pubParts, hsplit, hin, hwalk, hcells⟩ :=
+    slots_split hS.facts.context hS.facts.classesOk hS.facts.loopsLen
+      (congrArg Env.classIndex hS.facts.envOf) hslots
   obtain ⟨cs, X, hrun, hX⟩ := hS.top_published hcheck hsat hidx0 hpl htape (fueled_main hfuel)
     ⟨#[], #[], #[], []⟩ hwalk
   obtain ⟨results, hrun0⟩ := hrun []
@@ -142,14 +147,16 @@ theorem main_run {g : Graph} {π : Program} {c : Certificate} (hcheck : check g 
   · have := (run_keeps hg _).1 _ _ _ _ _ ⟨0, hpl⟩ hrun0
     simpa using this.symm
 
-/-- heka's checker is sound in the relational form. -/
-theorem relational : Relational fun g π c => check g π c = .ok () := by
+/-- heka's checker is sound in the relational form, whatever bound it runs with. -/
+theorem relational (cutBound : ℕ) : Relational fun g π c => check g π c cutBound = .ok () := by
   intro g π c hacc hs x T hsat
   obtain ⟨inputs, cs, hrun, -⟩ := main_run hacc hsat
   exact ⟨inputs, cs, hrun⟩
 
-/-- heka's checker is sound in the deterministic form, for a G with no hint. -/
-theorem deterministic : Deterministic fun g π c => check g π c = .ok () := by
+/-- heka's checker is sound in the deterministic form,
+for a G with no hint, whatever bound it runs with. -/
+theorem deterministic (cutBound : ℕ) :
+    Deterministic fun g π c => check g π c cutBound = .ok () := by
   intro g π c hg hacc hs x T hsat
   obtain ⟨inputs, cs, hrun, hcs⟩ := main_run hacc hsat
   rw [hcs hg] at hrun

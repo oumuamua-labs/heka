@@ -35,6 +35,6 @@ theorem verdict_sound {stage preimage certificate : ByteArray} {g : Graph}
       ∀ hs x T, Sat π hs x T →
         ∃ inputs hints, (g.run inputs hints).map (·.flatMap publicLimbs) = some x := by
   obtain ⟨hg, hpre, hπ, hc, hok⟩ := verdict_accepted h
-  exact ⟨hg, hpre, hπ, hc, fun hs x T hsat => relational g π c hok hs x T hsat⟩
+  exact ⟨hg, hpre, hπ, hc, fun hs x T hsat => relational _ g π c hok hs x T hsat⟩
 
 end Heka.Sound

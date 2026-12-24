@@ -12,14 +12,15 @@ public import Statement
 /-!
 # heka-check's verdict
 
-The end theorems speak of `Heka.Check.check`, and `heka-check` reads three files. `verdict` is the
-decision it reaches from their bytes alone, which ties the binary to the theorems. It decodes G
-with `Statement.Graph.decode`, the preimage with `Hekate.Preimage.decode` at 32 bytes per field
-element, the width of the `Block256` programs hkc builds, and C with `Heka.Certificate.decode`. It
-projects Π with `Stream.program`, which refuses a bus id that is not UTF-8 and a main table whose
-written column count differs from its expander's, and accepts where the checker accepts G, Π and
-C. An accepted verdict names exactly what the decoders read and the checker accepted
-(`verdict_accepted`), and `Heka.Sound.verdict_sound` proves what that acceptance gives.
+The end theorems speak of `Heka.Check.check`, and `heka-check` reads three files. `verdict` is
+the decision it reaches from their bytes alone, which ties the binary to the theorems. It decodes
+G with `Statement.Graph.decode`, the preimage with `Hekate.Preimage.decode` at 32 bytes per field
+element, the width of the `Block256` programs hkc builds, and C with `Heka.Certificate.decode`.
+It projects Π with `Stream.program`, which refuses a bus id that is not UTF-8 and a main
+table whose written column count differs from its expander's, and accepts where the checker
+accepts G, Π and C, run with the bytes of the three files as its bound on the pieces of
+every cut. An accepted verdict names exactly what the decoders read and the checker
+accepted (`verdict_accepted`), and `Heka.Sound.verdict_sound` proves what that acceptance gives.
 -/
 
 @[expose] public section
@@ -58,7 +59,7 @@ def verdict (stage preimage certificate : ByteArray) : Verdict :=
     match s.program with
     | none => .unprojected
     | some π =>
-      match Check.check g π c with
+      match Check.check g π c (stage.size + preimage.size + certificate.size) with
       | .ok () => .accepted g s π c
       | .error r => .refused r
 
@@ -69,15 +70,15 @@ def certificateFault (s : List Char) : String :=
   | none => "does not parse as a certificate"
   | some c => s!"parses, and departs from its canonical text at line {departure s c.encode}"
 
-/-- An accepted verdict: the files decode to G, the stream,
-its program Π and C, and the checker accepts G, Π and C. -/
+/-- Where the verdict accepts, the files decode to G, the stream, its program
+Π and C, and the checker, bounded by the files' bytes, accepts G, Π and C. -/
 theorem verdict_accepted {stage preimage certificate : ByteArray} {g : Graph}
     {s : Preimage.Stream} {π : Program} {c : Certificate}
     (h : verdict stage preimage certificate = .accepted g s π c) :
     (String.fromUTF8? stage).bind (Graph.decode ·.toList) = some g ∧
       Preimage.decode 32 (by decide) (bytesOf preimage) = some s ∧ s.program = some π ∧
       (String.fromUTF8? certificate).bind (Certificate.decode ·.toList) = some c ∧
-      Check.check g π c = .ok () := by
+      Check.check g π c (stage.size + preimage.size + certificate.size) = .ok () := by
   unfold verdict at h
   split at h
   · cases h

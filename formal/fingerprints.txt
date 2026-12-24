@@ -1,5 +1,5 @@
-62184a20b15fb523 Heka.Sound.deterministic
-8be755eb401cefa3 Heka.Sound.relational
+ddb5a1621e7f93b1 Heka.Sound.deterministic
+d5bb003e18da1c35 Heka.Sound.relational
 55ea495cacda0c50 Heka.Sound.verdict_sound
 29100e46cab85a85 Heka.bytesOf
 2a374c6f1c51e43f Statement.Deterministic
