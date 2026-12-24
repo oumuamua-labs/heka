@@ -116,4 +116,23 @@ circuit = "app.hinted/thirds"
 name = "halves"
 circuit = "app.hinted/halves"
 
+[[package.metadata.heka.instance]]
+name = "nested"
+circuit = "app.loops/nested"
+statics = ["1024"]
+
+[[package.metadata.heka.instance]]
+name = "coprime"
+circuit = "app.loops/coprime"
+statics = ["64"]
+
+[[package.metadata.heka.instance]]
+name = "tabled"
+circuit = "app.loops/tabled"
+
+[[package.metadata.heka.instance]]
+name = "repeated"
+circuit = "app.loops/repeated"
+statics = ["16"]
+
 [workspace]
