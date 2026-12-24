@@ -29,9 +29,9 @@ the cut of its blocks (`squeezed`) or of its emits (`clipped`) to no piece, and 
 must be refused in that bound's words. G with every node marked fixed (`phases`) must
 be accepted, because G's run reads no phase and the checker may not read one either.
 
-The suite's programs hold no loop inside a loop, no stream of listed elements and no fixed
-column of G placed as a word, which leaves the checks of those without a site. Tables of
-G built by hand give them one and run first, each described by its own doc. Liveness must
+The suite's programs hold loops inside loops and a stream of listed elements but no fixed
+column of G placed as a word, and some departures come from no mutant of an instance. Tables of
+G built by hand give those a site and run first, each described by its own doc. Liveness must
 accept two of them (`caseLiveness`), in which the passes of loop `O` differ only in how
 a loop inside it runs, and refuse each, in the words of a guard that does not mark, once
 its cuts leave out the run conditions of the loops inside a loop, which shows that the cut
@@ -410,11 +410,13 @@ def lifted (g : Graph) (c : Certificate) (π : Program) : Option (Certificate ×
   guard (st.node < b.rows.length)
   pure ({ c with seats := .placed 0 o h { b with rows := b.rows.set st.node 1 } :: rest }, π)
 
-/-- Shape moved one row on. -/
+/-- Shape moved by one row, later where it places runs or entries and earlier where it
+repeats a pattern or lists each row's value, whose first value then wraps round to its end. -/
 def shifted : FixedShape → Option FixedShape
   | .cadence stride count origin values => some (.cadence stride count (origin + 1) values)
   | .sparse entries => some (.sparse (entries.map fun (r, v) => (r + 1, v)))
-  | .segments (s :: rest) => some (.segments ({ s with origin := s.origin + 1 } :: rest))
+  | .segments segs@(_ :: _) =>
+    some (.segments (segs.map fun s => { s with origin := s.origin + 1 }))
   | .periodic period (v :: vs) => some (.periodic period (vs ++ [v]))
   | .dense (v :: vs) => some (.dense (vs ++ [v]))
   | _ => none
@@ -1123,9 +1125,9 @@ def caseLiveness (g : Graph) (b : Certificate.Body) (stripped : Bool) : Except R
   let some table := g.tables.head? | throw (.graph "the case holds no table")
   let base : Base := ⟨0, 0, 0, 0⟩
   let lcs ← if stripped then
-      let sc := { Scopes.of table base with inside := #[], conditioned := #[] }
+      let sc := { Scopes.of table base b with inside := #[], conditioned := #[] }
       (table.loops.zip b.loops).zipIdx.foldlM (init := #[]) fun lcs ((L, l), k) => do
-        pure (lcs.push (← loopClasses cx 0 table base sc b [] caseBound #[] lcs L l k))
+        pure (lcs.push (← loopClasses cx 0 table base sc [] caseBound #[] lcs L l k))
     else passClasses cx 0 table base b [] caseBound
   discard <| classLiveness (Env.of cx 0 table base b lcs)
 
