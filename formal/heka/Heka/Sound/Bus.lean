@@ -183,19 +183,6 @@ theorem periodic_marks {period n : ℕ} {values : List GF256} (h0 : period ≠ 0
   have hout : ¬ (x < 0 ∨ 0 + 2 ^ m * (2 ^ n / 2 ^ m) ≤ x) := by omega
   simp only [hs', hout, ↓reduceIte, Nat.sub_zero]
 
-theorem insertRow_perm (r : ℕ) : ∀ (l : List ℕ), (insertRow r l).Perm (r :: l)
-  | [] => List.Perm.refl _
-  | s :: rest => by
-    unfold insertRow
-    split
-    · exact List.Perm.refl _
-    · exact ((insertRow_perm r rest).cons s).trans (List.Perm.swap r s rest)
-
-/-- `sortRows` reorders its rows. -/
-theorem sortRows_perm : ∀ (l : List ℕ), (sortRows l).Perm l
-  | [] => List.Perm.refl _
-  | r :: rest => (insertRow_perm r (sortRows rest)).trans ((sortRows_perm rest).cons r)
-
 theorem sum_filter_row {entries : List (ℕ × GF256)} (hnd : (entries.map Prod.fst).Nodup)
     (x : ℕ) :
     ((entries.filter fun e => e.1 = x).map Prod.snd).sum =
