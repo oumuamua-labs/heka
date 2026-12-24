@@ -19,25 +19,60 @@ exists for in its own words, which are the words a user reads when `hkc build` f
 Each mutant changes an accepted instance in one place, in Π, C or G, and the checker
 must refuse it in the words of the check it breaks (`expected`). A refusal in other
 words is reported misplaced. A change to the decoded program stands for a change to its
-bytes, since the preimage's laws make the two the same. Four runs keep the instance and
-tighten one of the checker's bounds instead, Π's budget, G's budget or the cap to no terms
-(`mainWithin`) or one lowering's cap to a term below what it builds (`narrowed`), and each
-must be refused in that bound's words. G with every node marked fixed (`phases`) must be
-accepted, because G's run reads no phase and the checker may not read one either.
+bytes, since the preimage's laws make the two the same. Every check runs under
+the bound on the pieces of each cut that `heka-check` takes from the instance's three
+files. Seven runs keep the instance and tighten one of the checker's bounds instead,
+Π's budget, G's budget or the cap to no terms (`mainWithin`), one lowering's cap to
+a term below what it builds (`narrowed`), each loop's cut to a piece below the most
+a loop of the main table takes (`pinched`) or, where the main table holds no loop,
+the cut of its blocks (`squeezed`) or of its emits (`clipped`) to no piece, and each
+must be refused in that bound's words. G with every node marked fixed (`phases`) must
+be accepted, because G's run reads no phase and the checker may not read one either.
 
-`heka-mutants [--seconds SECONDS] INSTANCE...` names each instance by the path its stage, preimage
-and certificate share without their extensions, and requires heka-check to accept the instance
-before changing it. A mutant the instance has no site for is reported as none. The run fails with
-exit code 1 on an accepted or misplaced mutant, on a mutant no instance has a site for, and on
+The suite's programs hold no loop inside a loop, no stream of listed elements and no fixed
+column of G placed as a word, which leaves the checks of those without a site. Tables of
+G built by hand give them one and run first, each described by its own doc. Liveness must
+accept two of them (`caseLiveness`), in which the passes of loop `O` differ only in how
+a loop inside it runs, and refuse each, in the words of a guard that does not mark, once
+its cuts leave out the run conditions of the loops inside a loop, which shows that the cut
+reads them. Each other case must be refused in the words of one check, by the checks that
+read of Π only the columns their seat pins (`caseChecks`). Some state counts far past
+every instance, which the checks must refuse off their classes, within the run's budget.
+
+Every expected phrase is printed by one check alone, and names the check that refused.
+Some refusals no run reaches, kept from firing by an earlier check that refuses
+the same departure or by the checker's own bookkeeping, whatever its input. Among
+them are a pass no class holds (`Env.pointOf`, `columnReads`), a publish on a pass
+its scope lacks (`slots`), a class the sweep finds a node live in that its scope
+lacks, that the node does not run in or that a read of the node reaches unmarked
+(`classLiveness`), a recorded read the copies place on no pass (`copiesClasses`),
+a column a seat pins that Π does not fix (`valuesClasses`) and an entry with no
+lowering after G's typing found one (`nodeFaces`). A live read of a node no table
+holds, or of a fixed column G lacks, meets G's own checks first, and a gate on
+a selector C gives no control bit meets C's records first. `inBlockClasses` refuses
+no read past its block, as a read lands on its target's own row, which it checks
+first, or on a row its copies run to, which `carried` holds inside the block.
+
+`heka-mutants [--seconds SECONDS] INSTANCE...` names each instance by the path its stage,
+preimage and certificate share without their extensions, and requires heka-check to accept
+the instance before changing it. A mutant the instance has no site for is reported as none.
+The run fails with exit code 1 on a case built by hand whose outcome departs, on an accepted
+or misplaced mutant, on a mutant no instance has a site for, and on the cases built by hand or
 an instance whose checks pass their budget of five minutes, or of the seconds `--seconds` names.
 
-A run that passes has seen every check refuse, in its own words, a change made for
-it to a real instance, and the checker accept the one change that breaks nothing within its bounds.
+A run that passes has seen each mutant and case refused in the words of the check it departs from,
+and the checker accept the one change that breaks nothing within its bounds and both liveness cases.
 -/
 
 @[expose] public section
 
 open Statement Hekate Heka Heka.Check
+
+/-- Reads of the fixed columns a seat of G's table at offsets `o` pins in
+Π's main table, at height `h` in `2 ^ n` rows, as `checkSeat` builds them. -/
+def seatReadsOf (g : Graph) (π : Program) (o : Certificate.Offsets) (h : Certificate.Height)
+    (n : ℕ) (b : Certificate.Body) : List FixedRead :=
+  fixedRows (seatFixed π.main o (fixedColumns (Context.of g) π.main o.columns b).length) h n
 
 /-- Root `i` of the table replaced by a zero, which holds on every trace. -/
 def zeroRoot (t : Hekate.Table) (i : ℕ) : Option Hekate.Table := do
@@ -205,9 +240,103 @@ def idle (g : Graph) : Option Graph := do
   let guarded : Graph.Table := { t with guards := (m, .never) :: t.guards.filter (·.1 != m) }
   pure { g with tables := g.tables.set i guarded }
 
-/-- The main table's first committed face with a word and bits and no `packed` roots, its top bit
-column a zero column instead, which Π fixes to zero: a face of fewer bits than its value, the
-main table its only seat. -/
+/-- G with the second tape of its first table of two or more moved to end on
+the first tape's last slot, which both streams then read. -/
+def overlap (g : Graph) : Option Graph := do
+  let (i, t) ← g.tables.zipIdx.findSome? fun (t, i) =>
+    if 2 ≤ t.tapes.length then some (i, t) else none
+  let (_, a) ← t.tapes[0]?
+  let (m, b) ← t.tapes[1]?
+  guard (0 < a.count ∧ 0 < b.count ∧ 0 ≤ a.stride ∧ 0 ≤ b.stride)
+  let last := a.base + a.stride.toNat * (a.count - 1)
+  let span := b.stride.toNat * (b.count - 1)
+  guard (span ≤ last)
+  let moved : Graph.Table := { t with tapes := t.tapes.set 1 (m, { b with base := last - span }) }
+  pure { g with tables := g.tables.set i moved }
+
+/-- G with the second input of its first table of two or more moved onto the first's slot. -/
+def repeated (g : Graph) : Option Graph := do
+  let (i, t, inputs) ← g.tables.zipIdx.findSome? fun (t, i) =>
+    let inputs := t.nodes.zipIdx.filterMap fun (node, k) =>
+      match node.op with
+      | .input slot => some (k, slot)
+      | _ => none
+    if 2 ≤ inputs.length then some (i, t, inputs) else none
+  let (_, slot) ← inputs[0]?
+  let (k, _) ← inputs[1]?
+  let node ← t.nodes[k]?
+  let moved : Graph.Table := { t with nodes := t.nodes.set k { node with op := .input slot } }
+  pure { g with tables := g.tables.set i moved }
+
+/-- G with its first tape of two or more elements reading its first slot for each of them. -/
+def stalled (g : Graph) : Option Graph := do
+  let (i, j) ← g.tables.zipIdx.findSome? fun (t, i) =>
+    t.tapes.zipIdx.findSome? fun ((_, tape), j) => if 2 ≤ tape.count then some (i, j) else none
+  let t ← g.tables[i]?
+  let (n, tape) ← t.tapes[j]?
+  let still : Graph.Table := { t with tapes := t.tapes.set j (n, { tape with stride := 0 }) }
+  pure { g with tables := g.tables.set i still }
+
+/-- G with the first input of its first table that streams off the tape moved
+onto the slot the table's first tape reads on its first element. -/
+def covered (g : Graph) : Option Graph := do
+  let (i, k, slot) ← g.tables.zipIdx.findSome? fun (t, i) => do
+    let (_, tape) ← t.tapes.head?
+    let k ← t.nodes.findIdx? (·.op matches .input _)
+    pure (i, k, tape.base)
+  let t ← g.tables[i]?
+  let node ← t.nodes[k]?
+  let moved : Graph.Table := { t with nodes := t.nodes.set k { node with op := .input slot } }
+  pure { g with tables := g.tables.set i moved }
+
+/-- G with the first node at the top of the first table that holds a loop guarded
+by a column of bits that loop owns, a column of a loop the node is not in. -/
+def astray (g : Graph) : Option Graph := do
+  let (i, m, col) ← g.tables.zipIdx.findSome? fun (t, i) => do
+    let b := Check.base g i
+    let (_, col) ← g.columns.zipIdx.find? fun (c, _) =>
+      b.loops ≤ c.owner && c.owner < b.loops + t.loops.length && c.ty == .word 1
+    let k ← (List.range t.nodes.length).find? fun k => scope t (b.nodes + k) == none
+    pure (i, b.nodes + k, col)
+  let t ← g.tables[i]?
+  let guarded : Graph.Table :=
+    { t with guards := (m, .marked col) :: t.guards.filter (·.1 != m) }
+  pure { g with tables := g.tables.set i guarded }
+
+/-- G with the first loop that opens on a node reading a fixed column the loop owns made to open
+one node later: that node sits outside the column's loop, where G's run gives it no value. -/
+def evicted (g : Graph) : Option Graph := do
+  let (i, l) ← g.tables.zipIdx.findSome? fun (t, i) =>
+    let b := Check.base g i
+    t.loops.zipIdx.findSome? fun (L, l) => do
+      let node ← t.nodes[L.nodes.1 - b.nodes]?
+      let .column c := node.op | none
+      let C ← g.columns[c]?
+      guard (C.owner == b.loops + l && 1 < L.nodes.2)
+      pure (i, l)
+  let t ← g.tables[i]?
+  let L ← t.loops[l]?
+  let moved : Graph.Table :=
+    { t with loops := t.loops.set l { L with nodes := (L.nodes.1 + 1, L.nodes.2 - 1) } }
+  pure { g with tables := g.tables.set i moved }
+
+/-- G with the first loop a node of which an effect outside it reads made to
+run on no row, the effect still reading a value the loop no longer gives. -/
+def skipped (g : Graph) : Option Graph := do
+  let (i, l) ← g.tables.zipIdx.findSome? fun (t, i) =>
+    let b := Check.base g i
+    t.effects.findSome? fun e => e.args.findSome? fun
+      | .node m => (scope t m).bind fun l =>
+        if e.owner.map (· - b.loops) == some l then none else some (i, l)
+      | .const _ => none
+  let t ← g.tables[i]?
+  let L ← t.loops[l]?
+  let stopped : Graph.Table := { t with loops := t.loops.set l { L with rows := .never } }
+  pure { g with tables := g.tables.set i stopped }
+
+/-- Main table's first committed face with a word and bits and no `packed`
+roots, its top bit column a zero column instead, which Π fixes to zero,
+leaving a face of fewer bits than its value, the main table its only seat. -/
 def short (c : Certificate) (π : Program) : Option (Certificate × Program) := do
   let .placed 0 o h b :: rest := c.seats | none
   guard (rest.all fun s => !(s matches .placed 0 ..))
@@ -218,22 +347,62 @@ def short (c : Certificate) (π : Program) : Option (Certificate × Program) := 
   let body := { b with
     faces := b.faces.set i { p with count := p.count - 1 }
     zeros := b.zeros ++ [(top, 1)] }
-  let fixed := π.main.fixed ++ [{ col := o.columns + top, shape := .dense [] }]
+  let fixed := π.main.fixed ++ [{ col := o.columns + top, shape := .sparse [] }]
   pure ({ c with seats := .placed 0 o h body :: rest }, { π with main := { π.main with fixed } })
 
-/-- The main table's seat run in no block, every check of its rows left nothing to hold. -/
+/-- Main table's seat run in no block, every check of its rows left nothing to hold. -/
 def unrun (c : Certificate) (π : Program) : Option (Certificate × Program) := do
   let .placed 0 o h b :: rest := c.seats | none
   pure ({ c with seats := .placed 0 o { h with blocks := 0 } b :: rest }, π)
 
-/-- The main table's seat run in blocks of one row, every row past its first outside the block. -/
+/-- Main table's seat run in blocks of one row, every row past its first outside the block. -/
 def tight (c : Certificate) (π : Program) : Option (Certificate × Program) := do
   let .placed 0 o h b :: rest := c.seats | none
   guard (1 < h.block)
   pure ({ c with seats := .placed 0 o { h with block := 1 } b :: rest }, π)
 
-/-- The main table's first state of its first loop that carries one moved off the loop's first
-row, the main table's nodes counted from G's first. -/
+/-- Main table's first node kept in no column that a live read names and that reads no node
+C commits, moved one row on. Its readers read it off its own row, and it reads its operands
+off theirs, every such read one the checker refuses in the same words. -/
+def drifted (g : Graph) (c : Certificate) (π : Program) (cutBound : ℕ) :
+    Option (Certificate × Program) := do
+  let .placed 0 o h b :: rest := c.seats | none
+  let t ← g.tables[0]?
+  let cx := Context.of g
+  let base := Check.base g 0
+  let n ← numVars h.height
+  let env := Env.of cx 0 t base b
+    (← (passClasses cx 0 t base b (seatReadsOf g π o h n b) cutBound).toOption)
+  let cl ← (classLiveness env).toOption
+  let committed (m : ℕ) : Bool := b.faces.any (·.index == m)
+  let k ← cl.reads.toList.findSome? fun r => do
+    let k := r.node - base.nodes
+    let node ← t.nodes[k]?
+    guard (!committed r.node && node.op matches .prim _)
+    guard (node.args.all fun a => match a with
+      | .node m => !committed m
+      | .const _ => true)
+    pure k
+  let row ← b.rows[k]?
+  pure ({ c with seats := .placed 0 o h { b with rows := b.rows.set k (row + 1) } :: rest }, π)
+
+/-- Main table's first loop record giving its run one row more than its passes take. -/
+def overrun (c : Certificate) (π : Program) : Option (Certificate × Program) := do
+  let .placed 0 o h b :: rest := c.seats | none
+  let l ← b.loops.head?
+  let body := { b with loops := b.loops.set 0 { l with rows := l.rows + 1 } }
+  pure ({ c with seats := .placed 0 o h body :: rest }, π)
+
+/-- Main table's last selector renumbered `2 ^ 40` where a group of its roots reads it. -/
+def renumbered (c : Certificate) (π : Program) : Option (Certificate × Program) := do
+  let .placed 0 o h b :: rest := c.seats | none
+  let (s, column) ← b.gates.getLast?
+  guard (b.roots.any fun r => r.gate == .bit s)
+  let body := { b with gates := b.gates.set (b.gates.length - 1) (2 ^ 40, column) }
+  pure ({ c with seats := .placed 0 o h body :: rest }, π)
+
+/-- Main table's first state of its first loop that carries one moved off
+the loop's first row, the main table's nodes counted from G's first. -/
 def lifted (g : Graph) (c : Certificate) (π : Program) : Option (Certificate × Program) := do
   let .placed 0 o h b :: rest := c.seats | none
   let t ← g.tables[0]?
@@ -241,7 +410,7 @@ def lifted (g : Graph) (c : Certificate) (π : Program) : Option (Certificate ×
   guard (st.node < b.rows.length)
   pure ({ c with seats := .placed 0 o h { b with rows := b.rows.set st.node 1 } :: rest }, π)
 
-/-- A shape moved one row on. -/
+/-- Shape moved one row on. -/
 def shifted : FixedShape → Option FixedShape
   | .cadence stride count origin values => some (.cadence stride count (origin + 1) values)
   | .sparse entries => some (.sparse (entries.map fun (r, v) => (r + 1, v)))
@@ -250,13 +419,32 @@ def shifted : FixedShape → Option FixedShape
   | .dense (v :: vs) => some (.dense (vs ++ [v]))
   | _ => none
 
-/-- The roots of the main table's seat in groups, each with its first root and its record. -/
+/-- Bounded indicator shape with its last run one stride longer, or one more emit past its last. -/
+def extended : FixedShape → Option FixedShape
+  | .cadence stride count origin values => some (.cadence stride (count + 1) origin values)
+  | .segments segs => do
+    let s ← segs.getLast?
+    some (.segments (segs.dropLast ++ [{ s with count := s.count + 1 }]))
+  | .sparse entries => do
+    let r ← (entries.map Prod.fst).max?
+    some (.sparse (entries ++ [(r + 1, 1)]))
+  | _ => none
+
+/-- Bounded indicator shape as segments that open with its first run twice, emitting twice there. -/
+def doubled : FixedShape → Option FixedShape
+  | .cadence stride count origin values =>
+    let s : CadenceSegment := ⟨stride, count, origin, values⟩
+    some (.segments [s, s])
+  | .segments (s :: rest) => some (.segments (s :: s :: rest))
+  | _ => none
+
+/-- Roots of the main table's seat in groups, each with its first root and its record. -/
 def groups (b : Certificate.Body) : List (ℕ × Certificate.Roots) :=
   (b.roots.foldl (init := (([] : List (ℕ × Certificate.Roots)), 0)) fun (gs, at_) r =>
     (gs ++ [(at_, r)], at_ + r.count)).1
 
-/-- The main table's first `tail` group dropped from C and its roots from Π, the tail's bits held
-at zero by nothing, the main table its only seat. -/
+/-- Main table's first `tail` group dropped from C and its roots from Π,
+the tail's bits held at zero by nothing, the main table its only seat. -/
 def loose (c : Certificate) (π : Program) : Option (Certificate × Program) := do
   let .placed 0 o h b :: rest := c.seats | none
   guard (rest.all fun s => !(s matches .placed 0 ..))
@@ -266,10 +454,11 @@ def loose (c : Certificate) (π : Program) : Option (Certificate × Program) := 
   let ast := { π.main.ast with roots := kept }
   pure ({ c with seats := .placed 0 o h body :: rest }, { π with main := { π.main with ast } })
 
-/-- The main table's first `:assert` group for an assertion of a builtin of two operands other
-than `=`, made a `:assert=` group, its root in Π the two operands' words summed under its gate:
-it holds them equal where G asserts the builtin. -/
-def equated (g : Graph) (c : Certificate) (π : Program) : Option (Certificate × Program) := do
+/-- Main table's first `:assert` group for an assertion of a builtin of two operands
+other than `=`, made a `:assert=` group, its root in Π the two operands' words
+summed under its gate, which holds them equal where G asserts the builtin. -/
+def equated (g : Graph) (c : Certificate) (π : Program) (cutBound : ℕ) :
+    Option (Certificate × Program) := do
   let .placed 0 o h b :: rest := c.seats | none
   let t ← g.tables[0]?
   let operands (d : Certificate.Demand) : Option (Graph.Arg × Graph.Arg) := do
@@ -284,7 +473,9 @@ def equated (g : Graph) (c : Certificate) (π : Program) : Option (Certificate �
   let body := { b with roots := b.roots.set i { r with kind := .assertEq } }
   let cx := Context.of g
   let base := Check.base g 0
-  let env := Env.of cx 0 t base body (← (iterations cx 0 t base body).toOption)
+  let n ← numVars h.height
+  let env := Env.of cx 0 t base body
+    (← (passClasses cx 0 t base body (seatReadsOf g π o h n body) cutBound).toOption)
   let (faces, _) ← (nodePass env o (Arena.of π.main.ast rootCap tableBudget symbolTerms)).toOption
   let equal : Except Refusal (List Poly) := do
     gatedBy env o r.gate [(← argWord env faces x) + (← argWord env faces y)]
@@ -293,8 +484,8 @@ def equated (g : Graph) (c : Certificate) (π : Program) : Option (Certificate �
   let ast := { arena, roots := π.main.ast.roots.set (o.roots + at_) node }
   pure ({ c with seats := .placed 0 o h body :: rest }, { π with main := { π.main with ast } })
 
-/-- The first entry group of a node of the main table whose op is the builtin `name` with a
-constant or a node divisor, as `constant` asks. -/
+/-- First entry group of a node of the main table whose op is the builtin
+`name` with a constant or a node divisor, as `constant` asks. -/
 def divisionGroup (g : Graph) (b : Certificate.Body) (names : List String) (constant : Bool) :
     Option (ℕ × Certificate.Roots) :=
   (groups b).find? fun (_, r) =>
@@ -310,7 +501,7 @@ def divisionGroup (g : Graph) (b : Certificate.Body) (names : List String) (cons
       | none => false
     | _, _, _ => false
 
-/-- The control bit of the first selector a group of the table other than a pin reads,
+/-- Control bit of the first selector a group of the table other than a pin reads,
 shifted one row. A pin's selector only restricts, and the checker holds no pin to rows. -/
 def misgated (t : Hekate.Table) (b : Certificate.Body) : Option Hekate.Table := do
   let s ← b.roots.findSome? fun r => match r.kind, r.gate with
@@ -324,12 +515,62 @@ def misgated (t : Hekate.Table) (b : Certificate.Body) : Option Hekate.Table := 
     if x.col == bit then ({ x with shape := moved } : FixedColumn) else x
   pure { t with fixed }
 
-/-- The root of the table's first pin replaced by zero. -/
+/-- Control bit of the first selector a group of the main table other than a pin
+reads, where it is a cadence emitting once a stride and a class of passes needing
+the group holds more than one, its emit on that class's last pass dropped.
+The cut then sets that pass in a class of its own and checks the gate there, where
+a check of its former class on its first pass alone would miss the departure. -/
+def late (g : Graph) (c : Certificate) (π : Program) (cutBound : ℕ) :
+    Option (Certificate × Program) := do
+  let .placed 0 o h b :: _ := c.seats | none
+  let t ← g.tables[0]?
+  let cx := Context.of g
+  let base := Check.base g 0
+  let n ← numVars h.height
+  let env := Env.of cx 0 t base b
+    (← (passClasses cx 0 t base b (seatReadsOf g π o h n b) cutBound).toOption)
+  let (bit, shorter) ← b.roots.findSome? fun r => do
+    let .bit s := r.gate | none
+    guard (r.kind != .pin)
+    let (_, bit) ← b.gates.find? (·.1 == s)
+    let f ← π.main.fixed.find? (·.col == bit)
+    let .cadence stride count origin values := f.shape | none
+    let [off] := indicatorOffsets values | none
+    let (_, last) ← ((neededClasses env b r).toOption.getD []).find? fun (row, last) => row < last
+    guard (origin + off ≤ last ∧ (last - origin - off) % stride = 0)
+    let i := (last - origin - off) / stride
+    guard (i < count)
+    pure (bit, FixedShape.segments [⟨stride, i, origin, values⟩,
+      ⟨stride, count - i - 1, origin + stride * (i + 1), values⟩])
+  let fixed := π.main.fixed.map fun (x : FixedColumn) =>
+    if x.col == bit then ({ x with shape := shorter } : FixedColumn) else x
+  pure (c, { π with main := { π.main with fixed } })
+
+/-- Root of the table's first pin replaced by zero. -/
 def unpinned (t : Hekate.Table) (b : Certificate.Body) : Option Hekate.Table := do
   let (at_, _) ← (groups b).find? fun (_, r) => r.kind == .pin
   zeroRoot t at_
 
-/-- The first key slot of the program's first bus endpoint dropped. -/
+/-- Shape pinned on the selector of the main table's first bus endpoint that emits, and that no
+gate reads where `free`, replaced by `change` of it, a bounded indicator still fitting the table's
+height, as `endpointShape` takes. A gate's control bit is held to its rows before endpoints are. -/
+def reselected (c : Certificate) (π : Program) (free : Bool)
+    (change : FixedShape → Option FixedShape) : Option Program := do
+  let .placed 0 _ h b :: _ := c.seats | none
+  let n ← numVars h.height
+  let (col, f) ← π.main.buses.findSome? fun (_, spec) => do
+    let col ← spec.selector
+    guard (!free || !b.gates.any (·.2 == col))
+    let f ← π.main.fixed.find? (·.col == col)
+    guard (0 < emitCount (emitSegments f.shape))
+    pure (col, f)
+  let moved ← change f.shape
+  guard (OrderedShape n moved)
+  let fixed := π.main.fixed.map fun (x : FixedColumn) =>
+    if x.col == col then ({ x with shape := moved } : FixedColumn) else x
+  pure { π with main := { π.main with fixed } }
+
+/-- First key slot of the program's first bus endpoint dropped. -/
 def unkeyed (π : Program) : Option Program := do
   let tables := π.main :: π.chiplets
   let (k, (t, (bus, spec))) ← (tables.zipIdx.findSome? fun (t, k) =>
@@ -353,7 +594,7 @@ def swapped (t : Hekate.Table) : Option Hekate.Table := do
     { other with target := .publicInput a }
   pure { t with boundaries }
 
-/-- The first nonzero constant of the table's arena changed. -/
+/-- First nonzero constant of the table's arena changed. -/
 def bumped (t : Hekate.Table) : Option Hekate.Table := do
   let (k, v) ← t.ast.arena.toList.zipIdx.findSome? fun (e, k) => match e with
     | .const v => if Coords.toNat v != 0 then some (k, v) else none
@@ -361,7 +602,7 @@ def bumped (t : Hekate.Table) : Option Hekate.Table := do
   let arena := t.ast.arena.set! k (ConstraintExpr.const (v + 1))
   pure { t with ast := { t.ast with arena } }
 
-/-- The first root of the first native's table replaced by zero, one bit of a round left free. -/
+/-- First root of the first native's table replaced by zero, one bit of a round left free. -/
 def freed (c : Certificate) (π : Program) : Option Program := do
   let p ← c.seats.findSome? fun
     | .native p _ _ => some p
@@ -380,7 +621,7 @@ def undivided (g : Graph) (t : Hekate.Table) (b : Certificate.Body) (constant : 
   guard (back < r.count)
   zeroRoot t (at_ + r.count - 1 - back)
 
-/-- The table's first virtual column of a word type made one step wider, a type its expander does not give. -/
+/-- Table's first virtual word column made one step wider, a type its expander does not give. -/
 def widened (t : Hekate.Table) : Option Hekate.Table := do
   let (k, wider) ← t.virtualLayout.zipIdx.findSome? fun (ty, k) =>
     match ty with
@@ -391,6 +632,22 @@ def widened (t : Hekate.Table) : Option Hekate.Table := do
     | _ => none
   pure { t with virtualLayout := t.virtualLayout.set k wider }
 
+/-- Table's first fixed column made periodic over one value with a period of `2 ^ 40`,
+where hekate's model asks a periodic shape for one value on each row of its period. -/
+def inflated (t : Hekate.Table) : Option Hekate.Table := do
+  let f ← t.fixed.head?
+  pure { t with fixed := t.fixed.set 0 { f with shape := .periodic (2 ^ 40) [1] } }
+
+/-- Table's first expander entry counting `2 ^ 40` columns, past any virtual layout. -/
+def stretched (t : Hekate.Table) : Option Hekate.Table := do
+  let x ← t.expander
+  let e ← x.entries.head?
+  let kind : EntryKind := match e.kind with
+    | .expandBits _ storage => .expandBits (2 ^ 40) storage
+    | .passThrough _ storage => .passThrough (2 ^ 40) storage
+    | .controlBits _ => .controlBits (2 ^ 40)
+  pure { t with expander := some { x with entries := x.entries.set 0 { e with kind := kind } } }
+
 /-- Each mutant of the program, with its name: none where it has no site. -/
 def mutants (g : Graph) (c : Certificate) (π : Program) : List (String × Option Program) :=
   let main : Hekate.Table := π.main
@@ -400,52 +657,108 @@ def mutants (g : Graph) (c : Certificate) (π : Program) : List (String × Optio
   let onMain (t : Option Hekate.Table) : Option Program := t.map fun t => { π with main := t }
   let divided (constant : Bool) (back : ℕ) :=
     onMain (body.bind fun b => undivided g main b constant back)
+  let emits (s : FixedShape) : List CadenceSegment := emitSegments s
   [("root", onMain (zeroRoot main 0)), ("gate", onMain (body.bind (misgated main))),
     ("pin", onMain (body.bind (unpinned main))), ("key", unkeyed π),
+    ("misemit", reselected c π true shifted),
+    ("overcount", reselected c π false fun s =>
+      (extended s).filter fun s' => emitCount (emits s') != emitCount (emits s)),
+    ("unrisen", reselected c π false fun s =>
+      (doubled s).filter fun s' => !Sound.emitsAbove none (emits s')),
     ("public", onMain (swapped main)), ("constant", onMain (bumped main)),
     ("native", freed c π), ("bound", divided false 1), ("ones", divided false 0),
     ("scaled", divided true 0), ("virtual", onMain (widened main)),
-    ("swollen", onMain (swollen main)), ("deep", onMain (deep main))]
+    ("swollen", onMain (swollen main)), ("deep", onMain (deep main)),
+    ("inflated", onMain (inflated main)), ("stretched", onMain (stretched main))]
 
-/-- The seconds an instance's checks may take where
-`--seconds` names no other count. -/
+/-- Seconds an instance's checks may take where `--seconds` names no other count. -/
 def budgetSeconds : ℕ := 300
 
-/-- The phrases a refusal of each mutant names its place by:
-the check the mutant breaks, worded as that check words it. -/
+/-- Phrases naming the check each mutant breaks, worded as that check
+words its refusal, one of which the mutant's refusal must hold. -/
 def expected : String → List String
-  | "root" | "pin" | "constant" | "bound" | "ones" | "scaled" => ["is not what G demands"]
+  | "root" | "pin" | "constant" | "bound" | "ones" | "scaled" => ["is not what G demands:"]
   | "gate" => ["leaves off", "copies leave"]
+  | "late" => ["leaves off"]
   | "key" => ["keys other slots"]
-  | "public" => ["public slots"]
-  | "native" => ["not the native's"]
-  | "virtual" => ["virtual layout"]
-  | "outside" => ["no value of its type"]
+  | "misemit" => ["does not emit on row"]
+  | "overcount" => ["times where G's run needs"]
+  | "unrisen" | "inflated" => ["does not admit its height"]
+  | "public" => ["its public slots are not"]
+  | "native" => ["its roots are not the native's"]
+  | "virtual" | "stretched" => ["virtual layout"]
+  | "outside" => ["is no value of its type"]
   | "wide" => ["no lowering on its types"]
   | "broad" => ["nor a tower element"]
-  | "idle" | "silent" => ["read live in a frame"]
-  | "cut" => ["streams it nothing"]
+  | "idle" | "silent" | "guarded-stripped" | "selected-stripped" =>
+    ["or the call it is a result of, does not mark"]
+  | "cut" => ["in some of which its tape streams it nothing"]
+  | "listed" => ["elements it streams"]
+  | "overlap" => ["two of its streams read tape slot"]
+  | "repeated" => ["two of its inputs read tape slot"]
+  | "stalled" => ["on each of its"]
+  | "covered" => ["which a stream of it reads"]
   | "adrift" => ["another loop than its own"]
   | "again" => ["calls itself"]
-  | "pathless" => ["no path of loop"]
+  | "astray" => ["'s guard runs on a column of a loop it is not in"]
+  | "skipped" => ["is read live on a pass its loop does not run"]
+  | "evicted" => ["live outside the column's loop"]
+  | "drifted" => ["kept in no column, is read on row"]
+  | "drifting" => ["kept in no column, drifts off its own row"]
+  | "spanned" => ["rows its checks read"]
+  | "raised" => ["its publishes run on"]
+  | "copied" => ["copies may take more classes over the blocks"]
+  | "pinned" => ["may fall into more classes than the checker's"]
+  | "unmarked" => ["leave its value off row"]
+  | "overflowed" => ["mark a value past its limbs"]
+  | "miscounted" => ["bit columns where its value has"]
+  | "unviewed" => ["neither fixed nor views"]
+  | "unvalued" => ["leaves its value off row"]
+  | "unbitten" => ["leaves bit"]
+  | "stranded" => ["which lies past its block"]
+  | "overstepped" => ["whose next row is past its block"]
+  | "squeezed" => ["which may take more classes over the blocks"]
+  | "clipped" => ["may cut a box of G's emits into more pieces"]
+  | "spilled" => ["is read live on row"]
+  | "unfixed" => ["its seat does not fix"]
+  | "pathless" => ["takes its iteration"]
   | "twice" => ["as two states"]
   | "returns" => ["returns results"]
   | "short" => ["faces its operands do not have"]
   | "loose" => ["held at zero by no roots"]
   | "equated" => ["no `=` it alone reads"]
   | "unrun" => ["where G's run runs the circuit's body once"]
-  | "tight" => ["past its block"]
+  | "tight" => ["is read live on row", "is live on row", "where a copy's next row",
+      "which lies past its block", "whose next row is past its block"]
+  | "overrun" => ["record gives its run"]
+  | "renumbered" => ["reads a selector C does not place"]
   | "lifted" => ["before its own row"]
-  | "swollen" | "crowded" => ["past the checker's bounds"]
+  | "swollen" | "crowded" => [": the program's root"]
   | "cramped" => ["faces hold"]
   | "spent" => ["brings G's side"]
   | "narrowed" => ["builds a polynomial"]
+  | "pinched" => ["cut may take more pieces than the checker's"]
   | "deep" => ["within the checker's"]
   | _ => []
 
-/-- The main table's seats checked as `Heka.Check.program` checks
-them, on the arena `within` takes of its AST in place of the checker's. -/
-def mainWithin (g : Graph) (π : Program) (c : Certificate)
+/-- Prints the outcome of mutant or case `name`, which the checks must
+refuse in the words `expected` gives it, and gives whether they did. -/
+def printRefusal (name : String) (outcome : Except Refusal Unit) : IO Bool :=
+  match outcome with
+  | .error r =>
+    if (expected name).any fun phrase => (r.text.splitOn phrase).length > 1 then do
+      IO.println s!"[:refused :{name} \"{r.text}\"]"
+      return true
+    else do
+      IO.println s!"[:misplaced :{name} \"{r.text}\"]"
+      return false
+  | .ok () => do
+    IO.println s!"[:accepted :{name}]"
+    return false
+
+/-- Main table's seats checked as `Heka.Check.program` checks them under bound
+`cutBound`, on the arena `within` takes of its AST in place of the checker's. -/
+def mainWithin (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ)
     (within : ConstraintAst GF256 → Arena) : Except Refusal Unit := do
   let cx := Context.of g
   let t := π.main
@@ -456,17 +769,20 @@ def mainWithin (g : Graph) (π : Program) (c : Certificate)
         t.buses.length⟩]
   let ar := within t.ast
   for (s, next) in seats.zip ends do
-    let _ ← checkSeat cx π.numPublicInputs 0 t ar s next
+    let _ ← checkSeat cx π.numPublicInputs 0 t ar s next cutBound
 
-/-- The first node of the main table whose lowering builds a polynomial, lowered under
-a cap one term below the most terms that lowering builds: `nodeFaces` must refuse
-it before it builds anything, none where no lowering of the table builds one. -/
-def narrowed (g : Graph) (π : Program) (c : Certificate) : Option (Unit → Except Refusal Unit) := do
-  let .placed 0 o _ b :: _ := c.seats | none
+/-- First node of the main table whose lowering builds a polynomial, lowered under
+a cap one term below the most terms that lowering builds, which `nodeFaces` must
+refuse before it builds anything, none where no lowering of the table builds one. -/
+def narrowed (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ) :
+    Option (Unit → Except Refusal Unit) := do
+  let .placed 0 o h b :: _ := c.seats | none
   let t ← g.tables[0]?
   let cx := Context.of g
   let base := Check.base g 0
-  let env := Env.of cx 0 t base b (← (iterations cx 0 t base b).toOption)
+  let n ← numVars h.height
+  let env := Env.of cx 0 t base b
+    (← (passClasses cx 0 t base b (seatReadsOf g π o h n b) cutBound).toOption)
   let (faces, _) ← (nodePass env o (Arena.of π.main.ast rootCap tableBudget symbolTerms)).toOption
   let lowered (cap k : ℕ) (node : Graph.Node) := nodeFaces env o cap (faces.extract 0 k) node k
   let built (r : Refusal) : Option ℕ :=
@@ -477,32 +793,71 @@ def narrowed (g : Graph) (π : Program) (c : Certificate) : Option (Unit → Exc
     | .ok _ => none
   pure fun _ => (lowered (terms - 1) k node).map fun _ => ()
 
-/-- Every mutant and bound run of an accepted instance by name, with
-the checker's verdict on it, `none` where the instance has no site for it. -/
-def checked (g : Graph) (π : Program) (c : Certificate) :
-    List (String × Option (Unit → Except Refusal Unit)) :=
-  (mutants g c π).map (fun (name, m) => (name, m.map fun m (_ : Unit) => Check.check g m c)) ++
-    [("crowded", some fun (_ : Unit) => mainWithin g π c fun ast =>
-        { Arena.of ast rootCap 0 symbolTerms with budget := tableBudget }),
-      ("cramped", some fun (_ : Unit) => mainWithin g π c (Arena.of · 0 tableBudget symbolTerms)),
-      ("spent", some fun (_ : Unit) => mainWithin g π c fun ast =>
-        { Arena.of ast rootCap tableBudget symbolTerms with budget := 0 }),
-      ("narrowed", narrowed g π c)] ++
-    ([("outside", outside g), ("wide", wide g), ("broad", broad g), ("idle", idle g),
-      ("cut", cut g), ("adrift", adrift g), ("again", again g), ("silent", silent g),
-      ("pathless", pathless g), ("twice", twice g), ("returns", returns g)].map
-        fun (name, m) => (name, m.map fun m (_ : Unit) => Check.check m π c)) ++
-    ([("short", short c π), ("loose", loose c π), ("equated", equated g c π),
-      ("unrun", unrun c π), ("tight", tight c π), ("lifted", lifted g c π)].map
-        fun (name, m) => (name, m.map fun (c', π') (_ : Unit) => Check.check g π' c'))
+/-- Main table's seats checked with each loop's cut held to a piece below the most classes a loop
+of its first seat takes, which the checker must refuse, none where that seat has no loop. -/
+def pinched (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ) :
+    Option (Unit → Except Refusal Unit) := do
+  let .placed 0 o h b :: _ := c.seats | none
+  let t ← g.tables[0]?
+  let n ← numVars h.height
+  let lcs ← (passClasses (Context.of g) 0 t (Check.base g 0) b (seatReadsOf g π o h n b)
+    cutBound).toOption
+  let most := (lcs.toList.map (·.classes.length)).foldl max 0
+  guard (0 < most)
+  pure fun _ => mainWithin g π c (most - 1) (Arena.of · rootCap tableBudget symbolTerms)
 
-/-- The run on the instance whose files share the path
-`path`: the names of its mutants and of those with a site,
-`none` where a check fails or the checks outlast `seconds`. -/
+/-- Main table's seats checked under a bound of no pieces, where the table holds no loop,
+a group of roots other than a pin or a copy under a selector, whose blocks `gated` must
+refuse to cut, and no copies under a selector, which `carried` would refuse first. -/
+def squeezed (g : Graph) (π : Program) (c : Certificate) : Option (Unit → Except Refusal Unit) := do
+  let .placed 0 _ _ b :: _ := c.seats | none
+  let t ← g.tables[0]?
+  guard (t.loops.isEmpty &&
+    b.roots.any (fun r => r.kind != .pin && r.kind != .copy && r.gate matches .bit _) &&
+    !b.roots.any fun r => r.kind == .copy && r.gate matches .bit _)
+  pure fun _ => mainWithin g π c 0 (Arena.of · rootCap tableBudget symbolTerms)
+
+/-- Main table's seats checked under a bound of no pieces, where the table holds no loop, a call
+and no group of roots but pins under a selector, whose emits the checker must refuse to cut. -/
+def clipped (g : Graph) (π : Program) (c : Certificate) : Option (Unit → Except Refusal Unit) := do
+  let .placed 0 _ _ b :: _ := c.seats | none
+  let t ← g.tables[0]?
+  guard (t.loops.isEmpty && !t.calls.isEmpty &&
+    !b.roots.any fun r => r.kind != .pin && r.gate matches .bit _)
+  pure fun _ => mainWithin g π c 0 (Arena.of · rootCap tableBudget symbolTerms)
+
+/-- Every mutant and bound run of an accepted instance by name, checked under bound
+`cutBound`, with the checker's verdict on it, `none` where the instance has no site for it. -/
+def checked (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ) :
+    List (String × Option (Unit → Except Refusal Unit)) :=
+  (mutants g c π).map (fun (name, m) =>
+      (name, m.map fun m (_ : Unit) => Check.check g m c cutBound)) ++
+    [("crowded", some fun (_ : Unit) => mainWithin g π c cutBound fun ast =>
+        { Arena.of ast rootCap 0 symbolTerms with budget := tableBudget }),
+      ("cramped", some fun (_ : Unit) =>
+        mainWithin g π c cutBound (Arena.of · 0 tableBudget symbolTerms)),
+      ("spent", some fun (_ : Unit) => mainWithin g π c cutBound fun ast =>
+        { Arena.of ast rootCap tableBudget symbolTerms with budget := 0 }),
+      ("narrowed", narrowed g π c cutBound), ("pinched", pinched g π c cutBound),
+      ("squeezed", squeezed g π c), ("clipped", clipped g π c)] ++
+    ([("outside", outside g), ("wide", wide g), ("broad", broad g), ("idle", idle g),
+      ("cut", cut g), ("overlap", overlap g), ("repeated", repeated g), ("stalled", stalled g),
+      ("covered", covered g), ("adrift", adrift g), ("again", again g),
+      ("silent", silent g), ("astray", astray g), ("evicted", evicted g), ("skipped", skipped g),
+      ("pathless", pathless g), ("twice", twice g), ("returns", returns g)].map
+        fun (name, m) => (name, m.map fun m (_ : Unit) => Check.check m π c cutBound)) ++
+    ([("short", short c π), ("loose", loose c π), ("equated", equated g c π cutBound),
+      ("late", late g c π cutBound), ("drifted", drifted g c π cutBound),
+      ("unrun", unrun c π), ("tight", tight c π), ("overrun", overrun c π),
+      ("renumbered", renumbered c π), ("lifted", lifted g c π)].map
+        fun (name, m) => (name, m.map fun (c', π') (_ : Unit) => Check.check g π' c' cutBound))
+
+/-- Run on the instance whose files share the path `path`, giving the names of its mutants
+and of those with a site, `none` where a check fails or the checks outlast `seconds`. -/
 def runInstance (path : String) (seconds : ℕ) :
     IO (Option (List String × List String)) := do
   let start ← IO.monoMsNow
-  let late (next : String) : IO Bool := do
+  let overdue (next : String) : IO Bool := do
     if (← IO.monoMsNow) - start < seconds * 1000 then
       return false
     IO.eprintln s!"heka-mutants: {path}: the checks passed their budget of {seconds} s before \
@@ -518,31 +873,23 @@ def runInstance (path : String) (seconds : ℕ) :
   | .ok (text, bytes, record) =>
     match verdict text bytes record with
     | .accepted g _ π c =>
+      let cutBound := text.size + bytes.size + record.size
       let mut sited := #[]
       let mut failed := false
-      for (name, outcome) in checked g π c do
-        if ← late name then return none
+      for (name, outcome) in checked g π c cutBound do
+        if ← overdue name then return none
         match outcome with
         | none => IO.println s!"[:none :{name}]"
         | some check =>
           sited := sited.push name
-          match check () with
-          | .error r =>
-            if (expected name).any fun phrase => (r.text.splitOn phrase).length > 1 then
-              IO.println s!"[:refused :{name} \"{r.text}\"]"
-            else
-              IO.println s!"[:misplaced :{name} \"{r.text}\"]"
-              failed := true
-          | .ok () =>
-            IO.println s!"[:accepted :{name}]"
-            failed := true
-      if ← late "phases" then return none
-      match Check.check (unphased g) π c with
+          if !(← printRefusal name (check ())) then failed := true
+      if ← overdue "phases" then return none
+      match Check.check (unphased g) π c cutBound with
       | .ok () => IO.println "[:accepted :phases]"
       | .error r =>
         IO.println s!"[:refused :phases \"{r.text}\"]"
         failed := true
-      return if failed then none else some ((checked g π c).map (·.1), sited.toList)
+      return if failed then none else some ((checked g π c cutBound).map (·.1), sited.toList)
     | .refused r =>
       IO.eprintln s!"heka-mutants: {path}: the instance itself is refused: {r.text}"
       return none
@@ -550,8 +897,287 @@ def runInstance (path : String) (seconds : ℕ) :
       IO.eprintln s!"heka-mutants: {path}: an input does not decode or project"
       return none
 
-/-- The run on every instance named, failing on any mutant
-that none of them has a site for. -/
+/-- Span of every record of the cases built by hand, which no check reads. -/
+def caseSpan : Graph.Span := ⟨0, 0, 0⟩
+
+/-- Word node of a case computing `op` from nodes `args`. -/
+def caseNode (op : Graph.Op) (args : List ℕ) : Graph.Node :=
+  ⟨op, .word 32, .witness, args.map .node, caseSpan, ⟨.secret, none, caseSpan⟩⟩
+
+/-- Loop of a case over nodes `nodes` inside loop `parent`, on every row, in `runs` runs
+of `trip` rows and an exit row each, with one path and no states. -/
+def caseLoop (nodes : ℕ × ℕ) (parent : Option ℕ) (trip runs : ℕ) : Graph.Loop :=
+  ⟨nodes, parent, .every, trip, runs, caseSpan, [], [⟨.every, []⟩], []⟩
+
+/-- Column of loop `O` marking its even passes. -/
+def evenPasses : Graph.Column := ⟨.word 1, 0, .cadence 2 4 0 [1, 0]⟩
+
+/-- Column of loop `T` marking its exits on the even passes of `O`. -/
+def evenExits : Graph.Column := ⟨.word 1, 1, .sparse [2, 8, 14, 20] [1, 1, 1, 1]⟩
+
+/-- G of a case with columns `columns` and one table of nodes `nodes` in loops `loops`, under
+guards `guards` and streaming tapes `tapes`, whose one effect of kind `kind` takes node `node`
+on the rows `selector` marks of loop `owner`, or at table top where `owner` is `none`. -/
+def caseGraph (columns : List Graph.Column) (nodes : List Graph.Node) (loops : List Graph.Loop)
+    (guards : List (ℕ × Graph.Rows)) (tapes : List (ℕ × Graph.Tape)) (kind : Graph.EffectKind)
+    (node : ℕ) (owner : Option ℕ) (selector : Graph.Rows) : Graph :=
+  ⟨[], [], columns, [],
+    [⟨"cases".toList, .args, false, none, nodes, loops, [],
+      [⟨kind, [.node node], owner, selector, nodes.length, caseSpan, none⟩], guards, tapes,
+      []⟩]⟩
+
+/-- C's records of a case's table, with its loops `loops`, node `k` on row
+`rows[k]` of its scope's pass and the faces `faces` of the nodes it commits. -/
+def caseBody (loops : List Certificate.Loop) (rows : List ℕ) (faces : List Certificate.Place) :
+    Certificate.Body :=
+  ⟨loops, [], rows, faces, [], [], [], [], [], [], [], [], []⟩
+
+/-- Records of loops `O`, `T` and `T2` of the liveness cases, `O` from row 1 in
+passes of 5 rows, `T` on the first 3 rows of each pass and `T2` on the last row. -/
+def nestedLoops : List Certificate.Loop := [⟨0, 1, 5, 40⟩, ⟨1, 0, 1, 3⟩, ⟨2, 4, 1, 1⟩]
+
+/-- Case whose node `Y` of loop `T` adds the input to itself where `evenPasses` marks, read
+by `X` of loop `O` at the exit of `T`, which `P` of loop `T2` reads for the assertion. -/
+def guardedCase : Graph × Certificate.Body :=
+  (caseGraph [evenPasses]
+    [caseNode (.input 0) [], caseNode (.prim "+%".toList) [0, 0],
+      caseNode (.prim "+%".toList) [1, 0], caseNode (.prim "+%".toList) [2, 0]]
+    [caseLoop (1, 3) none 7 1, caseLoop (1, 1) (some 0) 2 8, caseLoop (3, 1) (some 0) 0 8]
+    [(1, .marked 0)] [] .assert 3 (some 2) (.marked 0),
+    caseBody nestedLoops [0, 0, 3, 0] [])
+
+/-- Case whose node `Y` of loop `T` runs on the exits `evenExits` marks, as an arm of the select
+`S` of `T` that `X` of loop `O` reads, and `P` of loop `T2` reads `X` for the assertion. -/
+def selectedCase : Graph × Certificate.Body :=
+  (caseGraph [evenPasses, evenExits]
+    [caseNode (.input 0) [], caseNode (.prim "+%".toList) [0, 0], caseNode .select [0, 1, 0],
+      caseNode (.prim "+%".toList) [2, 0], caseNode (.prim "+%".toList) [3, 0]]
+    [caseLoop (1, 4) none 7 1, caseLoop (1, 2) (some 0) 2 8, caseLoop (4, 1) (some 0) 0 8]
+    [(1, .marked 1)] [] .assert 4 (some 2) (.marked 0),
+    caseBody nestedLoops [0, 0, 0, 3, 0] [])
+
+/-- Case built by hand that the checks must refuse, G and C's records of its one table, with
+the fixed columns its seat pins in Π, Π's layout of its columns, the rows of each block, where
+`none` takes the most rows its records reach, and the blocks the table runs. -/
+structure RefusedCase where
+  graph : Graph
+  body : Certificate.Body
+  pins : List FixedColumn := []
+  layout : List ColumnType := []
+  block : Option ℕ := none
+  blocks : ℕ := 1
+
+/-- Tape of a case's stream, one slot on each of the `count` iterations of its loop. -/
+def caseTape (count : ℕ) : Graph.Tape := ⟨0, 0, 1, count⟩
+
+/-- Case whose node `P` of loop `T` reads the stream `X` of loop `O`, which C commits, three rows
+past the one row of each pass of `T` and beyond the rows the checks of a pass of `O` read. -/
+def spannedCase : RefusedCase :=
+  { graph := caseGraph [] [caseNode .stream [], caseNode (.prim "+%".toList) [0, 0]]
+      [caseLoop (0, 2) none 1 1, caseLoop (1, 1) (some 0) 0 2] [] [(0, caseTape 2)] .assert 1
+      (some 1) .every
+    body := caseBody [⟨0, 0, 1, 2⟩, ⟨1, 0, 1, 1⟩] [0, 4] [⟨0, some 0, 1, 32⟩] }
+
+/-- Column of loop `T` of the drifting case marking its
+passes between the first and the exit of each run. -/
+def middlePasses : Graph.Column := ⟨.word 1, 1, .segments [(1, 2), (5, 2)] [1, 1]⟩
+
+/-- Case whose node `P` of loop `T` reads the stream `X` of loop `O`,
+which C keeps in no column, on the passes `middlePasses` marks, on
+the row of `X` on the first of them and a row later on the last. -/
+def driftingCase : RefusedCase :=
+  { graph := caseGraph [middlePasses] [caseNode .stream [], caseNode (.prim "+%".toList) [0, 0]]
+      [caseLoop (0, 2) none 1 1, caseLoop (1, 1) (some 0) 3 2] [] [(0, caseTape 2)] .assert 1
+      (some 1) (.marked 0)
+    body := caseBody [⟨0, 0, 4, 8⟩, ⟨1, 0, 1, 4⟩] [1, 0] [] }
+
+/-- Case whose stream `S` of loop `O` holds one element and is read on both passes of `O`. -/
+def listedCase : RefusedCase :=
+  { graph := caseGraph [] [caseNode (.input 0) [], caseNode .stream [0]]
+      [caseLoop (1, 1) none 1 1] [] [] .assert 1 (some 0) .every
+    body := caseBody [⟨0, 0, 1, 2⟩] [0, 0] [] }
+
+/-- Case whose stream `X` of loop `O` is published on every pass of `O`,
+which runs the most iterations a block of hekate's largest table holds. -/
+def raisedCase : RefusedCase :=
+  let passes := 2 ^ maxTableVars
+  { graph := caseGraph [] [caseNode .stream []] [caseLoop (0, 1) none (passes - 1) 1] []
+      [(0, caseTape passes)] .publish 0 (some 0) .every
+    body := caseBody [⟨0, 0, 1, passes⟩] [0] [] }
+
+/-- Fixed column of a case's seat, periodic over `2 ^ 17` rows, past the cases' bound. -/
+def widePeriod (col : ℕ) : FixedColumn := ⟨col, .periodic (2 ^ 17) (List.replicate (2 ^ 17) 1)⟩
+
+/-- Case whose input, which C commits, its table's top reads two rows on through copies
+under a selector whose control bit holds `widePeriod`, over as many blocks of three rows. -/
+def copiedCase : RefusedCase :=
+  { graph := caseGraph [] [caseNode (.input 0) [], caseNode (.prim "+%".toList) [0, 0]] [] [] []
+      .assert 1 none .every
+    body := { caseBody [] [0, 2] [⟨0, some 0, 1, 32⟩] with
+      roots := [⟨.copy, .node 0, .bit 0, 1⟩], gates := [(0, 40)] }
+    pins := [widePeriod 40]
+    blocks := 2 ^ 17 }
+
+/-- Case whose node of its table's top that nothing reads sits two rows past
+its block of three, where its group of roots under a selector is needed. -/
+def strandedCase : RefusedCase :=
+  { graph := caseGraph [] [caseNode (.input 0) [], caseNode (.prim "+%".toList) [0, 0]] [] [] []
+      .assert 0 none .every
+    body := { caseBody [] [0, 4] [] with
+      roots := [⟨.entry, .node 1, .bit 0, 1⟩], gates := [(0, 40)] }
+    pins := [⟨40, .sparse []⟩]
+    block := some 3 }
+
+/-- Column of loop `O` of the overstepped case marking its first pass. -/
+def firstPass : Graph.Column := ⟨.word 1, 0, .sparse [0] [1]⟩
+
+/-- Case whose loop `O` carries its state `S` from its first pass to its exit in a block
+of one row, the transition's next row past the block, `S` read on the first pass alone. -/
+def oversteppedCase : RefusedCase :=
+  { graph := caseGraph [firstPass] [caseNode .state []]
+      [⟨(0, 1), none, .every, 1, 1, caseSpan, [⟨0, .const 0⟩], [⟨.every, [.node 0]⟩], []⟩] [] []
+      .assert 0 (some 0) (.marked 0)
+    body := { caseBody [⟨0, 0, 1, 2⟩] [0] [] with
+      roots := [⟨.transition, .step 0 0, .always, 1⟩] }
+    block := some 1 }
+
+/-- Column of loop `O` of the values cases, its value on each of the loop's two passes. -/
+def passValues : Graph.Column := ⟨.word 32, 0, .dense [1, 2]⟩
+
+/-- G of the values cases, whose node `V` of loop `O` reads `passValues` on both passes. -/
+def valuesGraph : Graph :=
+  caseGraph [passValues] [caseNode (.column 0) []] [caseLoop (0, 1) none 1 1] [] [] .assert 0
+    (some 0) .every
+
+/-- C's records of the values cases, `O` on rows 1 and 2 of a block
+of three, placing `passValues` by `columns` and by `hots`. -/
+def valuesBody (columns : List Certificate.Place) (hots : List Certificate.Hot) :
+    Certificate.Body :=
+  { caseBody [⟨0, 1, 1, 2⟩] [0] [] with columns, hots }
+
+/-- One-hot bits of `passValues` from column 40, one for each of its values. -/
+def passHots : Certificate.Hot := ⟨0, 40, [(1, 0), (2, 0)]⟩
+
+/-- Values case whose one-hot bits hold `widePeriod`, over as many blocks. -/
+def pinnedCase : RefusedCase :=
+  { graph := valuesGraph
+    body := valuesBody [] [passHots]
+    pins := [widePeriod 40, widePeriod 41]
+    blocks := 2 ^ 17 }
+
+/-- Values case whose one-hot bits are zero on every row. -/
+def unmarkedCase : RefusedCase :=
+  { graph := valuesGraph
+    body := valuesBody [] [passHots]
+    pins := [⟨40, .sparse []⟩, ⟨41, .sparse []⟩] }
+
+/-- Values case whose seat pins the first of the one-hot bits alone, as a C may leave
+the bits of a hot past its clock's offsets out of the columns its records fix. -/
+def unfixedCase : RefusedCase := { unmarkedCase with pins := [⟨40, .sparse []⟩] }
+
+/-- Values case placing `passValues` with a word column holding its values, in
+blocks of two rows, which the column's read on its second pass, row 2, lies past. -/
+def spilledCase : RefusedCase :=
+  { graph := valuesGraph
+    body := valuesBody [⟨0, some 40, 41, 0⟩] []
+    pins := [⟨40, .sparse [(1, 1), (2, 2)]⟩]
+    block := some 2 }
+
+/-- Values case whose one-hot bits mark a value of three limbs. -/
+def overflowedCase : RefusedCase :=
+  { graph := valuesGraph
+    body := valuesBody [] [⟨0, 40, [(2 ^ 128, 0), (2, 0)]⟩] }
+
+/-- Values case placing `passValues` with a word column and 5 bit columns. -/
+def miscountedCase : RefusedCase :=
+  { graph := valuesGraph
+    body := valuesBody [⟨0, some 40, 41, 5⟩] [] }
+
+/-- Values case placing `passValues` with 32 bit columns beside a word column that
+Π lays out as a bit, neither fixed nor read off the word through the expander. -/
+def unviewedCase : RefusedCase :=
+  { graph := valuesGraph
+    body := valuesBody [⟨0, some 40, 41, 32⟩] []
+    layout := List.replicate 40 .b32 ++ [.bit] }
+
+/-- Values case placing `passValues` with a word column that is zero on every row. -/
+def unvaluedCase : RefusedCase :=
+  { graph := valuesGraph
+    body := valuesBody [⟨0, some 40, 41, 0⟩] []
+    pins := [⟨40, .sparse []⟩] }
+
+/-- Values case placing `passValues` with a word column holding its
+values and 32 bit columns of its own that are zero on every row. -/
+def unbittenCase : RefusedCase :=
+  { graph := valuesGraph
+    body := valuesBody [⟨0, some 40, 41, 32⟩] []
+    pins := ⟨40, .sparse [(1, 1), (2, 2)]⟩ :: (List.range 32).map fun k => ⟨41 + k, .sparse []⟩ }
+
+/-- Bound on each loop's cut in the cases, far past the pieces they take. -/
+def caseBound : ℕ := 1 <<< 16
+
+/-- Liveness of the one table of `g` from records `b`, its loops cut by `passClasses`, or, where
+`stripped`, by `loopClasses` on scopes holding no run conditions of the loops inside a loop. -/
+def caseLiveness (g : Graph) (b : Certificate.Body) (stripped : Bool) : Except Refusal Unit := do
+  let cx := Context.of g
+  let some table := g.tables.head? | throw (.graph "the case holds no table")
+  let base : Base := ⟨0, 0, 0, 0⟩
+  let lcs ← if stripped then
+      let sc := { Scopes.of table base with inside := #[], conditioned := #[] }
+      (table.loops.zip b.loops).zipIdx.foldlM (init := #[]) fun lcs ((L, l), k) => do
+        pure (lcs.push (← loopClasses cx 0 table base sc b [] caseBound #[] lcs L l k))
+    else passClasses cx 0 table base b [] caseBound
+  discard <| classLiveness (Env.of cx 0 table base b lcs)
+
+/-- Checks of the one table of case `c` that read of Π only the columns its seat
+pins, in its blocks, its cuts, liveness, fixed columns' values, copies, rows in
+the block and gated groups, then its boundaries in a table of Π holding no boundary. -/
+def caseChecks (c : RefusedCase) : Except Refusal Unit := do
+  let cx := Context.of c.graph
+  let some table := c.graph.tables.head? | throw (.graph "the case holds no table")
+  let base : Base := ⟨0, 0, 0, 0⟩
+  let b := c.body
+  let block := c.block.getD (((b.loops.map fun (l : Certificate.Loop) => l.start + l.rows) ++
+    b.rows.map (· + 1)).foldl max 1)
+  let n := Nat.log2 (2 * (block * c.blocks) - 1)
+  let h : Certificate.Height := ⟨block, c.blocks, 2 ^ n⟩
+  let fixed := fixedRows c.pins h n
+  let env := Env.of cx 0 table base b (← passClasses cx 0 table base b fixed caseBound)
+  let cl ← classLiveness env
+  let origin : Certificate.Offsets := ⟨0, 0, 0, 0, 0⟩
+  let t : Table := ⟨c.layout, c.layout, none, { arena := #[], roots := [] }, [], c.pins, []⟩
+  valuesClasses env cl t origin h n b fixed caseBound
+  copiesClasses env cl origin h n b fixed caseBound
+  inBlockClasses env cl h
+  gated env origin h n b fixed caseBound
+  boundaries env cl t origin origin 0 b []
+
+/-- Each liveness case accepted and refused in the words `expected` gives it once its cuts
+are made without the run conditions of the loops inside a loop, each other case refused in its
+words, all within `seconds`, printed as the mutants are printed, `false` where one departs. -/
+def runCases (seconds : ℕ) : IO Bool := do
+  let start ← IO.monoMsNow
+  let mut held := true
+  for (name, (g, b)) in [("guarded", guardedCase), ("selected", selectedCase)] do
+    match caseLiveness g b false with
+    | .ok () => IO.println s!"[:accepted :{name}]"
+    | .error r =>
+      IO.println s!"[:refused :{name} \"{r.text}\"]"
+      held := false
+    held := (← printRefusal s!"{name}-stripped" (caseLiveness g b true)) && held
+  for (name, c) in [("spanned", spannedCase), ("drifting", driftingCase), ("listed", listedCase),
+      ("raised", raisedCase), ("copied", copiedCase), ("pinned", pinnedCase),
+      ("unmarked", unmarkedCase), ("overflowed", overflowedCase), ("miscounted", miscountedCase),
+      ("unviewed", unviewedCase), ("unvalued", unvaluedCase), ("unbitten", unbittenCase),
+      ("stranded", strandedCase), ("overstepped", oversteppedCase), ("spilled", spilledCase),
+      ("unfixed", unfixedCase)] do
+    held := (← printRefusal name (caseChecks c)) && held
+  if seconds * 1000 ≤ (← IO.monoMsNow) - start then
+    IO.eprintln s!"heka-mutants: the cases built by hand passed their budget of {seconds} s"
+    held := false
+  return held
+
+/-- Run on every instance named, failing on any mutant that none of them has a site for. -/
 def main (args : List String) : IO UInt32 := do
   let parsed : Option (ℕ × List String) :=
     match args with
@@ -565,7 +1191,7 @@ def main (args : List String) : IO UInt32 := do
     return 2
   let mut names : List String := []
   let mut sited : List String := []
-  let mut failed := false
+  let mut failed := !(← runCases seconds)
   for path in paths do
     match ← runInstance path seconds with
     | some (all, here) =>
