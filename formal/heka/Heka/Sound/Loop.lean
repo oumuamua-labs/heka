@@ -6,6 +6,7 @@ module
 
 public import Heka.Sound.Block
 public import Heka.Sound.Nodes
+public import Heka.Sound.Passes.Frames
 
 /-!
 # The loop simulation
@@ -35,6 +36,8 @@ read in it.
 namespace Heka.Sound
 
 open Statement Hekate Heka.Check
+
+variable {cutBound : ℕ}
 
 /-- One iteration of G's `runLoop`, as its fold runs it. -/
 def iterStep (s : Graph.Scope) (inside : List (ℕ × ℕ)) (l : ℕ) (L : Graph.Loop)
@@ -329,27 +332,47 @@ theorem firstPath_index {g : Graph} {inside : List (ℕ × ℕ)} :
         obtain ⟨q, hq, hpq⟩ := firstPath_index h
         exact ⟨q + 1, by simp [hq], by simpa using hpq⟩
 
-/-- `Env.paths` accepted: a path takes every iteration of every loop before its exit. -/
-theorem paths_some {env : Env} (h : env.paths = .ok ()) {l : ℕ} {L : Graph.Loop}
-    (hL : env.table.loops[l]? = some L) {p : ℕ} {it : Iteration}
-    (hit : env.frames.at (some l) p = some it) (hc : it.counter L < L.trip) :
-    (Check.firstPath env.cx.graph it.inside L.paths).isSome := by
+/-- Once `Env.paths` accepts on the pass classes of a table's loops, every
+frame of a loop before its exit has a path that G's `firstPath` finds. -/
+theorem paths_frames {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
+    {b : Certificate.Body} {fixed : List FixedRead} {lcs : Array LoopClasses}
+    (hcx : cx = Context.of cx.graph)
+    (hp : passClasses cx index table base b fixed cutBound = .ok lcs)
+    (hlen : b.loops.length = table.loops.length)
+    (h : (Env.of cx index table base b lcs).paths = .ok ()) :
+    PathsTake (Env.of cx index table base b lcs) := by
+  have hf : iterations cx index table base b = .ok (Env.of cx index table base b lcs).frames :=
+    iterations_eq (env := Env.of cx index table base b lcs) hcx hp hlen
+  intro l L hL q it hit hc
+  change table.loops[l]? = some L at hL
+  change (Check.firstPath cx.graph it.inside L.paths).isSome
+  have hlt : l < table.loops.length := (List.getElem?_eq_some_iff.mp hL).1
+  have hLl : table.loops[l] = L := (List.getElem?_eq_some_iff.mp hL).2
+  obtain ⟨hl, D, hD, y, hy, -, rfl⟩ := frame_class hcx hf hp hlen hit
+  obtain ⟨C, hC, hm, rfl⟩ := frameBoxes_mem hl D hD
+  have hy0 := first_mem (classes_cut hp hlen hl C hC)
+  obtain ⟨-, htrip, -⟩ := loop_at hp hlen hlt hl
+  rw [← hLl, pass_counter hp hlen hl hlt hD hy] at hc
+  have hc0 : (pointAt C.box (C.box.map fun _ => 0)).getD (C.box.length - 1) 0 < L.trip := by
+    rw [← hLl, ← htrip]
+    exact ((ends_stable hp hlen hl hD hy hy0).2).mp (htrip ▸ hc)
   unfold Env.paths at h
   simp only at h
   obtain ⟨⟨⟩, hfor, -⟩ := bind_ok.mp h
   have hx := forIn_each (by yields) hfor (L, l) (List.mem_zipIdx_iff_getElem?.mpr hL)
   simp only at hx
-  have hmem : it ∈ env.frames.list (some l) := by
-    simp only [Frames.at, Option.bind_eq_some_iff] at hit
-    obtain ⟨arr, harr, hq⟩ := hit
-    simp only [Frames.list, harr, Option.map_some, Option.getD_some]
-    exact Array.mem_toList_iff.mpr (Array.mem_of_getElem? hq)
   obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp hx
-  have hy := forIn_each (by yields) hloop it hmem
-  simp only [hc, ↓reduceIte] at hy
-  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
+  have hy' := forIn_each (by yields) hloop C.box hD
+  simp only [hc0, ↓reduceIte] at hy'
+  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy'
   rw [require_ok] at hreq
-  exact hreq
+  simp only [passFrame]
+  rw [firstPath_congr cx.graph L.paths fun p hpL => marks_stable hcx hp hlen hl ?_ hC hm hy hy0]
+  · exact hreq
+  · simp only [marksOn, List.mem_append]
+    refine .inl (.inl (.inl (.inl (.inr ?_))))
+    rw [hL]
+    exact List.mem_map.mpr ⟨p, hpL, rfl⟩
 
 namespace Sim
 
@@ -366,8 +389,8 @@ def StartStep (sc : Option ℕ) (q : ℕ) (it : Iteration) : Prop :=
     Graph.marks sim.g it.inside L.rows = some true →
     ∀ r, sim.Agrees r sc q (L.nodes.1 - sim.env.base.nodes) →
       ∀ si (h : si < L.states.length),
-        isLive sim.lv.live (L.states[si].node - sim.env.base.nodes)
-          (runsAt sim.env e q * (L.trip + 1)) = true →
+        sim.cl.Live sim.env (L.states[si].node - sim.env.base.nodes)
+          (runsAt sim.env e q * (L.trip + 1)) →
         ∃ v, sim.stateValue r L.states[si] L.states[si].start = some v ∧
           sim.good (L.states[si].node - sim.env.base.nodes) (runsAt sim.env e q * (L.trip + 1)) v
 
@@ -378,7 +401,7 @@ def PassStep : Prop :=
     it.counter L < L.trip → Graph.firstPath sim.g it.inside L.paths = some path →
     ∀ r, sim.Agrees r (some e) p (L.nodes.1 + L.nodes.2 - sim.env.base.nodes) →
       ∀ si (h1 : si < L.states.length) (h2 : si < path.next.length),
-        isLive sim.lv.live (L.states[si].node - sim.env.base.nodes) (p + 1) = true →
+        sim.cl.Live sim.env (L.states[si].node - sim.env.base.nodes) (p + 1) →
         ∃ v, sim.stateValue r L.states[si] path.next[si] = some v ∧
           sim.good (L.states[si].node - sim.env.base.nodes) (p + 1) v
 
@@ -404,7 +427,7 @@ structure Iterated (spec : PublishSpec) (f : ℕ) (e : ℕ) (L : Graph.Loop) (p0
   stTyped : ∀ si (h : si < L.states.length) v, st.2[si]? = some (some v) →
     v.scalar = sim.ty (L.states[si].node - sim.env.base.nodes) ∧ Fits v
   stGood : i ≤ L.trip → ∀ si (h : si < L.states.length),
-    isLive sim.lv.live (L.states[si].node - sim.env.base.nodes) (p0 + i) = true →
+    sim.cl.Live sim.env (L.states[si].node - sim.env.base.nodes) (p0 + i) →
       ∃ v, st.2[si]? = some (some v) ∧
         sim.good (L.states[si].node - sim.env.base.nodes) (p0 + i) v
   last : 0 < i → sim.Agrees st.1 (some e) (p0 + i - 1)
@@ -649,7 +672,7 @@ theorem iter_step (wf : sim.WF) {f : ℕ} {e : ℕ} {L : Graph.Loop} (hL : sim.l
     exact ha'
   by_cases hmid : i < L.trip
   · have hc : itj.counter L < L.trip := hidx ▸ hmid
-    have hps := paths_some wf.paths hL' hitj hc
+    have hps := wf.paths _ _ hL' _ _ hitj hc
     rw [wf.graph] at hps
     obtain ⟨path, hpm, hpath⟩ := firstPath_some L.paths hps
     have hplen := wf.pathLen e L hL' path hpm
@@ -720,11 +743,11 @@ theorem loop_sim (wf : sim.WF) {spec : PublishSpec} {f : ℕ} {sc : Option ℕ} 
     unfold runsAt
     rw [hL']
     exact h
-  have hfr := frames_at wf.iters wf.loopsLen he (q := q) (by rw [← wf.envOf]; exact hq)
-  simp only [← wf.envOf, hpq, hLe, wf.loopIndex] at hfr
+  have hfr := frames_at wf.iters wf.loopsLen he (q := q) hq
+  simp only [hpq, hLe, wf.loopIndex] at hfr
   have hdownk : ∀ k, k < sim.env.table.nodes.length → L.nodes.1 ≤ sim.env.base.nodes + k →
       sim.env.base.nodes + k < L.nodes.1 + L.nodes.2 →
-      sim.locate sc q k = ((sim.env.frames.exits[e]?).bind (·[q]?)).join.bind
+      sim.locate sc q k = (sim.env.frames.exitAt e q).bind
         fun x => sim.locate (some e) x k := by
     intro k hk h1 h2
     have h := locate_down hE he (f := sim.env.frames) (under wf hL hk ⟨h1, h2⟩) q
@@ -815,7 +838,7 @@ theorem loop_sim (wf : sim.WF) {spec : PublishSpec} {f : ℕ} {sc : Option ℕ} 
         exact ha k (by omega) p hloc hlive
       · have hkn : k < sim.env.table.nodes.length := by omega
         rw [hdownk k hkn (by omega) (by omega), hexit] at hloc
-        simp only [Option.join_some, Option.bind_some] at hloc
+        simp only [Option.bind_some] at hloc
         have hlast := hF.last (by omega)
         rw [show runsAt sim.env e q * (L.trip + 1) + (L.trip + 1) - 1 =
           runsAt sim.env e q * (L.trip + 1) + L.trip by omega] at hlast
@@ -838,7 +861,7 @@ theorem loop_sim (wf : sim.WF) {spec : PublishSpec} {f : ℕ} {sc : Option ℕ} 
     · obtain ⟨ws, X, hfw, hl, hX⟩ := hF.publics
       refine ⟨X, ws, by rw [hX], ?_, hl⟩
       unfold loopWalk
-      rw [hexit, Option.join_some]
+      rw [hexit]
       simp only
       rw [show runsAt sim.env e q * (L.trip + 1) + L.trip - L.trip =
           runsAt sim.env e q * (L.trip + 1) by omega,

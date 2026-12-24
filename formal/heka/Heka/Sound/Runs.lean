@@ -51,6 +51,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 theorem runsAt_zero (env : Env) (d : ℕ) : runsAt env d 0 = 0 := by
   unfold runsAt
   split <;> simp [runsBefore]
@@ -158,7 +160,7 @@ theorem types_main_results {g : Graph} (h : types g = .ok ()) {t : Graph.Table}
 `Sim.top_block`. -/
 theorem Held.Seat.top_premises {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
     {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} {q i : ℕ} {H : Held}
-    (hS : H.Seat g π c hs pub T q i) {pl : Graph.Placed}
+    (hS : H.Seat g π c cutBound hs pub T q i) {pl : Graph.Placed}
     (hpl : g.placed[H.env.index]? = some pl) (tape : List (Option Graph.Value))
     (r : Graph.Run) :
     let r0 : Graph.Run := { r with
@@ -212,9 +214,9 @@ theorem Held.Seat.top_premises {g : Graph} {π : Program} {c : Certificate} {hs 
     exact hcount
 
 /-- `boundaries` accepted on a table function: none of its effects publishes. -/
-theorem boundaries_publish {env : Env} {lv : Liveness} {t : Table} {o next : Certificate.Offsets}
-    {declared : ℕ} {b : Certificate.Body} {opens : List ℕ}
-    (h : boundaries env lv t o next declared b opens = .ok ()) (h0 : env.index ≠ 0) :
+theorem boundaries_publish {env : Env} {cl : ClassLiveness} {t : Table}
+    {o next : Certificate.Offsets} {declared : ℕ} {b : Certificate.Body} {opens : List ℕ}
+    (h : boundaries env cl t o next declared b opens = .ok ()) (h0 : env.index ≠ 0) :
     ∀ e ∈ env.table.effects, e.kind ≠ .publish := by
   unfold boundaries at h
   simp only at h
@@ -259,12 +261,13 @@ theorem pairOpened_nodes {env : Env} {opens : List ℕ} (h : pairOpened env = .o
 /-- On a program `check` accepts and traces Π satisfies, a constant a seated table function
 returns is a value of some type. -/
 theorem Held.Seat.result_const {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
-    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c = .ok ())
-    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c hs pub T q i)
+    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
+    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     (h0 : H.env.index ≠ 0) {cc : ℕ} (hc : Graph.Arg.const cc ∈ H.env.table.results) :
     ∃ ty v, constAs H.env ty cc = some v := by
   have hlen : hs.chiplets.length = π.chiplets.length := hsat.1.1.2.1
-  obtain ⟨-, -, opens, -, ans, -, hpo, -, hans, -⟩ := wanted_placed hcheck hlen hS.hi hS.iters
+  obtain ⟨-, -, opens, -, ans, -, hpo, -, hans, -⟩ :=
+    wanted_placed hcheck hlen hS.hi hS.classes
   rw [← hS.env, ← hS.body_eq, ← hS.offsets, ← hS.height] at hans
   rw [← hS.env] at hpo
   cases hp : H.env.table.protocol with
@@ -290,9 +293,9 @@ theorem Listed.empty : ∀ {ws : List Walk} {X : Array Graph.Value},
 /-- On a program `check` accepts and a trace Π satisfies, a seated table function whose need is at
 most `N` runs at every fuel that covers its need. The proof is by induction on `N`. -/
 theorem Held.Seat.runs {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
-    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c = .ok ())
+    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
     (hsat : Sat π hs pub T) :
-    ∀ N q i (H : Held), H.Seat g π c hs pub T q i → H.env.index ≠ 0 →
+    ∀ N q i (H : Held), H.Seat g π c cutBound hs pub T q i → H.env.index ≠ 0 →
       ((needs g)[H.env.index]?).getD 0 ≤ N →
       ∀ pl, g.placed[H.env.index]? = some pl → ∀ f, ((needs g)[H.env.index]?).getD 0 ≤ f →
         H.Runs g pl f := by
@@ -345,7 +348,7 @@ theorem Held.Seat.runs {g : Graph} {π : Program} {c : Certificate} {hs : Height
     obtain ⟨cs, r', hrun, ha', -, -, -, -, -, -, X, ws, hX, -, hlist⟩ :=
       hblock _ ha0 ht0 hs0 hst0 hc0 hbig0
     rw [Listed.empty hlist, Array.append_empty] at hX
-    obtain ⟨seeds, hseeds, -, hseed, -⟩ := liveness_closed hf'.liveOk
+    obtain ⟨seeds, hseeds, -, hseed, -⟩ := Held.closed hf'
     have hres := (seeds_answer hseeds h0).1
     have hops : ∀ a ∈ H.env.table.results, ∃ o, Graph.operand g.consts pl r' a = some o := by
       intro a ha
@@ -411,8 +414,8 @@ theorem Held.Seat.runs {g : Graph} {π : Program} {c : Certificate} {hs : Height
 that covers its need. The values it appends to the publics, split into limbs, are the values of
 the cells `slots` reads each publish off, in the order `walk` lists the publishes. -/
 theorem Held.Seat.top_published {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
-    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c = .ok ())
-    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c hs pub T q i)
+    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
+    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     (h0 : H.env.index = 0) {pl : Graph.Placed} (hpl : g.placed[0]? = some pl)
     {tape : List (Option Graph.Value)} (htape : H.TapeHeld tape) {f : ℕ}
     (hf : ((needs g)[0]?).getD 0 ≤ f) (r : Graph.Run) {entries : List Walk}
@@ -421,7 +424,7 @@ theorem Held.Seat.top_published {g : Graph} {π : Program} {c : Certificate} {hs
     ∃ (cs : List Graph.Value) (X : Array Graph.Value),
       (∀ rest, ∃ results, Graph.runTable f g g.placed pl tape { r with hints := cs ++ rest } =
         some (results, { r with publics := r.publics ++ X, hints := rest })) ∧
-      ∀ pubParts, List.Forall₂ (EffectCells H.env H.env.body) entries pubParts →
+      ∀ pubParts, List.Forall₂ (EffectCells H.env) entries pubParts →
         X.toList.flatMap publicLimbs = H.cellValues pubParts.flatten := by
   have hf' := hS.facts
   have hpl' : g.placed[H.env.index]? = some pl := by rw [h0]; exact hpl

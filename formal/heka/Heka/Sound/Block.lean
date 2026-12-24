@@ -120,7 +120,7 @@ def walkDue (env : Env) (owner : Option ℕ) (q : ℕ) (es : List Graph.Effect) 
 /-- `walk`'s list of loop `l`'s run in frame `q` of its parent, the loop starting at node `n`:
 each iteration's in turn, none where the loop does not run there. -/
 def loopWalk (env : Env) (fuel q l : ℕ) (L : Graph.Loop) (n : ℕ) : Except Refusal (List Walk) :=
-  match ((env.frames.exits[l]?).bind (·[q]?)).join with
+  match env.frames.exitAt l q with
   | some exit => (List.range' (exit - L.trip) (exit + 1 - (exit - L.trip))).foldlM
       (fun out p => (out ++ ·) <$> walk env fuel (some l) p n (n + L.nodes.2)) []
   | none => pure []
@@ -155,8 +155,18 @@ theorem foldlM_append {α : Type} (g : α → Except Refusal (List Walk)) :
       funext x
       simp
 
-/-- The checker's `walk` is its fold of `walkStep` over the block's nodes, then the effects
-left. -/
+theorem foldlM_mono {α σ ε : Type} {f g : σ → α → Except ε σ} :
+    ∀ (l : List α), (∀ a ∈ l, ∀ s s', f s a = .ok s' → g s a = .ok s') →
+      ∀ (init res : σ), l.foldlM f init = .ok res → l.foldlM g init = .ok res
+  | [], _, _, _, hl => hl
+  | a :: l, h, init, res, hl => by
+    rw [List.foldlM_cons] at hl ⊢
+    obtain ⟨s, hs, hl⟩ := bind_ok.mp hl
+    rw [h a List.mem_cons_self init s hs]
+    exact foldlM_mono l (fun b hb => h b (List.mem_cons_of_mem a hb)) s res hl
+
+/-- Publishes `walk` lists in a frame, the order the proofs read, are
+the fold of `walkStep` over the block's nodes, then the effects left. -/
 theorem walk_eq (env : Env) (fuel : ℕ) (owner : Option ℕ) (q lo hi : ℕ) :
     walk env (fuel + 1) owner q lo hi = (do
       let x ← (List.range' lo (hi - lo)).foldlM (walkStep env fuel owner q)
@@ -231,7 +241,7 @@ satisfy there. -/
 structure Sim where
   g : Graph
   env : Env
-  lv : Liveness
+  cl : ClassLiveness
   pl : Graph.Placed
   tape : List (Option Graph.Value)
   good : ℕ → ℕ → Graph.Value → Prop
@@ -252,7 +262,7 @@ def locate (sc : Option ℕ) (q k : ℕ) : Option ℕ :=
 /-- G's run agrees with the trace in frame `q` of scope `sc` before node `n`: every node before
 `n` live in the frame G's run reads it in holds a good value of its type. -/
 def Agrees (r : Graph.Run) (sc : Option ℕ) (q n : ℕ) : Prop :=
-  ∀ k, k < n → ∀ p, sim.locate sc q k = some p → isLive sim.lv.live k p = true →
+  ∀ k, k < n → ∀ p, sim.locate sc q k = some p → sim.cl.Live sim.env k p →
     ∃ v, r.value sim.pl (sim.env.base.nodes + k) = some v ∧ v.scalar = sim.ty k ∧ sim.good k p v
 
 /-- Every value the run holds is of its node's type and fits it. -/
@@ -315,7 +325,7 @@ def statesOf : Option ℕ → List Graph.State
 
 /-- The run's value of node `m`, G's numbering, good in frame `q` where node `m` is live. -/
 def GoodAt (r : Graph.Run) (q m : ℕ) : Prop :=
-  isLive sim.lv.live (m - sim.env.base.nodes) q = true →
+  sim.cl.Live sim.env (m - sim.env.base.nodes) q →
     ∃ v, r.value sim.pl m = some v ∧ sim.good (m - sim.env.base.nodes) q v
 
 /-- G's node step: at node `k` of scope `sc`, in frame `q`, where the run agrees before `k` and a
@@ -329,7 +339,7 @@ def NodeStep : Prop :=
         (sim.env.base.nodes + k) =
         some { r.write sim.pl (sim.env.base.nodes + k) w with hints := rest }) ∧
       (∀ v, w = some v → v.scalar = sim.ty k ∧ Fits v) ∧
-      (isLive sim.lv.live k q = true → ∃ v, w = some v ∧ sim.good k q v)
+      (sim.cl.Live sim.env k q → ∃ v, w = some v ∧ sim.good k q v)
 
 /-- What effect `e` of scope `sc`'s block run in frame `q` appends to the publics: where it is a
 publish its selector marks, values `spec` holds of; otherwise nothing. -/
@@ -500,7 +510,7 @@ agrees on past it. -/
 theorem Agrees.step {r : Graph.Run} {sc : Option ℕ} {q n : ℕ}
     (hnode : sim.pl.node = sim.env.base.nodes) (hsize : n < r.values.size)
     (hsc : sim.scopeOf n = sc) (h : sim.Agrees r sc q n) {w : Option Graph.Value}
-    (hw : isLive sim.lv.live n q = true →
+    (hw : sim.cl.Live sim.env n q →
       ∃ v, w = some v ∧ v.scalar = sim.ty n ∧ sim.good n q v) :
     sim.Agrees (r.write sim.pl (sim.env.base.nodes + n) w) sc q (n + 1) := by
   intro k hk p hp hl
@@ -517,6 +527,11 @@ theorem Agrees.step {r : Graph.Run} {sc : Option ℕ} {q n : ℕ}
     simp
 
 end Sim
+
+/-- Every frame of a loop before its exit has a path that G's `firstPath` finds. -/
+def PathsTake (env : Env) : Prop :=
+  ∀ l L, env.table.loops[l]? = some L → ∀ p it, env.frames.at (some l) p = some it →
+    it.counter L < L.trip → (Check.firstPath env.cx.graph it.inside L.paths).isSome
 
 section Phases
 
@@ -547,14 +562,14 @@ structure WF (sim : Sim) : Prop where
       (∃ x ∈ L.states, x.node = sim.env.base.nodes + k) ∧
       Check.scope sim.env.table (sim.env.base.nodes + k) = some e
   envOf : sim.env = Env.of sim.env.cx sim.env.index sim.env.table sim.env.base sim.env.body
-    sim.env.frames
+    sim.env.lcs
   graph : sim.env.cx.graph = sim.g
   iters : iterations sim.env.cx sim.env.index sim.env.table sim.env.base sim.env.body =
     .ok sim.env.frames
   loopsLen : sim.env.body.loops.length = sim.env.table.loops.length
   loopIndex : ∀ (e : ℕ) (h : e < sim.env.body.loops.length),
     (sim.env.body.loops[e]'h).index = sim.env.base.loops + e
-  paths : sim.env.paths = .ok ()
+  paths : PathsTake sim.env
   pathLen : ∀ (e : ℕ) (L : Graph.Loop), sim.env.table.loops[e]? = some L → ∀ p ∈ L.paths,
     p.next.length = L.states.length
   statesNodup : ∀ (e : ℕ) (L : Graph.Loop), sim.env.table.loops[e]? = some L →
@@ -831,39 +846,6 @@ end Sim
 end Phases
 
 section Loops
-
-theorem foldl_max_ge {α : Type} (h : α → ℕ) :
-    ∀ (l : List α) (init : ℕ), init ≤ l.foldl (fun m x => max m (h x)) init
-  | [], _ => le_rfl
-  | x :: l, init => (le_max_left init (h x)).trans (foldl_max_ge h l _)
-
-theorem foldl_max_le {α : Type} (h : α → ℕ) {b : ℕ} :
-    ∀ (l : List α) (init : ℕ), init ≤ b → (∀ x ∈ l, h x ≤ b) →
-      l.foldl (fun m x => max m (h x)) init ≤ b
-  | [], _, hi, _ => hi
-  | x :: l, init, hi, hl => foldl_max_le h l _ (max_le hi (hl x (by simp)))
-      (fun y hy => hl y (by simp [hy]))
-
-theorem le_foldl_max {α : Type} (h : α → ℕ) :
-    ∀ (l : List α) (init : ℕ) (x : α), x ∈ l → h x ≤ l.foldl (fun m x => max m (h x)) init
-  | [], _, _, hx => by simp at hx
-  | y :: l, init, x, hx => by
-    rcases List.mem_cons.mp hx with rfl | hx
-    · exact (le_max_right init (h x)).trans (foldl_max_ge h l _)
-    · exact le_foldl_max h l _ x hx
-
-theorem foldl_max_cases {α : Type} (h : α → ℕ) :
-    ∀ (l : List α) (init : ℕ), l.foldl (fun m x => max m (h x)) init = init ∨
-      ∃ x ∈ l, l.foldl (fun m x => max m (h x)) init = h x
-  | [], _ => .inl rfl
-  | y :: l, init => by
-    rcases foldl_max_cases h l (max init (h y)) with heq | ⟨x, hx, heq⟩
-    · simp only [List.foldl_cons]
-      rw [heq]
-      rcases le_total init (h y) with hle | hle
-      · exact .inr ⟨y, by simp, max_eq_right hle⟩
-      · exact .inl (max_eq_left hle)
-    · exact .inr ⟨x, by simp [hx], heq⟩
 
 /-- G's `block`'s step over node `n`, as its fold runs it. -/
 def blockStep (s : Graph.Scope) (inside : List (ℕ × ℕ)) (owner : Option ℕ) (fuel : ℕ)

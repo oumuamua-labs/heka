@@ -4,6 +4,7 @@
 
 module
 
+public import Heka.Sound.Reads
 public import Heka.Sound.Schedule
 
 /-!
@@ -201,7 +202,7 @@ theorem locate_self (f : Frames) (table : Graph.Table) (base : Base) (s : Option
 
 /-- A frame of loop `e` reads a scope outside `e` as its parent frame does. -/
 theorem locate_up (hE : Earlier table base) {f : Frames} {e p : ℕ}
-    (he : e < table.loops.length) {it : Iteration} (hit : (f.its[e]?).bind (·[p]?) = some it)
+    (he : e < table.loops.length) {it : Iteration} (hit : f.at (some e) p = some it)
     {target : Option ℕ} (hnot : some e ∉ outward table base table.loops.length target) :
     f.locate table base (some e) p target =
       f.locate table base (parentOf table base e) (it.parent.getD 0) target := by
@@ -232,7 +233,7 @@ theorem locate_down (hE : Earlier table base) {f : Frames} {e : ℕ}
       pre ++ outward table base table.loops.length (some e) ∧ ∀ y ∈ pre, ∃ j, y = some j ∧ e < j)
     (q : ℕ) :
     f.locate table base (parentOf table base e) q target =
-      ((f.exits[e]?).bind (·[q]?)).join.bind fun x => f.locate table base (some e) x target := by
+      (f.exitAt e q).bind fun x => f.locate table base (some e) x target := by
   obtain ⟨pre, hD, hpre⟩ := hmem
   have hsc : ∀ y ∈ pre, y ≠ parentOf table base e := by
     intro y hy h

@@ -133,57 +133,58 @@ theorem runsBefore_succ {g : Graph} {L : Graph.Loop} {ps : List (Option ℕ × I
 /-- The frames of loop `e` at frame `q` of its parent, as `iterations` unrolls them: where its rows
 mark the frame, its run there from the runs before, its exit the last; where they do not, no
 exit. -/
-theorem frames_at {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
-    {b : Certificate.Body} {frames : Frames} (hi : iterations cx index table base b = .ok frames)
-    (hlen : b.loops.length = table.loops.length) {e : ℕ} (he : e < table.loops.length) {q : ℕ}
-    (hq : q < (parentsOf (Env.of cx index table base b frames) e).length) :
-    let env := Env.of cx index table base b frames
+theorem frames_at {env : Env}
+    (hi : iterations env.cx env.index env.table env.base env.body = .ok env.frames)
+    (hlen : env.body.loops.length = env.table.loops.length) {e : ℕ}
+    (he : e < env.table.loops.length) {q : ℕ} (hq : q < (parentsOf env e).length) :
     let ps := parentsOf env e
-    let L := table.loops[e]
-    let l := b.loops[e]'(hlen ▸ he)
-    (Graph.marks cx.graph ps[q].2.inside L.rows = some true ∧
-      (frames.exits[e]?).bind (·[q]?) = some (some (runsAt env e q * (L.trip + 1) + L.trip)) ∧
-      ∀ j, j ≤ L.trip → (frames.its[e]?).bind (·[runsAt env e q * (L.trip + 1) + j]?) =
+    let L := env.table.loops[e]
+    let l := env.body.loops[e]'(hlen ▸ he)
+    (Graph.marks env.cx.graph ps[q].2.inside L.rows = some true ∧
+      env.frames.exitAt e q = some (runsAt env e q * (L.trip + 1) + L.trip) ∧
+      ∀ j, j ≤ L.trip → env.frames.at (some e) (runsAt env e q * (L.trip + 1) + j) =
         some ⟨ps[q].2.row + l.start + j * l.block,
           (l.index, runsAt env e q * (L.trip + 1) + j) :: ps[q].2.inside, ps[q].1⟩) ∨
-    (Graph.marks cx.graph ps[q].2.inside L.rows = some false ∧
-      (frames.exits[e]?).bind (·[q]?) = some none) := by
-  intro env ps L l
+    (Graph.marks env.cx.graph ps[q].2.inside L.rows = some false ∧
+      env.frames.exitAt e q = none) := by
+  intro ps L l
   obtain ⟨hits, hexits, hall⟩ := iterations_frames hi hlen
   obtain ⟨parents, is, es, hnone, hsome, hun, his, hes⟩ := hall e he
   have hps : ps = parents := by
-    show parentsOf (Env.of cx index table base b frames) e = parents
+    show parentsOf env e = parents
     unfold parentsOf parentOf
-    simp only [Env.of, List.getElem?_eq_getElem he, Option.bind_some]
-    cases hp : table.loops[e].parent with
+    simp only [List.getElem?_eq_getElem he, Option.bind_some]
+    cases hp : env.table.loops[e].parent with
     | none => exact (hnone hp).symm
     | some g =>
       obtain ⟨-, hge, hpar⟩ := hsome g hp
       simp only [Option.map_some]
       rw [hpar, Array.getElem?_eq_getElem (by omega)]
-      simp [getElem!_pos frames.its (g - base.loops) (by omega)]
-  have hrun : ∀ q, runsAt env e q = runsBefore cx.graph L parents q := by
+      simp [getElem!_pos env.frames.its (g - env.base.loops) (by omega)]
+  have hrun : ∀ q, runsAt env e q = runsBefore env.cx.graph L parents q := by
     intro q
-    show runsAt (Env.of cx index table base b frames) e q = _
     unfold runsAt
-    simp only [Env.of, List.getElem?_eq_getElem he]
+    simp only [List.getElem?_eq_getElem he]
     rw [← hps]
-    rfl
   have hq' : q < parents.length := hps ▸ hq
   obtain ⟨hlen', hat⟩ := unroll_at hun
-  have hexit : (frames.exits[e]?).bind (·[q]?) = es[q]? := by
+  have hexit : (env.frames.exits[e]?).bind (·[q]?) = es[q]? := by
     rw [Array.getElem?_eq_getElem (by omega), Option.bind_some,
-      ← getElem!_pos frames.exits e (by omega), hes, List.getElem?_toArray]
-  have hit : ∀ x : ℕ, (frames.its[e]?).bind (·[x]?) = is[x]? := by
+      ← getElem!_pos env.frames.exits e (by omega), hes, List.getElem?_toArray]
+  have hit : ∀ x : ℕ, (env.frames.its[e]?).bind (·[x]?) = is[x]? := by
     intro x
     rw [Array.getElem?_eq_getElem (by omega), Option.bind_some,
-      ← getElem!_pos frames.its e (by omega), his, List.getElem?_toArray]
+      ← getElem!_pos env.frames.its e (by omega), his, List.getElem?_toArray]
   subst hps
   rcases hat q hq' with ⟨hm, hes', his'⟩ | ⟨hm, hes'⟩
   · refine .inl ⟨hm, ?_, fun j hj => ?_⟩
-    · rw [hexit, hes', hrun, Nat.zero_add]
-    · rw [hit, hrun, his' j hj, Nat.zero_add]
-  · exact .inr ⟨hm, by rw [hexit, hes']⟩
+    · unfold Frames.exitAt
+      rw [hexit, hes', Option.join_some, hrun, Nat.zero_add]
+    · simp only [Frames.at]
+      rw [hit, hrun, his' j hj, Nat.zero_add]
+  · refine .inr ⟨hm, ?_⟩
+    unfold Frames.exitAt
+    rw [hexit, hes', Option.join_some]
 
 /-- `iterations` accepted: a frame of a loop before its run's exit is
 followed by its run's next iteration, one block on, its counter one

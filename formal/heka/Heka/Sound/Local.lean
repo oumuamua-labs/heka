@@ -18,14 +18,14 @@ each face read through the table's arena (`viewed`), where a face equal to a sha
 normal form becomes that node's symbol. On a row the symbol takes the node's value, and
 a face read through the arena holds exactly the values the face holds (`rowView_through`).
 
-A builtin or a select lowers through its entry (`nodeFaces_lowered`), on as many cells as its
-groups count, each in normal form, and a quotient on its first `2n` bits (`entry_cells`). This is
-what `dispatch_prim` and `select_hold` take. A committed value is the one its word is tied to
-(`committed_hold`, through `face_inj`) or the one its bits read (`bits_value`), and a constant's
-faces hold its value (`ofConst_hold`). Whole columns holding a value's limbs read its face
-(`whole_face`). A fixed column's faces hold the value `values` gives it on the row, read off its
-placement (`column_placed_hold`) or off one-hot bits with at most one set, whose sums read the set
-bit's value (`hot_sums`).
+A builtin or a select lowers through its entry (`nodeFaces_lowered`), on as many
+cells as its groups count, each in normal form, and a quotient on its first `2n` bits
+(`entry_cells`). This is what `dispatch_prim` and `select_hold` take. A committed value
+is the one its word is tied to (`committed_hold`, through `face_inj`) or the one its bits
+read (`bits_value`), and a constant's faces hold its value (`ofConst_hold`). Whole columns
+holding a value's limbs read its face (`whole_face`). A fixed column's faces hold the value
+`valuesClasses` gives it on the row, read off its placement (`column_placed_hold`) or
+off one-hot bits with at most one set, whose sums read the set bit's value (`hot_sums`).
 -/
 
 @[expose] public section
@@ -163,7 +163,8 @@ theorem nodePass_steps {env : Env} {o : Certificate.Offsets} {ar : Arena} {faces
   rw [push_extract hf hs'.1, push_extract he hs'.2] at *
   exact ⟨face, hnf, ha⟩
 
-/-- Faces hold a value on a row read through the arena of the AST the row reads exactly where they hold it. -/
+/-- Faces hold a value on a row read through the arena
+of the AST the row reads exactly where they hold it. -/
 theorem rowView_through {ast : ConstraintAst GF256} {cap budget least : ℕ}
     {VT : ℕ → ℕ → GF256} {height row : ℕ} {f : Faces} {val : Graph.Value} :
     Hold (rowView ast VT height row) (f.through (Arena.of ast cap budget least)) val ↔
@@ -212,7 +213,7 @@ theorem nodeFaces_lowered {env : Env} {o : Certificate.Offsets} {cap : ℕ} {pre
       entry = some (if sharesWord env o (env.base.nodes + k) node.ty e then
         { lower e s with out := ⟨none, []⟩ } else lower e s) := by
   unfold nodeFaces at h
-  rcases hop with ⟨name, hn⟩ | hn <;> simp only [hn, hna] at h <;>
+  rcases hop with ⟨name, hn⟩ | hn <;> simp only [hn, hna, Env.faceAt_eq, Env.cellAt_eq] at h <;>
     simp only [Bool.or_false, Bool.or_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
   all_goals
     split at h
@@ -321,7 +322,7 @@ theorem cellsFor_spec {env : Env} {o : Certificate.Offsets} {m : ℕ} {e : Entry
         ∀ i, i < leadBits (cellsOf e.lowering e.width) →
           cells.getD i 0 = column o (p.first + i) false) := by
   unfold cellsFor at h
-  simp only at h
+  simp only [Env.cellAt_eq] at h
   obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨res, hfold, h⟩ := bind_ok.mp h

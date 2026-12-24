@@ -5,7 +5,7 @@
 module
 
 public import Heka.Sound.Block
-public import Heka.Sound.Live
+public import Heka.Sound.Unrolled
 
 /-!
 # A node's step
@@ -19,11 +19,11 @@ every case (`node_step`):
 - none is refused where it is dead (`Sim.Total`);
 - each hint has a value of its type to take, good where it is live (`Sim.Hints`).
 
-The checker decides every guard on every frame (`guarded_spec`). A node its guard leaves off the
-frame is written nothing, and liveness finds it dead there (`reached_of_live`). A node the guard
-reaches runs there, unless it is a call's result
-(`runs_of_reached`). A state and a call's result keep the value their loop and call wrote, good by
-the block's invariant. `Held/NodeStep` proves the three facts on a held seat.
+The checker decides every guard on every frame (`guarded_frames`). A node its
+guard leaves off the frame is written nothing, and liveness finds it dead there
+(`reached_of_live`). A node the guard reaches runs there, unless it is a call's result
+(`runs_of_reached`). A state and a call's result keep the value their loop and call wrote,
+good by the block's invariant. `Held/NodeStep` proves the three facts on a held seat.
 -/
 
 @[expose] public section
@@ -52,7 +52,7 @@ def Computes : Prop :=
   ∀ k node q it r, sim.env.table.nodes[k]? = some node → node.op ≠ .hint → node.op ≠ .state →
     (∀ i, node.op ≠ .returned i) → sim.env.frames.at (sim.scopeOf k) q = some it →
     sim.Agrees r (sim.scopeOf k) q k → sim.Typed r → sim.Sized r →
-    isLive sim.lv.live k q = true →
+    sim.cl.Live sim.env k q →
     ∃ v, Graph.compute sim.scope it.inside r (sim.env.base.nodes + k) node = .value v ∧
       v.scalar = node.ty ∧ Fits v ∧ sim.good k q v
 
@@ -62,7 +62,7 @@ def Total : Prop :=
   ∀ k node q it r, sim.env.table.nodes[k]? = some node →
     sim.env.frames.at (sim.scopeOf k) q = some it →
     Heka.Sound.Reached sim.scope it.inside (sim.env.base.nodes + k) → sim.Typed r →
-    isLive sim.lv.live k q = false →
+    ¬sim.cl.Live sim.env k q →
     Graph.compute sim.scope it.inside r (sim.env.base.nodes + k) node ≠ .refused ∧
       ∀ v, Graph.compute sim.scope it.inside r (sim.env.base.nodes + k) node = .value v →
         v.scalar = node.ty → Fits v
@@ -71,7 +71,7 @@ def Total : Prop :=
 def Hints : Prop :=
   ∀ k node q, sim.env.table.nodes[k]? = some node → node.op = .hint →
     ∃ v : Graph.Value, v.scalar = node.ty ∧ Fits v ∧
-      (isLive sim.lv.live k q = true → sim.good k q v)
+      (sim.cl.Live sim.env k q → sim.good k q v)
 
 variable {sim : Sim}
 
@@ -86,9 +86,7 @@ theorem guard_find (wf : sim.WF) {k : ℕ} (hk : k < sim.env.table.nodes.length)
     {gd : ℕ × Graph.Rows}
     (hg : sim.pl.table.guards.find? (·.1 = sim.env.base.nodes + k) = some gd) :
     (sim.env.guards[k]?).getD .every = gd.2 := by
-  rw [wf.envOf]
-  simp only [Env.of, Array.getElem?_map, List.getElem?_toArray, List.getElem?_range hk,
-    Option.map_some, Option.getD_some]
+  rw [wf.envOf, guards_of hk]
   rw [wf.table] at hg
   have : sim.env.table.guards.find? (·.1 == sim.env.base.nodes + k) = some gd := by
     rw [← hg]
@@ -97,16 +95,16 @@ theorem guard_find (wf : sim.WF) {k : ℕ} (hk : k < sim.env.table.nodes.length)
   rfl
 
 /-- A node live in a frame is reached there: its guard marks the frame. -/
-theorem reached_of_live (wf : sim.WF) (hlv : liveness sim.env = .ok sim.lv) {k : ℕ}
+theorem reached_of_live (wf : sim.WF) (hcl : sim.cl.Closed sim.env) {k : ℕ}
     (hk : k < sim.env.table.nodes.length) {q : ℕ} {it : Iteration}
     (hit : sim.env.frames.at (sim.scopeOf k) q = some it)
-    (hlive : isLive sim.lv.live k q = true) :
+    (hlive : sim.cl.Live sim.env k q) :
     Heka.Sound.Reached sim.scope it.inside (sim.env.base.nodes + k) := by
-  obtain ⟨_, -, hruns, -, -⟩ := liveness_closed hlv
+  obtain ⟨_, -, hruns, -, -⟩ := hcl
   have hr := hruns k q hlive
   unfold Env.runs at hr
   rw [← scopeOf_eq, hit] at hr
-  simp only [Bool.and_eq_true, beq_iff_eq] at hr
+  simp only [Env.runsAt, Bool.and_eq_true, beq_iff_eq] at hr
   intro gd hg
   have hg' : sim.pl.table.guards.find? (·.1 = sim.env.base.nodes + k) = some gd := by
     rw [show sim.scope.table = sim.pl from rfl] at hg
@@ -119,9 +117,7 @@ row. -/
 theorem guard_none (wf : sim.WF) {k : ℕ} (hk : k < sim.env.table.nodes.length)
     (hg : sim.pl.table.guards.find? (·.1 = sim.env.base.nodes + k) = none) :
     (sim.env.guards[k]?).getD .every = .every := by
-  rw [wf.envOf]
-  simp only [Env.of, Array.getElem?_map, List.getElem?_toArray, List.getElem?_range hk,
-    Option.map_some, Option.getD_some]
+  rw [wf.envOf, guards_of hk]
   rw [wf.table] at hg
   have : sim.env.table.guards.find? (·.1 == sim.env.base.nodes + k) = none := by
     rw [← hg]
@@ -137,7 +133,7 @@ theorem runs_of_reached (wf : sim.WF) {k : ℕ} (hk : k < sim.env.table.nodes.le
     sim.env.runs k q = true := by
   unfold Env.runs
   rw [← scopeOf_eq, hit]
-  simp only [Bool.and_eq_true, beq_iff_eq]
+  simp only [Env.runsAt, Bool.and_eq_true, beq_iff_eq]
   refine ⟨?_, ?_⟩
   · cases hg : sim.pl.table.guards.find? (·.1 = sim.env.base.nodes + k) with
     | none =>
@@ -146,7 +142,7 @@ theorem runs_of_reached (wf : sim.WF) {k : ℕ} (hk : k < sim.env.table.nodes.le
     | some gd =>
       rw [guard_find wf hk hg, wf.graph]
       exact hreach gd hg
-  · simp only [List.getElem?_eq_getElem hk, Option.map_some]
+  · simp only [Env.nodes_getElem?, List.getElem?_eq_getElem hk, Option.map_some]
     split
     · rename_i i hi
       exact absurd (Option.some.inj hi) (hret i)
@@ -154,8 +150,8 @@ theorem runs_of_reached (wf : sim.WF) {k : ℕ} (hk : k < sim.env.table.nodes.le
 
 /-- G's step of every node, from the facts of the nodes
 `compute` evaluates, of the hints and of the guards. -/
-theorem node_step (wf : sim.WF) (hlv : liveness sim.env = .ok sim.lv)
-    (hguard : sim.env.guarded = .ok ()) (hcomp : sim.Computes) (htotal : sim.Total)
+theorem node_step (wf : sim.WF) (hcl : sim.cl.Closed sim.env)
+    (hguard : Guards sim.env) (hcomp : sim.Computes) (htotal : sim.Total)
     (hhint : sim.Hints) : sim.NodeStep := by
   intro k sc q it r hk hsc hit ha ht hs hkept
   subst hsc
@@ -191,7 +187,7 @@ theorem node_step (wf : sim.WF) (hlv : liveness sim.env = .ok sim.lv)
           simp [this, hty]
       · have hst : node.op ≠ .state := fun h => hkp (.inl h)
         have hret : ∀ i, node.op ≠ .returned i := fun i h => hkp (.inr ⟨i, h⟩)
-        by_cases hl : isLive sim.lv.live k q = true
+        by_cases hl : sim.cl.Live sim.env k q
         · obtain ⟨v, hc, hvs, hvf, hg⟩ := hcomp k node q it r hnode hh hst hret hit ha ht hs hl
           refine ⟨some v, [], fun rest => ?_, fun v' hv' => ?_, fun _ => ⟨v, rfl, hg⟩⟩
           · rw [List.nil_append, nodeStep_value hn hreach hh hst hret
@@ -199,12 +195,12 @@ theorem node_step (wf : sim.WF) (hlv : liveness sim.env = .ok sim.lv)
             rfl
           · cases hv'
             exact ⟨by rw [hvs, hty], hvf⟩
-        · have hdead : isLive sim.lv.live k q = false := by simpa using hl
+        · have hdead : ¬sim.cl.Live sim.env k q := hl
           obtain ⟨hnr, hfits⟩ := htotal k node q it r hnode hit hreach ht hdead
           cases hc : Graph.compute sim.scope it.inside r (sim.env.base.nodes + k) node with
           | value v =>
             refine ⟨(some v).filter (·.scalar == node.ty), [], fun rest => ?_, fun v' hv' => ?_,
-              fun h => by rw [hdead] at h; cases h⟩
+              fun h => absurd h hdead⟩
             · rw [List.nil_append, nodeStep_computed hn hreach hh hst hret, compute_hints, hc]
               simp only [write_hints]
               rfl
@@ -215,14 +211,12 @@ theorem node_step (wf : sim.WF) (hlv : liveness sim.env = .ok sim.lv)
               exact ⟨by rw [hs', hty], hfits v hc hs'⟩
           | missing =>
             refine ⟨none, [], fun rest => ?_, (fun v' hv' => by cases hv'),
-              fun h => by rw [hdead] at h; cases h⟩
+              fun h => absurd h hdead⟩
             rw [List.nil_append, nodeStep_missing hn hreach hh hst hret
               (by rw [compute_hints]; exact hc), write_hints]
             rfl
           | refused => exact absurd hc hnr
-  · have hdead : isLive sim.lv.live k q = false := by
-      by_contra h
-      exact hreach (reached_of_live wf hlv hk hit (by simpa using h))
+  · have hdead : ¬sim.cl.Live sim.env k q := fun h => hreach (reached_of_live wf hcl hk hit h)
     unfold Heka.Sound.Reached at hreach
     simp only [not_forall] at hreach
     obtain ⟨gd, hg, hoff⟩ := hreach
@@ -232,7 +226,7 @@ theorem node_step (wf : sim.WF) (hlv : liveness sim.env = .ok sim.lv)
     obtain ⟨a, rows⟩ := gd
     simp only at hgd
     subst hgd
-    obtain ⟨it', b, hit', hmk⟩ := guarded_spec hguard hk (at_size hit)
+    obtain ⟨it', b, hit', hmk⟩ := hguard k hk _ (at_size hit)
     obtain rfl : it = it' := Option.some.inj (hit.symm.trans hit')
     rw [guard_find wf hk hg, wf.graph] at hmk
     have hoff' : Graph.marks sim.scope.graph it.inside rows = some false := by
@@ -240,7 +234,7 @@ theorem node_step (wf : sim.WF) (hlv : liveness sim.env = .ok sim.lv)
       | false => exact hmk
       | true => exact absurd hmk hoff
     refine ⟨none, [], fun rest => ?_, (fun v hv => by cases hv),
-      fun h => by rw [hdead] at h; cases h⟩
+      fun h => absurd h hdead⟩
     rw [List.nil_append, nodeStep_off hn hg hoff', write_hints]
     rfl
 
