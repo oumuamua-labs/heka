@@ -59,5 +59,9 @@ Before it writes or moves an id, `hkc build` runs heka-check on the three files,
 acceptance under `~/.cache/hkc/accepted`, outside the package. A later build on the same machine
 skips an entry its checker has accepted, and a fresh checkout holds no record. Beside the id,
 `heka.lock` records the SHA-256 of the staged graph and of the certificate, of the statement
-fingerprints the checker was built from, and of `hkc/checker.txt`, which names the checker, and
-`shasum -a 256` recomputes each. `hkc build --check` reruns heka-check on every entry.
+fingerprints hkc embeds, and of `hkc/checker.txt`, which names the checker and the fingerprints
+it was built from, and `shasum -a 256` recomputes each. hkc runs the pinned checker only where
+those fingerprints are its own. An entry a checker off the pin accepted, as
+[Install Heka](install.md#heka-check) describes, records `unpinned` and that checker's own
+SHA-256 in place of the pin file's, and nothing ties hkc's fingerprints to that checker.
+`hkc build --check` reruns heka-check on every entry.

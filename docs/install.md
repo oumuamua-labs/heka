@@ -49,6 +49,20 @@ lake build heka-check
 export HEKA_CHECK="$PWD/heka/.lake/build/bin/heka-check"
 ```
 
+A change to heka-check reaches the pin only with a release. Until then, an `hkc` built with its
+`unpinned-checker` feature runs the checker `HEKA_CHECK_UNPINNED` names, built from the working
+tree. It hashes the file, runs its own copy of it and warns on every build. `heka.lock` records
+each entry it checks with `checker = "unpinned <sha256>"`, and an `hkc` without the feature
+rechecks that entry with the pinned build. An `hkc` without the feature refuses the variable, and
+any `hkc` refuses it set beside `HEKA_CHECK`.
+
+```sh
+cargo install --locked --path heka/hkc --features unpinned-checker
+cd heka/formal
+lake build heka-check
+export HEKA_CHECK_UNPINNED="$PWD/heka/.lake/build/bin/heka-check"
+```
+
 ## A package
 
 `hkc` works on a Cargo package, which holds your Heka sources and receives the Rust they compile to.
