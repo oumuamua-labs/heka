@@ -27,6 +27,24 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+/-- Set `demandedClasses` keeps of the kind and demand of
+each group of roots holds exactly the pairs of a group. -/
+theorem rootsSet_contains {roots : List Certificate.Roots} {kind : Certificate.Kind}
+    {d : Certificate.Demand} :
+    (Std.HashSet.ofList (roots.map fun r => (r.kind, r.demand))).contains (kind, d) = true ↔
+      ∃ r ∈ roots, r.kind = kind ∧ r.demand = d := by
+  rw [Std.HashSet.contains_ofList, List.contains_iff_mem]
+  simp only [List.mem_map, Prod.mk.injEq]
+
+/-- Set `demandedClasses` keeps of the kind and demand of
+each group of roots answers as a search of the groups. -/
+theorem rootsSet_any {roots : List Certificate.Roots} {kind : Certificate.Kind}
+    {d : Certificate.Demand} :
+    (Std.HashSet.ofList (roots.map fun r => (r.kind, r.demand))).contains (kind, d) =
+      roots.any fun r => r.kind == kind && r.demand == d := by
+  rw [Bool.eq_iff_iff, rootsSet_contains, List.any_eq_true]
+  simp only [Bool.and_eq_true, beq_iff_eq]
+
 /-- The assignment row `row` of a virtual trace `VT` of `height` rows
 gives the checker's variables: each column on the row, or on the next,
 and each node's symbol, the value of that node of `ast` there. -/
@@ -41,7 +59,8 @@ theorem rowView_form (ast : ConstraintAst GF256) (cap budget least : ℕ) (VT : 
       Proper q.terms :=
   symbol_eval ast cap budget least _ h
 
-/-- A root of the arena, as the checker reads it, vanishes on every row of a trace the arena holds on. -/
+/-- Every root of the arena, as the checker reads it,
+vanishes on every row of a trace the arena holds on. -/
 theorem arena_root_vanishes {ast : ConstraintAst GF256} {VT : ℕ → ℕ → GF256} {height : ℕ}
     (hast : ast.Holds VT height) {cap budget least node : ℕ} (hn : node ∈ ast.roots) {p : Poly}
     (hp : (Arena.of ast cap budget least).form node = some p) {row : ℕ} (hrow : row < height) :
@@ -49,11 +68,124 @@ theorem arena_root_vanishes {ast : ConstraintAst GF256} {VT : ℕ → ℕ → GF
   rw [← (rowView_form ast cap budget least VT height row hp).1, rowView, assign_sym]
   exact hast row hrow node hn
 
+/-- Rank of group `r` among the groups `before` it: the count of the entry groups among them
+naming its node, for an entry group naming a node, and 0 for any other group. -/
+def entryRank (before : List Certificate.Roots) (r : Certificate.Roots) : ℕ :=
+  match r.kind, r.demand with
+  | .entry, .node m => (before.filter fun s => s.kind == .entry && s.demand == .node m).length
+  | _, _ => 0
+
+/-- `entryRanks.go` keeps the rank of each group it has read and, for
+each node, the count of the entry groups it has read naming it. -/
+theorem entryRanks_go {base size : ℕ} {roots : List Certificate.Roots} :
+    ∀ (rest : List Certificate.Roots) (i : ℕ) (ranks counts : Array ℕ),
+      roots.drop i = rest → i ≤ roots.length → ranks.size = i →
+      (∀ j, j < i → ranks[j]? = roots[j]?.map (entryRank (roots.take j))) →
+      counts.size = size →
+      (∀ k, k < size → counts[k]? = some ((roots.take i).filter fun r =>
+        r.kind == .entry && r.demand == .node (base + k)).length) →
+      (∀ j, j < roots.length → (entryRanks.go base size roots i rest ranks counts).1[j]? =
+        roots[j]?.map (entryRank (roots.take j))) ∧
+      ∀ k, k < size → (entryRanks.go base size roots i rest ranks counts).2[k]? =
+        some (roots.filter fun r => r.kind == .entry && r.demand == .node (base + k)).length
+  | [], i, ranks, counts, hdrop, hi, _, hranks, _, hcounts => by
+    have hlen : i = roots.length := by
+      have := List.drop_eq_nil_iff.mp hdrop
+      omega
+    subst hlen
+    rw [List.take_length] at hcounts
+    exact ⟨fun j hj => hranks j hj, fun k hk => hcounts k hk⟩
+  | r :: rest, i, ranks, counts, hdrop, _, hsize, hranks, hcsize, hcounts => by
+    have hri : roots[i]? = some r := by
+      rw [← Nat.add_zero i, ← List.getElem?_drop, hdrop]
+      rfl
+    have hlt : i < roots.length := (List.getElem?_eq_some_iff.mp hri).1
+    have hdrop' : roots.drop (i + 1) = rest := by
+      rw [List.drop_add_one_eq_tail_drop, hdrop]
+      rfl
+    have htake : roots.take (i + 1) = roots.take i ++ [r] := by
+      rw [List.take_add_one, hri]
+      rfl
+    have hpush : ∀ x, x = entryRank (roots.take i) r → ∀ j, j < i + 1 →
+        (ranks.push x)[j]? = roots[j]?.map (entryRank (roots.take j)) := by
+      intro x hx j hj
+      rw [Array.getElem?_push]
+      split
+      · rename_i hji
+        rw [hsize] at hji
+        subst hji
+        rw [hri, Option.map_some, hx]
+      · rename_i hji
+        exact hranks j (by omega)
+    unfold entryRanks.go
+    split
+    · rename_i m hk hd
+      split
+      · rename_i hin
+        refine entryRanks_go rest (i + 1) _ _ hdrop' (by omega) (by simp [hsize])
+          (hpush _ ?_) (by simp [hcsize]) fun k hk' => ?_
+        · rw [hcounts (m - base) hin.2, Option.getD_some, Nat.add_sub_cancel' hin.1]
+          simp only [entryRank, hk, hd]
+        · rw [Array.getElem?_modify, htake, List.filter_append, List.length_append,
+            hcounts k hk']
+          split
+          · rename_i hkm
+            subst hkm
+            simp [hk, hd, Nat.add_sub_cancel' hin.1]
+          · rename_i hkm
+            have hne : (Certificate.Demand.node m == .node (base + k)) = false := by
+              simp only [beq_eq_false_iff_ne, ne_eq, Certificate.Demand.node.injEq]
+              omega
+            simp [hk, hd, hne]
+      · rename_i hout
+        refine entryRanks_go rest (i + 1) _ _ hdrop' (by omega) (by simp [hsize])
+          (hpush _ (by simp only [entryRank, hk, hd])) hcsize fun k hk' => ?_
+        rw [htake, List.filter_append, List.length_append, hcounts k hk']
+        have hne : (Certificate.Demand.node m == .node (base + k)) = false := by
+          simp only [beq_eq_false_iff_ne, ne_eq, Certificate.Demand.node.injEq]
+          omega
+        simp [hk, hd, hne]
+    · rename_i hother
+      refine entryRanks_go rest (i + 1) _ _ hdrop' (by omega) (by simp [hsize])
+        (hpush _ ?_) hcsize fun k hk' => ?_
+      · unfold entryRank
+        split
+        · rename_i m hk hd
+          exact absurd hd (hother m hk)
+        · rfl
+      · rw [htake, List.filter_append, List.length_append, hcounts k hk']
+        have hno : (r.kind == .entry && r.demand == .node (base + k)) = false := by
+          cases hkind : r.kind == .entry
+          · rfl
+          · simp only [beq_iff_eq] at hkind
+            simp only [Bool.true_and, beq_eq_false_iff_ne, ne_eq]
+            exact hother (base + k) hkind
+        simp [hno]
+
+/-- `entryRanks` ranks group `i` among the groups before it (`entryRank`). -/
+theorem entryRanks_rank {base size : ℕ} {roots : List Certificate.Roots} {i : ℕ}
+    (hi : i < roots.length) :
+    (entryRanks base size roots).1[i]? = some (entryRank (roots.take i) roots[i]) := by
+  have := (entryRanks_go (base := base) (size := size) roots 0 #[] (Array.replicate size 0)
+    rfl (Nat.zero_le _) rfl (fun _ h => absurd h (Nat.not_lt_zero _)) (by simp)
+    (fun k hk => by simp [hk])).1 i hi
+  rw [List.getElem?_eq_getElem hi, Option.map_some] at this
+  exact this
+
+/-- `entryRanks` counts the entry groups naming each node of the table. -/
+theorem entryRanks_count {base size : ℕ} {roots : List Certificate.Roots} {k : ℕ}
+    (hk : k < size) :
+    (entryRanks base size roots).2[k]? = some (roots.filter fun r =>
+      r.kind == .entry && r.demand == .node (base + k)).length :=
+  (entryRanks_go (base := base) (size := size) roots 0 #[] (Array.replicate size 0) rfl
+    (Nat.zero_le _) rfl (fun _ h => absurd h (Nat.not_lt_zero _)) (by simp)
+    (fun k hk => by simp [hk])).2 k hk
+
 /-- What `roots` accepts, on a trace Π holds on: `nodePass`'s faces and entries, every
 entry's holds and checks vanishing on every row, one template of every other group C names
 vanishing on every row, and the groups G's run needs and the committed faces accepted. -/
-theorem roots_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
-    {cap budget least : ℕ} (h : roots env lv t o (Arena.of t.ast cap budget least) = .ok ())
+theorem roots_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
+    {cap budget least : ℕ} (h : roots env cl t o (Arena.of t.ast cap budget least) = .ok ())
     {VT : ℕ → ℕ → GF256} {height : ℕ} (hast : t.ast.Holds VT height) :
     ∃ (faces : Array Faces) (entries : Array (Option Lowered)),
       nodePass env o (Arena.of t.ast cap budget least) = .ok (faces, entries) ∧
@@ -64,7 +196,7 @@ theorem roots_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offs
         ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
           (∀ p ∈ w, Proper p.terms) ∧
             ∀ row, row < height → ∀ p ∈ w, eval (rowView t.ast VT height row) p = 0) ∧
-      demanded env lv entries = .ok () ∧ facesHold env t o = .ok () := by
+      demandedClasses env cl entries = .ok () ∧ facesHold env t o = .ok () := by
   set ar := Arena.of t.ast cap budget least
   unfold roots at h
   obtain ⟨⟨faces, entries⟩, hpass, h⟩ := bind_ok.mp h
@@ -133,8 +265,8 @@ theorem roots_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offs
             refine ⟨fun m' hk' hd' => ?_, fun hne => absurd hd (hne m hk)⟩
             rw [hd] at hd'
             cases hd'
-            rw [hd] at hw
-            simp only [Array.getElem?_map] at hw
+            rw [entryRanks_rank hi, hr] at hw
+            simp only [entryRank, hk, hd, Option.getD_some, Array.getElem?_map] at hw
             rcases he : entries[m - env.base.nodes]? with _ | e
             · rw [he] at hw
               cases hw
@@ -172,7 +304,8 @@ theorem roots_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offs
         (([low.holds, low.checks] : List (List Poly)).filter fun xs => !xs.isEmpty).length := by
       by_contra hne
       simp [require, bind, Except.bind, throw, throwThe, MonadExceptOf.throw,
-        Array.getElem_map, (Array.getElem?_eq_some_iff.mp hlow).2, hne] at hcount
+        Array.getElem_map, (Array.getElem?_eq_some_iff.mp hlow).2,
+        entryRanks_count (base := env.base.nodes) (roots := env.body.roots) hk, hne] at hcount
     have each : ∀ xs ∈ (([low.holds, low.checks] : List (List Poly)).filter
         fun xs => !xs.isEmpty), ∀ p ∈ xs, eval (rowView t.ast VT height row) p = 0 := by
       intro xs hxs p hp

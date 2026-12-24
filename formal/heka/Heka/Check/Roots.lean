@@ -7,6 +7,7 @@ module
 public import Heka.Check.Live
 public import Heka.Check.Poly
 public import Heka.Prim.Chain
+public import Std.Data.HashSet
 
 /-!
 # The checker: roots
@@ -757,24 +758,27 @@ def inputOf (cx : Context) : Graph.Arg → Option Input
 
 /-- The control bit of selector `s`, on the column C places it on. -/
 def control (env : Env) (o : Certificate.Offsets) (s : ℕ) : Except Refusal Poly :=
-  match env.body.gates.find? (·.1 == s) with
+  match env.gateAt s with
   | some (_, c) => pure (column o c false)
   | none => throw (.record env.index s!"selector {s} has no control bit")
 
-/-- Whether node `k` of the table, counted from its first, runs in no frame of its scope. -/
-def runsNowhere (env : Env) (k : ℕ) : Bool :=
-  (List.range (env.frames.size ((env.scopes[k]?).getD none))).all fun q => !env.runs k q
+/-- Whether node `k` of the table, counted from its first, runs in no
+frame of its scope, read on the first pass of each class of its scope. -/
+def runsNowhereClasses (env : Env) (k : ℕ) : Bool :=
+  let here := (env.scopes[k]?).getD none
+  (frameBoxes env.lcs here).all fun D =>
+    !env.runsAt k (passFrame env.lcs env.table.loops.length here (pointAt D (D.map fun _ => 0)))
 
 /-- hkc's `asserted`: an `=` its assertion alone reads and nothing commits, whose operands the
 assertion holds equal with no entry of its own. -/
 def asserted (env : Env) (m : ℕ) : Bool :=
-  let op : Option Graph.Op := (env.table.nodes[m - env.base.nodes]?).map (·.op)
+  let op : Option Graph.Op := (env.nodes[m - env.base.nodes]?).map (·.op)
   let isEqual : Bool := match op with
     | some (.prim name) => name == "=".toList
     | _ => false
   let byAssert := env.table.effects.any fun e =>
     e.kind matches .assert && (e.args.head?.map (isNode m)).getD false
-  isEqual && byAssert && readers env.table m == 1 && (env.body.faces.find? (·.index == m)).isNone
+  isEqual && byAssert && readers env.table m == 1 && (env.faceAt m).isNone
 
 /-- The faces of a node reading fixed column `c` of G: the column's placement, or, where C places
 neither its word nor its bits, its one-hot bits, the word the sum of each bit times its value and
@@ -832,7 +836,7 @@ def cellsFor (env : Env) (o : Certificate.Offsets) (m : ℕ) (e : Entry) (own : 
   let refuse := Refusal.record env.index
   let groups := cellsOf e.lowering e.width
   let wanted := (groups.map fun | .bits c => c | .field _ => 0).sum
-  let held := env.body.cells.find? (·.index == m)
+  let held := env.cellAt m
   let (first, count) := ((held.map fun p => (p.first, p.count))).getD (0, 0)
   require (count == wanted)
     (refuse s!"node {m}'s entry commits {wanted} bit cells where C places {count}")
@@ -865,7 +869,7 @@ def gatingFor (env : Env) (o : Certificate.Offsets) (k : ℕ) (e : Entry)
   | none =>
     if 2 ≤ groups.length || (groups.length == 1 && always.holds.isEmpty) then pure .always
     else
-      require (runsNowhere env k)
+      require (runsNowhereClasses env k)
         (.record env.index s!"node {m}'s checks hold on no row where G's run evaluates it")
       pure .never
 
@@ -905,7 +909,7 @@ def gatherFaces (env : Env) (o : Certificate.Offsets) (faces : Array Faces) (m :
     | .node i :: elements => pure (i, elements)
     | _ => throw (refuse s!"gather {m} reads no index")
   let some first := elements.head? | throw (refuse s!"gather {m} gathers nothing")
-  let op : Option Graph.Op := (env.table.nodes[index - env.base.nodes]?).map (·.op)
+  let op : Option Graph.Op := (env.nodes[index - env.base.nodes]?).map (·.op)
   let fixed ← match op with
     | some (.column c) => pure c
     | _ => throw (refuse s!"gather {m} is indexed by no fixed column")
@@ -936,7 +940,7 @@ def gatherTerms (env : Env) (faces : Array Faces) (node : Graph.Node) : ℕ :=
     | .const _ => 1
   match node.args with
   | .node i :: first :: rest =>
-    let hots := match (env.table.nodes[i - env.base.nodes]?).map (·.op) with
+    let hots := match (env.nodes[i - env.base.nodes]?).map (·.op) with
       | some (.column c) => ((env.body.hots.find? (·.column == c)).map (·.values.length)).getD 0
       | _ => 0
     terms first + hots * ((first :: rest).foldl (fun w a => max w (terms a)) 0 + terms first)
@@ -945,7 +949,7 @@ def gatherTerms (env : Env) (faces : Array Faces) (node : Graph.Node) : ℕ :=
 /-- The faces node `m`'s readers take of it, as C records them: its word, its bits, both or
 neither. -/
 def needsOf (env : Env) (m : ℕ) : Bool × Bool :=
-  match ((env.body.needs.find? (·.1 == m)).map (·.2) : Option Certificate.Faces) with
+  match ((env.needAt m).map (·.2) : Option Certificate.Faces) with
   | some .word => (true, false)
   | some .bits => (false, true)
   | some .both => (true, true)
@@ -959,7 +963,7 @@ def nodeFaces (env : Env) (o : Certificate.Offsets) (cap : ℕ) (faces : Array F
     (node : Graph.Node) (k : ℕ) : Except Refusal (Faces × Option Lowered) := do
   let refuse := Refusal.record env.index
   let m := env.base.nodes + k
-  let own := (env.body.faces.find? (·.index == m)).map (placed o · node.ty false)
+  let own := (env.faceAt m).map (placed o · node.ty false)
   let (needWord, needBits) := needsOf env m
   let lowers := node.op matches .prim _ || node.op matches .select
   match node.op with
@@ -980,9 +984,9 @@ def nodeFaces (env : Env) (o : Certificate.Offsets) (cap : ℕ) (faces : Array F
       let some inputs := node.args.mapM (inputOf env.cx) |
         throw (refuse s!"node {m} reads an argument G does not hold")
       let some e := entryOf op node.ty inputs |
-        throw (refuse s!"node {m} has no lowering on its types")
+        throw (refuse s!"node {m} lowers to no entry its roots could hold")
       let shared := own.isSome && resultCell e.lowering &&
-        ((env.body.cells.find? (·.index == m)).bind (·.word)).isNone
+        ((env.cellAt m).bind (·.word)).isNone
       let (needWord, needBits) := if own.isSome then (!shared, false) else (needWord, needBits)
       let operands := operandFaces env faces e node.args
       require (operands.length == e.operands && validates e operands needWord needBits)
@@ -1052,9 +1056,9 @@ def groupTemplates (env : Env) (o : Certificate.Offsets) (faces : Array Faces)
     Except Refusal (List (List Poly)) := do
   let refuse := Refusal.record env.index
   let base := env.base.nodes
-  let ty (m : ℕ) := ((env.table.nodes[m - base]?).map (·.ty)).getD (.int 0)
+  let ty (m : ℕ) := ((env.nodes[m - base]?).map (·.ty)).getD (.int 0)
   let at_ (m : ℕ) (next : Bool) : Except Refusal Faces :=
-    match env.body.faces.find? (·.index == m) with
+    match env.faceAt m with
     | some p => pure (placed o p (ty m) next)
     | none => throw (refuse s!"node {m} is held by roots and placed nowhere")
   let word := argWord env faces
@@ -1073,7 +1077,7 @@ def groupTemplates (env : Env) (o : Certificate.Offsets) (faces : Array Faces)
       | .always => throw (refuse s!"node {m} is pinned under no gate")
     pure [[off * (← at_ m false).wordOf]]
   | .packed, .node m =>
-    let some p := env.body.faces.find? (·.index == m) | throw (refuse s!"node {m} placed nowhere")
+    let some p := env.faceAt m | throw (refuse s!"node {m} placed nowhere")
     let some w := p.word | throw (refuse s!"node {m} is packed and has no word column")
     let bits := (List.range p.count).map fun j => column o (p.first + j) false
     pure [[whole o w (ty m) false + pack bits]]
@@ -1081,7 +1085,7 @@ def groupTemplates (env : Env) (o : Certificate.Offsets) (faces : Array Faces)
     let some (first, count) := env.body.tails[t]? | throw (refuse s!"tail {t} is none of C's")
     pure [[pack ((List.range count).map fun j => column o (first + j) false)]]
   | .tie, .element s k =>
-    let some a := ((env.table.nodes[s - base]?).bind (·.args[k]?)) |
+    let some a := ((env.args[s - base]?).bind (·[k]?)) |
       throw (refuse s!"stream {s} has no element {k}")
     pure [← gatedBy env o r.gate [(← at_ s false).wordOf + (← word a)]]
   | .seed, .start st =>
@@ -1111,7 +1115,7 @@ def groupTemplates (env : Env) (o : Certificate.Offsets) (faces : Array Faces)
   | .assertEq, .effect e =>
     let some (.node m) := (env.cx.effects[e]?).bind (·.args.head?) |
       throw (refuse s!"effect {e} asserts no node")
-    let some [x, y] := (env.table.nodes[m - base]?).map (·.args) |
+    let some [x, y] := (env.nodes[m - base]?).map (·.args) |
       throw (refuse s!"effect {e} asserts node {m}, which reads no two operands")
     require (asserted env m)
       (refuse s!"effect {e} asserts node {m}, no `=` it alone reads and C keeps in no column, the \
@@ -1171,7 +1175,7 @@ def compared (ar : Arena) : ℕ → List Poly → List Poly → Compared
           compared ar steps (want.map (Poly.unfold k q)) (got.map (Poly.unfold k q))
         else .past
 
-/-- The first root of `got` not in `want`, and the one `whose` demands in its place, for a refusal. -/
+/-- First root of `got` not in `want`, and the one `whose` demands in its place, for a refusal. -/
 def firstApart (whose : String) (want got : List Poly) : String :=
   match ((sortedMonic got).zip (sortedMonic want)).find? fun (g, w) => g != w with
   | some (g, w) => s!"the program holds {g.text 4} where {whose} demands {w.text 4}"
@@ -1220,13 +1224,13 @@ def zeroShape : FixedShape → Bool
   | .custom bits => bits.all (!·)
   | .lastRow | .firstRow => false
 
-/-- Every committed value's faces are its value, the premise of `Heka.Face`: never a node reading a
-fixed column, whose readers read the column's cells on their own row and which `copies` then keeps
-on that row; no bits or every bit of the value; a word read alone on a column as wide as the
-value; and a word with bits either tied to them
-by `packed` roots, or read off the very column whose low bits they are, the column's bits above
-them held at zero by tail roots or zero columns, a word on a bit tied to a bit face by `packed`
-roots alone. A bit face sits on a bit column, which the placement's types hold. -/
+/-- Every committed value's faces are its value, the premise of `Heka.Face`: never a node
+reading a fixed column, whose readers read the column's cells on their own row and which
+`copiesClasses` then keeps on that row; no bits or every bit of the value; a word read
+alone on a column as wide as the value; and a word with bits either tied to them by
+`packed` roots, or read off the very column whose low bits they are, the column's bits
+above them held at zero by tail roots or zero columns, a word on a bit tied to a bit face by
+`packed` roots alone. A bit face sits on a bit column, which the placement's types hold. -/
 def facesHold (env : Env) (t : Table) (o : Certificate.Offsets) : Checked := do
   let refuse := Refusal.record env.index
   let b := env.body
@@ -1234,7 +1238,7 @@ def facesHold (env : Env) (t : Table) (o : Certificate.Offsets) : Checked := do
   let held (v : ℕ) := (b.tails ++ b.zeros).any fun (first, count) => first ≤ v && v < first + count
   for p in b.faces do
     let m := p.index
-    let some node := env.table.nodes[m - env.base.nodes]? | throw (refuse s!"node {m} is none")
+    let some node := env.nodes[m - env.base.nodes]? | throw (refuse s!"node {m} is none")
     let n := scalarBits node.ty
     require (!(node.op matches .column _))
       (refuse s!"node {m} reads a fixed column, whose cells its readers read, and C commits it")
@@ -1275,73 +1279,105 @@ def facesHold (env : Env) (t : Table) (o : Certificate.Offsets) : Checked := do
       | some shape => require (zeroShape shape) (refuse s!"zero column {first + j} is not zero")
       | none => throw (refuse s!"zero column {first + j} is not fixed")
 
-/-- Every group G's run needs is among C's: a define where a committed entry runs, a transition on
-each path into a live state, an assertion where it runs, a tie on each element a live committed
-stream reads, but an input C commits nowhere, which this stream row alone reads (`tape`), and the
-roots of each tail, which `facesHold` takes as holding its bits at zero. -/
-def demanded (env : Env) (lv : Liveness) (entries : Array (Option Lowered)) : Checked := do
+/-- Every group G's run needs is among C's, checked a class at a time. Each tail needs its
+roots, which `facesHold` takes as holding its bits at zero, and each committed entry that
+has a word and runs on some class needs a define. A transition is needed from each class of
+the passes before a class a state is live in, and an assertion where its selector marks a class.
+A live committed stream needs a tie on each element it reads, one pass of its live classes at
+a time, as its elements are one to a pass, except an element that is an input C commits nowhere,
+whose one cell is the stream's on that pass, as no other stream row reads it (`tape`). -/
+def demandedClasses (env : Env) (cl : ClassLiveness) (entries : Array (Option Lowered)) :
+    Checked := do
   let refuse := Refusal.record env.index
   let b := env.body
-  let has (kind : Certificate.Kind) (d : Certificate.Demand) :=
-    b.roots.any fun r => r.kind == kind && r.demand == d
-  let live (k q : ℕ) := ((lv.live[k]?).bind (·[q]?)).getD false
+  let fuel := env.table.loops.length
+  let held : Std.HashSet (Certificate.Kind × Certificate.Demand) :=
+    Std.HashSet.ofList (b.roots.map fun r => (r.kind, r.demand))
+  let has (kind : Certificate.Kind) (d : Certificate.Demand) := held.contains (kind, d)
   for (_, t) in b.tails.zipIdx do
     require (has .tail (.tail t)) (refuse s!"tail {t} is held at zero by no roots")
   for (e, k) in entries.zipIdx do
     let m := env.base.nodes + k
     match e with
     | some low =>
-      let committed := (b.faces.find? (·.index == m)).isSome
-      if committed && low.out.word.isSome && !runsNowhere env k then
+      let committed := (env.faceAt m).isSome
+      if committed && low.out.word.isSome && !runsNowhereClasses env k then
         require (has .define (.node m)) (refuse s!"node {m} is committed and nothing defines it")
     | none => pure ()
   for (L, l) in env.table.loops.zipIdx do
-    let its := (env.frames.list (some l)).toArray
-    for (it, q) in its.toList.zipIdx do
-      if it.counter L < L.trip then
-        match firstPath env.cx.graph it.inside L.paths with
-        | some p =>
-          for st in L.states do
-            if live (st.node - env.base.nodes) (q + 1) then
-              require (has .transition (.step st.node p))
-                (refuse s!"state {st.node} is live and path {p} passes it with no transition")
-        | none => pure ()
+    let classes := frameBoxes env.lcs (some l)
+    for st in L.states do
+      let k := st.node - env.base.nodes
+      for (D, c) in classes.zipIdx do
+        if !isLive cl.live k c then continue
+        let some Q := D.getLast? | continue
+        let some J := Q.inter ⟨1, 1, L.trip⟩ | continue
+        let before := D.dropLast ++ [⟨J.first - 1, J.step, J.count⟩]
+        for (C, _) in env.meeting (some l) before do
+          let some B := boxInter before C | continue
+          let prev := passFrame env.lcs fuel (some l) (pointAt B (B.map fun _ => 0))
+          let some p := firstPath env.cx.graph prev.inside L.paths | continue
+          require (has .transition (.step st.node p))
+            (refuse s!"state {st.node} is live and path {p} passes it with no transition")
   for (e, i) in env.table.effects.zipIdx do
     let index := env.base.effects + i
     if e.kind matches .assert then
-      let runs ← env.runsOn (e.owner.map (· - env.base.loops)) e.selector s!"effect {index}"
-      if !runs.isEmpty then
+      let marked ← env.markedBoxes (e.owner.map (· - env.base.loops)) e.selector
+        s!"effect {index}"
+      if !marked.isEmpty then
         require (has .assert (.effect index) || has .assertEq (.effect index))
           (refuse s!"effect {index} asserts on rows no group of roots holds")
   let streamed (node : Graph.Node) (s : ℕ) : Bool :=
     node.op matches .stream && !env.table.tapes.any (·.1 == env.base.nodes + s)
   for (node, s) in env.table.nodes.zipIdx do
     let m := env.base.nodes + s
-    if streamed node s && (b.faces.find? (·.index == m)).isSome then
+    if streamed node s && (env.faceAt m).isSome then
       let some l := (env.scopes[s]?).getD none | throw (refuse s!"stream {m} is in no loop")
-      for (it, q) in (env.frames.list (some l)).zipIdx do
-        let k := it.index
-        if env.runs s q && live s q then
-          let alone : Bool := match node.args[k]? with
+      for (D, c) in (frameBoxes env.lcs (some l)).zipIdx do
+        let first := passFrame env.lcs fuel (some l) (pointAt D (D.map fun _ => 0))
+        if !(env.runsAt s first && isLive cl.live s c) then continue
+        for y in points D do
+          let k := (passFrame env.lcs fuel (some l) y).index
+          let alone : Bool := match ((env.args[s]?).getD #[])[k]? with
             | some (.node a) =>
-              ((env.table.nodes[a - env.base.nodes]?).map (·.op matches .input _)).getD false &&
-                (b.faces.find? (·.index == a)).isNone
+              ((env.nodes[a - env.base.nodes]?).map (·.op matches .input _)).getD false &&
+                (env.faceAt a).isNone
             | _ => false
           if !alone then
             require (has .tie (.element m k))
               (refuse s!"stream {m} holds element {k} on a row no tie holds")
 
-/-- Every group of roots C names for the table is a template of its demand,
-as G and C's placement build it, on the roots of Π it names, read through
-the arena; every entry's roots are among them, every group G's run needs is there
-(`demanded`), and every committed value's faces are its value (`facesHold`). -/
-def roots (env : Env) (lv : Liveness) (t : Table) (o : Certificate.Offsets) (ar : Arena) :
+/-- Rank of each group of `roots` among the entry groups before it that name its node,
+and the count of entry groups naming each of the `size` nodes from `base`, in one scan of
+the groups. A group naming a node outside them is ranked by searching the groups before it. -/
+def entryRanks (base size : ℕ) (roots : List Certificate.Roots) : Array ℕ × Array ℕ :=
+  go 0 roots #[] (Array.replicate size 0)
+where
+  go (i : ℕ) : List Certificate.Roots → Array ℕ → Array ℕ → Array ℕ × Array ℕ
+    | [], ranks, counts => (ranks, counts)
+    | r :: rest, ranks, counts =>
+      match r.kind, r.demand with
+      | .entry, .node m =>
+        if base ≤ m ∧ m - base < size then
+          go (i + 1) rest (ranks.push ((counts[m - base]?).getD 0))
+            (counts.modify (m - base) (· + 1))
+        else
+          go (i + 1) rest (ranks.push ((roots.take i).filter fun s =>
+            s.kind == .entry && s.demand == .node m).length) counts
+      | _, _ => go (i + 1) rest (ranks.push 0) counts
+
+/-- Every group of roots C names for the table is a template of its demand, as G and
+C's placement build it, on the roots of Π it names, read through the arena; every
+entry's roots are among them, every group G's run needs is there (`demandedClasses`),
+and every committed value's faces are its value (`facesHold`). -/
+def roots (env : Env) (cl : ClassLiveness) (t : Table) (o : Certificate.Offsets) (ar : Arena) :
     Checked := do
   let refuse := Refusal.record env.index
   let (faces, entries) ← nodePass env o ar
   let expected : Array (List (List Poly)) := entries.map fun e => match e with
     | some low => ([low.holds, low.checks] : List (List Poly)).filter fun xs => !xs.isEmpty
     | none => []
+  let ranked := entryRanks env.base.nodes expected.size env.body.roots
   let programRoots := t.ast.roots.toArray
   let mut at_ := o.roots
   for (r, i) in env.body.roots.zipIdx do
@@ -1349,9 +1385,7 @@ def roots (env : Env) (lv : Liveness) (t : Table) (o : Certificate.Offsets) (ar 
       {spelled (Certificate.demandText r.demand)}"
     let wants ← match r.kind, r.demand with
       | .entry, .node m =>
-        let before := (env.body.roots.take i).filter fun s =>
-          s.kind == .entry && s.demand == r.demand
-        match (expected[m - env.base.nodes]?).bind (·[before.length]?) with
+        match (expected[m - env.base.nodes]?).bind (·[(ranked.1[i]?).getD 0]?) with
         | some w => pure [w]
         | none => throw (refuse s!"{what} is more than its entry writes")
       | _, _ => groupTemplates env o faces entries r
@@ -1368,11 +1402,10 @@ def roots (env : Env) (lv : Liveness) (t : Table) (o : Certificate.Offsets) (ar 
     at_ := at_ + r.count
   for (groups, k) in expected.zipIdx do
     let m := env.base.nodes + k
-    let held := (env.body.roots.filter fun (r : Certificate.Roots) =>
-      r.kind == .entry && r.demand == .node m).length
+    let held := (ranked.2[k]?).getD 0
     require (held == groups.length)
       (refuse s!"node {m}'s entry writes {groups.length} groups of roots and C names {held}")
-  demanded env lv entries
+  demandedClasses env cl entries
   facesHold env t o
 
 end Groups

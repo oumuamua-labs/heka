@@ -377,26 +377,24 @@ end Lowerings
 
 section Defines
 
-/-- `demanded` accepted: a committed node whose entry gives a word, run somewhere, has a group of
-define roots. -/
-theorem demanded_define {env : Env} {lv : Liveness} {entries : Array (Option Lowered)}
-    (h : demanded env lv entries = .ok ()) {k : ℕ} {low : Lowered}
-    (hlow : entries[k]? = some (some low)) (hw : low.out.word.isSome = true)
+/-- Where `demandedClasses` accepts, a committed node whose entry
+gives a word, run on some class, has a group of define roots. -/
+theorem demandedClasses_define {env : Env} {cl : ClassLiveness}
+    {entries : Array (Option Lowered)} (h : demandedClasses env cl entries = .ok ()) {k : ℕ}
+    {low : Lowered} (hlow : entries[k]? = some (some low)) (hw : low.out.word.isSome = true)
     (hc : (env.body.faces.find? (·.index == env.base.nodes + k)).isSome = true)
-    (hruns : runsNowhere env k = false) :
+    (hruns : runsNowhereClasses env k = false) :
     ∃ r ∈ env.body.roots, r.kind = .define ∧ r.demand = .node (env.base.nodes + k) := by
-  unfold demanded at h
+  unfold demandedClasses at h
   simp only at h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp h
   rw [← Array.forIn_toList, Array.toList_zipIdx] at hloop
   have hx := forIn_each (by yields) hloop _ (mem_zipIdx_of_getElem? hlow)
-  simp only [hc, hw, hruns, Bool.not_false, Bool.and_self, ↓reduceIte] at hx
+  simp only [Env.faceAt_eq, hc, hw, hruns, Bool.not_false, Bool.and_self, ↓reduceIte] at hx
   obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hx
-  rw [require_ok, List.any_eq_true] at hreq
-  obtain ⟨r, hr, hkd⟩ := hreq
-  simp only [Bool.and_eq_true, beq_iff_eq] at hkd
-  exact ⟨r, hr, hkd.1, hkd.2⟩
+  rw [require_ok, rootsSet_contains] at hreq
+  exact hreq
 
 /-- The template of a group of define roots: the node's placed word against its entry's word,
 under the group's gate. -/
@@ -410,7 +408,7 @@ theorem define_template {env : Env} {o : Certificate.Offsets} {faces : Array Fac
         [(placed o p (((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0))
             false).wordOf + w] = .ok ws := by
   unfold groupTemplates at h
-  simp only [hk, hd] at h
+  simp only [hk, hd, Env.faceAt_eq, Env.nodes_getElem?] at h
   split at h
   · rename_i low hlow
     split at h
@@ -433,18 +431,18 @@ theorem define_template {env : Env} {o : Certificate.Offsets} {faces : Array Fac
 /-- A committed node whose entry gives a word: on a row its define roots' gate sets, its
 placement holds the value its entry's word holds, where the placement holds some value of the
 value's type there. -/
-theorem defined_hold {env : Env} {lv : Liveness} {o : Certificate.Offsets} {faces : Array Faces}
-    {entries : Array (Option Lowered)} {VT : ℕ → ℕ → GF256} {height : ℕ}
+theorem defined_hold {env : Env} {cl : ClassLiveness} {o : Certificate.Offsets}
+    {faces : Array Faces} {entries : Array (Option Lowered)} {VT : ℕ → ℕ → GF256} {height : ℕ}
     (hgroups : ∀ r ∈ env.body.roots, (∀ m, r.kind = .entry → r.demand = .node m → False) →
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
           ∀ row, row < height → ∀ p ∈ w, eval (rowView ast VT height row) p = 0)
-    (hdem : demanded env lv entries = .ok ())
+    (hdem : demandedClasses env cl entries = .ok ())
     {k : ℕ} (hk : k < env.table.nodes.length) {low : Lowered}
     (hlow : entries[k]? = some (some low)) {w : Poly} (hw : low.out.word = some w)
     (hwp : Proper w.terms) {p : Certificate.Place}
     (hfind : env.body.faces.find? (·.index == env.base.nodes + k) = some p)
-    (hcount : p.count ≤ 256) (hruns : runsNowhere env k = false) {R : ℕ} (hR : R < height)
+    (hcount : p.count ≤ 256) (hruns : runsNowhereClasses env k = false) {R : ℕ} (hR : R < height)
     (hon : ∀ r ∈ env.body.roots, r.kind = .define → r.demand = .node (env.base.nodes + k) →
       ∀ s c, r.gate = .bit s → Check.control env o s = .ok c →
         eval (rowView ast VT height R) c ≠ 0)
@@ -452,7 +450,7 @@ theorem defined_hold {env : Env} {lv : Liveness} {o : Certificate.Offsets} {face
     (hsome : ∃ val : Graph.Value, val.scalar = out.scalar ∧ Fits val ∧
       Hold (rowView ast VT height R) (placed o p env.table.nodes[k].ty false) val) :
     Hold (rowView ast VT height R) (placed o p env.table.nodes[k].ty false) out := by
-  obtain ⟨r, hr, hkind, hdem'⟩ := demanded_define hdem hlow (by rw [hw]; rfl)
+  obtain ⟨r, hr, hkind, hdem'⟩ := demandedClasses_define hdem hlow (by rw [hw]; rfl)
     (by rw [hfind]; rfl) hruns
   obtain ⟨wants, hwants, w', hw', -, hvan⟩ :=
     hgroups r hr (fun m hk' _ => by rw [hkind] at hk'; cases hk')
@@ -481,18 +479,18 @@ theorem defined_hold {env : Env} {lv : Liveness} {o : Certificate.Offsets} {face
 /-- A lowered node's faces, its placement where it is committed and its result shares no cell,
 the lowering's otherwise: on a row its define roots' gate sets, they hold the value the lowering's
 faces hold, where the placement holds some value of its type there. -/
-theorem own_hold {env : Env} {lv : Liveness} {o : Certificate.Offsets} {faces : Array Faces}
+theorem own_hold {env : Env} {cl : ClassLiveness} {o : Certificate.Offsets} {faces : Array Faces}
     {entries : Array (Option Lowered)} {VT : ℕ → ℕ → GF256} {height : ℕ}
     (hgroups : ∀ r ∈ env.body.roots, (∀ m, r.kind = .entry → r.demand = .node m → False) →
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
           ∀ row, row < height → ∀ p ∈ w, eval (rowView ast VT height row) p = 0)
-    (hdem : demanded env lv entries = .ok ()) (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
+    (hdem : demandedClasses env cl entries = .ok ()) (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
     {k : ℕ} (hk : k < env.table.nodes.length) {e : Entry} {s : Site}
     (hnw : s.needWord = (entryNeeds env o (env.base.nodes + k) env.table.nodes[k].ty e).1)
     (hsh : sharesWord env o (env.base.nodes + k) env.table.nodes[k].ty e = false)
     (hkeep : entries[k]? = some (some (lower e s)))
-    (hruns : runsNowhere env k = false) {R : ℕ} (hR : R < height)
+    (hruns : runsNowhereClasses env k = false) {R : ℕ} (hR : R < height)
     (hon : ∀ r ∈ env.body.roots, r.kind = .define → r.demand = .node (env.base.nodes + k) →
       ∀ s c, r.gate = .bit s → Check.control env o s = .ok c →
         eval (rowView ast VT height R) c ≠ 0)
@@ -672,7 +670,7 @@ theorem prim_lowered {env : Env} {t : Table} {o : Certificate.Offsets} {P : ℕ 
 on: where its operands' faces hold on the row the values G's run reads, its faces hold the value
 G's run gives, which fits its type; a committed one's placement through its define roots, or
 through the result cell it shares, where the placement holds some value of its type there. -/
-theorem prim_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+theorem prim_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
     {P : ℕ → ℕ → GF256} {nv : ℕ} {pub : List GF256} (hP : t.Holds P nv pub)
     (hx : t.ExpanderFits) (hl : t.virtualLayout = expandedLayout t) {faces : Array Faces}
     {entries : Array (Option Lowered)} {cap budget least : ℕ}
@@ -685,7 +683,7 @@ theorem prim_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offse
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
           ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) row) p = 0)
-    (hdem : demanded env lv entries = .ok ())
+    (hdem : demandedClasses env cl entries = .ok ())
     (hcells : ∀ m p, env.body.cells.find? (·.index == m) = some p → ∀ j, j < p.count →
       t.virtualLayout[o.columns + (p.first + j)]? = some .bit)
     (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
@@ -695,7 +693,7 @@ theorem prim_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offse
     (hna : asserted env (env.base.nodes + k) = false)
     (hord : ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args →
       env.base.nodes ≤ m ∧ m < env.base.nodes + k)
-    (hruns : runsNowhere env k = false) {R : ℕ} (hR : R < 2 ^ nv)
+    (hruns : runsNowhereClasses env k = false) {R : ℕ} (hR : R < 2 ^ nv)
     (hgate : ∀ (e : Entry) (lw : Lowered) (s : Site), gatingFor env o k e lw = .ok s.gating →
       writesChecks e.lowering = true → GateOn (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) s)
     (hon : ∀ r ∈ env.body.roots, r.kind = .define → r.demand = .node (env.base.nodes + k) →
@@ -883,7 +881,7 @@ theorem argOf_operand {consts : List Graph.Constant} {pl : Graph.Placed} {r : Gr
 /-- A select G's run evaluates on a row where its define roots' gate is on: where its condition's
 and its arms' faces hold on the row the values G's run reads, its faces hold the arm the bit
 picks, which fits its type. -/
-theorem select_node_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+theorem select_node_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
     {P : ℕ → ℕ → GF256} {nv : ℕ} {faces : Array Faces} {entries : Array (Option Lowered)}
     {cap budget least : ℕ}
     (hpass : nodePass env o (Arena.of t.ast cap budget least) = .ok (faces, entries))
@@ -891,13 +889,13 @@ theorem select_node_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificat
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
           ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) row) p = 0)
-    (hdem : demanded env lv entries = .ok ()) (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
+    (hdem : demandedClasses env cl entries = .ok ()) (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
     {consts : List Graph.Constant} (hc : env.cx.consts = consts.toArray)
     {k : ℕ} (hk : k < env.table.nodes.length) (hop : env.table.nodes[k].op = .select)
     (hna : asserted env (env.base.nodes + k) = false)
     (hord : ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args →
       env.base.nodes ≤ m ∧ m < env.base.nodes + k)
-    (hruns : runsNowhere env k = false) {R : ℕ} (hR : R < 2 ^ nv)
+    (hruns : runsNowhereClasses env k = false) {R : ℕ} (hR : R < 2 ^ nv)
     (hon : ∀ r ∈ env.body.roots, r.kind = .define → r.demand = .node (env.base.nodes + k) →
       ∀ s c, r.gate = .bit s → Check.control env o s = .ok c →
         eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) c ≠ 0)
@@ -1035,7 +1033,7 @@ theorem nodeFaces_commit {env : Env} {o : Certificate.Offsets} {cap : ℕ} {pre 
       face = (ownFaces env o (env.base.nodes + k) node.ty).getD ⟨some w, []⟩ ∧
       entry = some ⟨[], [], ⟨some w, []⟩⟩ := by
   unfold nodeFaces at h
-  simp only [hop] at h
+  simp only [hop, Env.faceAt_eq] at h
   split at h
   · rename_i a ha
     obtain ⟨w, hw, h⟩ := bind_ok.mp h
@@ -1192,7 +1190,7 @@ theorem word_hold {V : ℕ → GF256} {w : Poly} {v : Graph.Value} (he : eval V 
 
 /-- A commit G's run evaluates on a row where its define roots' gate is on: where its argument's
 faces hold on the row the value G's run reads, its faces hold that value. -/
-theorem commit_node_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+theorem commit_node_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
     {P : ℕ → ℕ → GF256} {nv : ℕ} {faces : Array Faces} {entries : Array (Option Lowered)}
     {cap budget least : ℕ}
     (hpass : nodePass env o (Arena.of t.ast cap budget least) = .ok (faces, entries))
@@ -1200,12 +1198,12 @@ theorem commit_node_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificat
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
           ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) row) p = 0)
-    (hdem : demanded env lv entries = .ok ()) (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
+    (hdem : demandedClasses env cl entries = .ok ()) (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
     {consts : List Graph.Constant} (hc : env.cx.consts = consts.toArray)
     {k : ℕ} (hk : k < env.table.nodes.length) (hop : env.table.nodes[k].op = .commit)
     (hord : ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args →
       env.base.nodes ≤ m ∧ m < env.base.nodes + k)
-    (hruns : runsNowhere env k = false) {R : ℕ} (hR : R < 2 ^ nv)
+    (hruns : runsNowhereClasses env k = false) {R : ℕ} (hR : R < 2 ^ nv)
     (hon : ∀ r ∈ env.body.roots, r.kind = .define → r.demand = .node (env.base.nodes + k) →
       ∀ s c, r.gate = .bit s → Check.control env o s = .ok c →
         eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) c ≠ 0)

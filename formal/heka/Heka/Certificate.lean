@@ -69,7 +69,7 @@ inductive Kind where
   | assert
   | assertEq
   | port
-deriving DecidableEq, Repr
+deriving DecidableEq, Repr, Hashable
 
 /-- The demand of G a group of roots serves: a node; a state stepping along a path of its loop,
 counted among the loop's paths; a state on its loop's opening row; an assertion; a result of a
@@ -82,7 +82,7 @@ inductive Demand where
   | port (call result : ℕ)
   | element (stream element : ℕ)
   | tail (tail : ℕ)
-deriving DecidableEq, Repr
+deriving DecidableEq, Repr, Hashable
 
 /-- `count` consecutive roots of a table, serving `demand` under `gate`. -/
 structure Roots where
