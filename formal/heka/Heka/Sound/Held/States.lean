@@ -15,22 +15,22 @@ writes into it. G's run writes a loop's states at each run's opening, each its s
 end of each iteration before the run's exit, each the value its path passes. Each state that is
 live where it is written takes that value, good on its row there (`startStep`, `passStep`).
 
-At the opening, a live state reads its start in the frame of the loop's parent, on the opening row
-(`stepReads_start`), where the run agrees on it. `opened` names what holds the state there
-(`opened_open`), in one of three ways. Its seed root's template can tie the state's word to its
-start's on that row (`seed_template`, `needed_seed`, `started_state`). A literal start of the main
-table is held by the boundaries, which bind the table's one block (`literals_held`,
-`literals_state`). In a `:pair` table, the response carries the input the state starts at into
-its cells (`pairOpened_start`), given that the trace holds the tape.
+At the opening, a live state reads its start in the frame of the loop's parent, on the opening
+row (`stepReads_start`), where the run agrees on it. `openedClasses` names what holds
+the state there (`openedClasses_open`), in one of three ways. Its seed root's template can tie
+the state's word to its start's on that row (`seed_template`, `needed_seed`, `started_state`).
+A literal start of the main table is held by the boundaries, which bind the table's one
+block (`literals_held`, `literals_state`). In a `:pair` table, the response carries the input
+the state starts at into its cells (`pairOpened_start`), given that the trace holds the tape.
 
-Past the opening, a live state reads the value its path passes in the iteration before, on that
-iteration's last row (`stepReads_state`), where the run agrees on it. Every state sits in the loop
-that scopes it (`ordered_states`), which makes the loop `needed` finds and the value the template
-finds the state's own (`loopOf_state`, `passed_state`). `demanded` holds the state by a group of
-transition roots (`demanded_transition`), gated on that last row (`needed_transition`). The next
-row stays inside the block (`gated_transition`) and is the state's own row in the next iteration
-(`at_next`, `opened_row`). The group's word root or its bit roots carry the value onto that row
-(`transition_template`).
+Past the opening, a live state reads the value its path passes in the iteration before, on
+that iteration's last row (`stepReads_state`), where the run agrees on it. Every state sits in
+the loop that scopes it (`ordered_states`), which makes the loop `needed` finds and the value
+the template finds the state's own (`loopOf_state`, `passed_state`). `demandedClasses` holds
+the state by a group of transition roots (`demandedClasses_transition`), gated on that last
+row (`needed_transition`). The next row stays inside the block (`Gated.transitions`) and
+is the state's own row in the next iteration (`at_next`, `openedClasses_row`). The group's
+word root or its bit roots carry the value onto that row (`transition_template`).
 -/
 
 @[expose] public section
@@ -38,6 +38,8 @@ row stays inside the block (`gated_transition`) and is the state's own row in th
 namespace Heka.Sound
 
 open Statement Hekate Heka.Check
+
+variable {cutBound : ℕ}
 
 /-- A state's place among its loop's states, its nodes distinct. -/
 theorem findIdx_state {L : Graph.Loop} (hnd : (L.states.map (·.node)).Nodup) {si : ℕ}
@@ -76,33 +78,110 @@ theorem stepReads_state {env : Env} {k p : ℕ} (hk : k < env.table.nodes.length
   simp only [pure, Except.pure, Except.ok.injEq] at h
   exact h.symm
 
-/-- `demanded` accepted: a state live in an iteration past its run's
-opening is passed on by a group of transition roots for the path the
-iteration before takes. -/
-theorem demanded_transition {env : Env} {lv : Liveness} {entries : Array (Option Lowered)}
-    (h : demanded env lv entries = .ok ()) {e : ℕ} {L : Graph.Loop}
-    (hL : env.table.loops[e]? = some L) {p : ℕ} {it : Iteration}
+/-- Where `demandedClasses` accepts, a state live by classes in an iteration past its run's
+opening is passed on by a group of transition roots for the path the iteration before takes. -/
+theorem demandedClasses_transition {env : Env} {fixed : List FixedRead}
+    (hcx : env.cx = Context.of env.cx.graph)
+    (hp : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (hix : env.classIndex = env.lcs.map ClassIndex.of) {cl : ClassLiveness}
+    {entries : Array (Option Lowered)} (h : demandedClasses env cl entries = .ok ()) {e : ℕ}
+    {L : Graph.Loop} (hL : env.table.loops[e]? = some L) {p : ℕ} {it : Iteration}
     (hit : env.frames.at (some e) p = some it) (hc : it.counter L < L.trip) {q : ℕ}
     (hq : Check.firstPath env.cx.graph it.inside L.paths = some q) {st : Graph.State}
-    (hst : st ∈ L.states) (hlive : isLive lv.live (st.node - env.base.nodes) (p + 1) = true) :
+    (hst : st ∈ L.states) (hsc : (env.scopes[st.node - env.base.nodes]?).getD none = some e)
+    (hlive : cl.Live env (st.node - env.base.nodes) (p + 1)) :
     ∃ r ∈ env.body.roots, r.kind = .transition ∧ r.demand = .step st.node q := by
-  unfold demanded at h
+  have hsize := (passClasses_at hp hlen).1
+  have hel : e < env.table.loops.length := (List.getElem?_eq_some_iff.mp hL).1
+  have hl : e < env.lcs.size := by omega
+  have hLe : env.table.loops[e] = L :=
+    Option.some.inj ((List.getElem?_eq_getElem hel).symm.trans hL)
+  obtain ⟨-, htrip, -⟩ := loop_at hp hlen hel hl
+  rw [at_eq] at hit
+  cases hy : (passList env.lcs env.table.loops.length (some e))[p]? with
+  | none => rw [hy] at hit; cases hit
+  | some y =>
+  rw [hy, Option.map_some, Option.some.injEq] at hit
+  subst hit
+  obtain ⟨C0, hC0, hm0, hyC0⟩ :=
+    ((passList_spec hp hlen e hl).1 y).mp (List.mem_of_getElem? hy)
+  have hcnt : (passFrame env.lcs env.table.loops.length (some e) y).counter L =
+      y.getD (C0.box.length - 1) 0 := by
+    rw [← hLe]
+    exact pass_counter hp hlen hl hel (box_frame hl hC0 hm0) hyC0
+  have hyl : y.length = C0.box.length := length_of_points hyC0
+  have hylen := passList_length hp hlen hy
+  have hdpos := dims_pos hp hlen hl
+  simp only [Option.bind_some, Array.getElem?_eq_getElem hl, Option.map_some,
+    Option.getD_some] at hylen
+  have hyne : y ≠ [] := List.ne_nil_of_length_pos (by omega)
+  have hysplit : y = y.dropLast ++ [y.getLast hyne] := (List.dropLast_append_getLast hyne).symm
+  have hj : y.getLast hyne < env.lcs[e].trip := by
+    have : y.getLast hyne = y.getD (C0.box.length - 1) 0 := by
+      rw [List.getLast_eq_getElem, List.getD_eq_getElem?_getD,
+        List.getElem?_eq_getElem (by omega)]
+      simp only [Option.getD_some]
+      congr 1
+      omega
+    rw [this, ← hcnt, htrip, hLe]
+    exact hc
+  have hnext := next_pass hp hlen hl (by rw [← hysplit]; exact hy) hj
+  obtain ⟨c, D, y', hD, hy', hy'D, hkc⟩ := hlive
+  rw [hsc] at hD hy'
+  rw [hnext, Option.some.injEq] at hy'
+  subst hy'
+  have hDl : (y.dropLast ++ [y.getLast hyne + 1]).length = D.length := length_of_points hy'D
+  have hne : D ≠ [] := List.ne_nil_of_length_pos (by simp at hDl; omega)
+  have hDsplit : D = D.dropLast ++ [D.getLast hne] := (List.dropLast_append_getLast hne).symm
+  have hwj := mem_points_snoc.mp (by rw [← hDsplit]; exact hy'D)
+  have hjtrip : y.getLast hyne + 1 ∈ List.range' 1 L.trip 1 := by
+    rw [htrip, hLe] at hj
+    exact List.mem_range'.mpr ⟨y.getLast hyne, by omega, by omega⟩
+  obtain ⟨J, hJ, hyb⟩ := prev_piece hne hwj.1 hwj.2 hjtrip
+  rw [Nat.add_sub_cancel, ← hysplit] at hyb
+  obtain ⟨B, hB, hyB⟩ := mem_boxInter.mpr ⟨hyb, hyC0⟩
+  have hfB : pointAt B (B.map fun _ => 0) ∈ points C0.box := by
+    rw [pointAt_map]
+    simp only [Nat.zero_mul, Nat.add_zero]
+    exact (mem_boxInter.mp ⟨B, hB, firsts_mem hyB⟩).2
+  have hfp : firstPath env.cx.graph (passFrame env.lcs env.table.loops.length (some e)
+      (pointAt B (B.map fun _ => 0))).inside L.paths =
+      firstPath env.cx.graph (passFrame env.lcs env.table.loops.length (some e) y).inside
+        L.paths := by
+    apply firstPath_congr
+    intro P hP
+    have hrows : P.selector ∈ marksOn env.cx env.table env.base e := by
+      simp only [marksOn, List.mem_append]
+      refine .inl (.inl (.inl (.inl (.inr ?_))))
+      rw [hL]
+      exact List.mem_map.mpr ⟨P, hP, rfl⟩
+    exact marks_stable hcx hp hlen hl hrows hC0 hm0 hfB hyC0
+  unfold demandedClasses at h
   simp only at h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, hloops, -⟩ := bind_ok.mp h
   have hx := forIn_each (by yields) hloops (L, e) (List.mem_zipIdx_iff_getElem?.mpr hL)
-  obtain ⟨⟨⟩, hits, -⟩ := bind_ok.mp hx
-  have hy := forIn_each (by yields) hits (it, p)
-    (List.mem_zipIdx_iff_getElem?.mpr (by simpa using list_of_at hit))
-  simp only [hc, ↓reduceIte, hq] at hy
-  obtain ⟨⟨⟩, hsts, -⟩ := bind_ok.mp hy
-  have hz := forIn_each (by yields) hsts st hst
-  simp only [isLive] at hlive
-  simp only [hlive, ↓reduceIte] at hz
-  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hz
+  obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
+  have hz := forIn_each (by yields) hx st hst
+  obtain ⟨⟨⟩, hz, -⟩ := bind_ok.mp hz
+  have hw' := forIn_each (by yields) hz (D, c) (List.mem_zipIdx_iff_getElem?.mpr hD)
+  simp only [hkc, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+    List.getLast?_eq_some_getLast hne, hJ] at hw'
+  obtain ⟨⟨⟩, hw', -⟩ := bind_ok.mp hw'
+  obtain ⟨c0, hc0l, hc0⟩ := List.getElem_of_mem (box_frame hl hC0 hm0)
+  have hmeet : (C0.box, c0) ∈
+      env.meeting (some e) (D.dropLast ++ [⟨J.first - 1, J.step, J.count⟩]) := by
+    refine (mem_meeting hix hp hlen).mpr
+      ⟨(List.getElem?_eq_getElem hc0l).trans (congrArg some hc0), ?_⟩
+    obtain ⟨B', hB', -⟩ := mem_boxInter.mpr ⟨hyC0, hyb⟩
+    simp [hB']
+  have hv := forIn_each (by yields) hw' _ hmeet
+  simp only [hB, hfp, hq] at hv
+  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hv
   rw [require_ok] at hreq
-  simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hreq
+  simp only [rootsSet_any, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hreq
   obtain ⟨r, hr, hk, hd⟩ := hreq
   exact ⟨r, hr, hk, hd⟩
 
@@ -127,7 +206,7 @@ theorem transition_template {env : Env} {o : Certificate.Offsets} {faces : Array
           gatedBy env o r.gate (((placed o p0 (((env.table.nodes[st - env.base.nodes]?).map
             (·.ty)).getD (.int 0)) true).bits.zip f.bits).map fun (a, b) => a + b) = .ok w)) := by
   unfold groupTemplates at h
-  simp only [hk, hd] at h
+  simp only [hk, hd, Env.faceAt_eq, Env.nodes_getElem?] at h
   split at h
   · rename_i next hnext
     cases hfind : env.body.faces.find? (·.index == st) with
@@ -176,8 +255,7 @@ theorem transition_template {env : Env} {o : Certificate.Offsets} {faces : Array
             split at hw <;> simp_all
   · cases h
 
-/-- `ordered` accepted: every state of a loop sits in that loop, its
-scope. -/
+/-- Where `ordered` accepts, every state of a loop sits in that loop, its scope. -/
 theorem ordered_states {index : ℕ} {table : Graph.Table} {base : Base}
     (h : ordered index table base = .ok ()) {e : ℕ} {L : Graph.Loop}
     (hL : table.loops[e]? = some L) : ∀ st ∈ L.states, scope table st.node = some e := by
@@ -203,35 +281,20 @@ theorem needed_transition {env : Env} {r : Certificate.Roots} (hk : r.kind = .tr
     (hfirst : env.table.loops.zipIdx.find? (fun (L, _) => L.states.any (·.node == st)) =
       some (L, e)) {p : ℕ} {it : Iteration} (hit : env.frames.at (some e) p = some it)
     (hc : it.counter L < L.trip) (hq : Check.firstPath env.cx.graph it.inside L.paths = some q)
+    (hb : 0 < ((env.body.loops[e]?).map (·.block)).getD 1)
     {rows : List ℕ} (hn : needed env env.body r = .ok rows) :
     it.row + ((env.body.loops[e]?).map (·.block)).getD 1 - 1 ∈ rows := by
-  unfold needed at hn
-  simp only [hk, hd, hfirst, pure, Except.pure, bind, Except.bind] at hn
-  obtain ⟨o, ho, hin⟩ := filterMapM_ok hn it (List.mem_of_getElem? (list_of_at hit))
+  obtain ⟨scope, at_, hin, hall⟩ := needed_mem hn
+  unfold neededIn at hin
+  simp only [hk, hd, hfirst, pure, Except.pure, bind, Except.bind, Except.ok.injEq,
+    Prod.mk.injEq] at hin
+  obtain ⟨rfl, rfl⟩ := hin
+  obtain ⟨o, ho, hmem⟩ := hall it (List.mem_of_getElem? (list_of_at hit))
   simp only [hc, ↓reduceIte, hq, beq_self_eq_true, Except.ok.injEq] at ho
-  exact hin _ ho.symm
+  rw [Nat.add_sub_assoc hb]
+  exact hmem _ ho.symm
 
-/-- `gated` accepted: a transition group's needed rows exist, each with
-its next row inside the block. -/
-theorem gated_transition {env : Env} {t : Table} {o : Certificate.Offsets}
-    {h : Certificate.Height} {n : ℕ} {b : Certificate.Body} (hg : gated env t o h n b = .ok ())
-    {r : Certificate.Roots} (hr : r ∈ b.roots) (hk : r.kind = .transition) :
-    ∃ rows, needed env b r = .ok rows ∧ ∀ row ∈ rows, row + 1 < h.block := by
-  unfold gated at hg
-  simp only at hg
-  obtain ⟨⟨⟩, hg, -⟩ := bind_ok.mp hg
-  have hx := forIn_each (by yields) hg r hr
-  simp only [hk, beq_self_eq_true, ↓reduceIte] at hx
-  obtain ⟨rows, hrows, hx⟩ := bind_ok.mp hx
-  obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
-  refine ⟨rows, hrows, fun row hrow => ?_⟩
-  have hy := forIn_each (by yields) hx row hrow
-  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
-  rw [require_ok, decide_eq_true_eq] at hreq
-  exact hreq
-
-/-- `types` accepted: every state a loop carries is a node that carries
-state. -/
+/-- Where `types` accepts, every state a loop carries is a node that carries state. -/
 theorem types_state {g : Graph} (h : types g = .ok ()) {i : ℕ} {t : Graph.Table}
     (ht : g.tables[i]? = some t) {e : ℕ} {L : Graph.Loop} (hL : t.loops[e]? = some L)
     {st : Graph.State} (hst : st ∈ L.states) {k : ℕ} (hk : k < t.nodes.length)
@@ -354,30 +417,15 @@ theorem ordered_values {index : ℕ} {table : Graph.Table} {base : Base}
 
 /-- `boundaries` accepted: every state live on its run's opening is
 opened. -/
-theorem boundaries_opened {env : Env} {lv : Liveness} {t : Table}
+theorem boundaries_opened {env : Env} {cl : ClassLiveness} {t : Table}
     {o next : Certificate.Offsets} {declared : ℕ} {b : Certificate.Body} {opens : List ℕ}
-    (h : boundaries env lv t o next declared b opens = .ok ()) :
-    opened env lv b opens = .ok () := by
+    (h : boundaries env cl t o next declared b opens = .ok ()) :
+    openedClasses env cl b opens = .ok () := by
   unfold boundaries at h
   simp only at h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, hop, -⟩ := bind_ok.mp h
   exact hop
-
-/-- `opened` accepted: every state sits on its loop's first row. -/
-theorem opened_row {env : Env} {lv : Liveness} {b : Certificate.Body} {opens : List ℕ}
-    (h : opened env lv b opens = .ok ()) {e : ℕ} {L : Graph.Loop}
-    (hL : env.table.loops[e]? = some L) {st : Graph.State} (hst : st ∈ L.states) :
-    env.row (st.node - env.base.nodes) = 0 := by
-  unfold opened at h
-  simp only at h
-  obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
-  have hx := forIn_each (by yields) h (L, e) (List.mem_zipIdx_iff_getElem?.mpr hL)
-  obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
-  have hy := forIn_each (by yields) hx st hst
-  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
-  rw [require_ok, beq_iff_eq] at hreq
-  exact hreq
 
 /-- The loop a state is carried by, found among the table's loops:
 the one that scopes it, every state sitting in its own loop. -/
@@ -437,24 +485,6 @@ theorem passed_state {index : ℕ} {table : Graph.Table} {base : Base}
   rw [hnone, Option.none_or, findIdx_state hnd hsi]
   simp [hpath, ha]
 
-/-- A state live on its run's opening reads its start, in the frame
-of its loop's parent, on the opening row. -/
-theorem stepReads_start {env : Env} {k p : ℕ} (hk : k < env.table.nodes.length)
-    (hop : env.table.nodes[k].op = .state) {e : ℕ} (hsc : (env.scopes[k]?).getD none = some e)
-    {L : Graph.Loop} (hL : env.table.loops[e]? = some L) {si : ℕ} (hsi : si < L.states.length)
-    (hst : L.states[si].node = env.base.nodes + k) (hnd : (L.states.map (·.node)).Nodup)
-    {it : Iteration} (hit : env.frames.at (some e) p = some it) (hc : it.counter L = 0)
-    {rs : List Read} (h : env.stepReads k p = .ok rs) :
-    rs = [⟨parentOf env.table env.base e, it.parent.getD 0, it.row, L.states[si].start⟩] := by
-  have hfind : L.states.findIdx? (·.node == env.base.nodes + k) = some si := by
-    rw [← hst]
-    exact findIdx_state hnd hsi
-  unfold Env.stepReads at h
-  simp only [List.getElem?_eq_getElem hk, hsc, hit, hop, hL, hfind, hc, beq_self_eq_true,
-    ↓reduceIte, List.getElem?_eq_getElem hsi] at h
-  simp only [pure, Except.pure, Except.ok.injEq] at h
-  exact h.symm
-
 /-- A template of a seed group: the state's word against its start's
 word, under the group's gate. -/
 theorem seed_template {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
@@ -468,7 +498,7 @@ theorem seed_template {env : Env} {o : Certificate.Offsets} {faces : Array Faces
         [(placed o p0 (((env.table.nodes[st - env.base.nodes]?).map (·.ty)).getD (.int 0))
           false).wordOf + ws] = .ok w := by
   unfold groupTemplates at h
-  simp only [hk, hd] at h
+  simp only [hk, hd, Env.faceAt_eq, Env.nodes_getElem?] at h
   split at h
   · rename_i start hstart
     cases hfind : env.body.faces.find? (·.index == st) with
@@ -499,10 +529,14 @@ theorem needed_seed {env : Env} {r : Certificate.Roots} (hk : r.kind = .seed) {s
       some (L, e)) {p : ℕ} {it : Iteration} (hit : env.frames.at (some e) p = some it)
     (hc : it.counter L = 0) {rows : List ℕ} (hn : needed env env.body r = .ok rows) :
     it.row ∈ rows := by
-  unfold needed at hn
-  simp only [hk, hd, hfirst, pure, Except.pure, bind, Except.bind, Except.ok.injEq] at hn
-  subst hn
-  exact List.mem_filterMap.mpr ⟨it, List.mem_of_getElem? (list_of_at hit), by simp [hc]⟩
+  obtain ⟨scope, at_, hin, hall⟩ := needed_mem hn
+  unfold neededIn at hin
+  simp only [hk, hd, hfirst, pure, Except.pure, bind, Except.bind, Except.ok.injEq,
+    Prod.mk.injEq] at hin
+  obtain ⟨rfl, rfl⟩ := hin
+  obtain ⟨o, ho, hmem⟩ := hall it (List.mem_of_getElem? (list_of_at hit))
+  simp only [hc, beq_self_eq_true, ↓reduceIte, Except.ok.injEq] at ho
+  simpa using hmem _ ho.symm
 
 /-- The start a seed template finds for a state, among the table's
 loops: its own, every state sitting in its own loop. -/
@@ -551,37 +585,87 @@ theorem started_state {index : ℕ} {table : Graph.Table} {base : Base}
   rw [hfst]
   rfl
 
-/-- `opened` accepted: a state live on its run's opening is opened
-by its seed root, by a literal at the main table's top, or by its
-`:pair` table's response. -/
-theorem opened_open {env : Env} {lv : Liveness} {b : Certificate.Body} {opens : List ℕ}
-    (h : opened env lv b opens = .ok ()) {e : ℕ} {L : Graph.Loop}
-    (hL : env.table.loops[e]? = some L) {st : Graph.State} (hst : st ∈ L.states) {p : ℕ}
-    {it : Iteration} (hit : env.frames.at (some e) p = some it) (hc : it.counter L = 0)
-    (hlive : isLive lv.live (st.node - env.base.nodes) p = true) :
-    (b.roots.any fun r => r.kind == .seed && r.demand == .start st.node) = true ∨
-      (env.index = 0 ∧ L.parent = none ∧ ∃ c, st.start = .const c) ∨ st.node ∈ opens := by
-  unfold opened at h
+/-- Where `openedClasses` accepts, every state sits on its loop's first row. -/
+theorem openedClasses_row {env : Env} {cl : ClassLiveness} {b : Certificate.Body}
+    {opens : List ℕ} (h : openedClasses env cl b opens = .ok ()) {e : ℕ} {L : Graph.Loop}
+    (hL : env.table.loops[e]? = some L) {st : Graph.State} (hst : st ∈ L.states) :
+    env.row (st.node - env.base.nodes) = 0 := by
+  unfold openedClasses at h
   simp only at h
   obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
   have hx := forIn_each (by yields) h (L, e) (List.mem_zipIdx_iff_getElem?.mpr hL)
   obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
   have hy := forIn_each (by yields) hx st hst
-  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
-  have hany : ((env.frames.list (some e)).zipIdx.any fun (it, q) =>
-      it.counter L == 0 && ((lv.live[st.node - env.base.nodes]?).bind (·[q]?)).getD false) =
-        true := by
-    rw [List.any_eq_true]
-    refine ⟨(it, p), List.mem_zipIdx_iff_getElem?.mpr (list_of_at hit), ?_⟩
-    simp only [isLive] at hlive
-    simp [hc, hlive]
-  simp only [hany, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hy
   obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
+  rw [require_ok, beq_iff_eq] at hreq
+  exact hreq
+
+/-- Where `openedClasses` accepts, a state live by classes on its run's opening is opened by
+its seed root, by a literal at the main table's top, or by its `:pair` table's response. -/
+theorem openedClasses_open {env : Env} {fixed : List FixedRead}
+    (hp : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length) {cl : ClassLiveness}
+    {b : Certificate.Body} {opens : List ℕ} (h : openedClasses env cl b opens = .ok ())
+    {e : ℕ} {L : Graph.Loop} (hL : env.table.loops[e]? = some L) {st : Graph.State}
+    (hst : st ∈ L.states) (hsc : (env.scopes[st.node - env.base.nodes]?).getD none = some e)
+    {p : ℕ} {it : Iteration} (hit : env.frames.at (some e) p = some it)
+    (hc : it.counter L = 0) (hlive : cl.Live env (st.node - env.base.nodes) p) :
+    (b.roots.any fun r => r.kind == .seed && r.demand == .start st.node) = true ∨
+      (env.index = 0 ∧ L.parent = none ∧ ∃ c, st.start = .const c) ∨ st.node ∈ opens := by
+  obtain ⟨c, D, y, hD, hy, hyD, hkc⟩ := hlive
+  rw [hsc] at hD hy
+  have hsize := (passClasses_at hp hlen).1
+  have hel : e < env.table.loops.length := (List.getElem?_eq_some_iff.mp hL).1
+  have hl : e < env.lcs.size := by omega
+  have hLe : env.table.loops[e] = L :=
+    Option.some.inj ((List.getElem?_eq_getElem hel).symm.trans hL)
+  rw [at_eq, hy, Option.map_some, Option.some.injEq] at hit
+  subst hit
+  have hDf : D ∈ frameBoxes env.lcs (some e) := List.mem_of_getElem? hD
+  have hcnt : (passFrame env.lcs env.table.loops.length (some e) y).counter L =
+      y.getD (D.length - 1) 0 := by
+    rw [← hLe]
+    exact pass_counter hp hlen hl hel hDf hyD
+  rw [hc] at hcnt
+  have hyl : y.length = D.length := length_of_points hyD
+  have hylen := passList_length hp hlen hy
+  have hdpos := dims_pos hp hlen hl
+  simp only [Option.bind_some, Array.getElem?_eq_getElem hl, Option.map_some,
+    Option.getD_some] at hylen
+  have hne : D ≠ [] := List.ne_nil_of_length_pos (by omega)
+  have hyne : y ≠ [] := List.ne_nil_of_length_pos (by omega)
+  have hDsplit : D = D.dropLast ++ [D.getLast hne] := (List.dropLast_append_getLast hne).symm
+  have hysplit : y = y.dropLast ++ [y.getLast hyne] := (List.dropLast_append_getLast hyne).symm
+  have hwj := mem_points_snoc.mp (by rw [← hysplit, ← hDsplit]; exact hyD)
+  have hlast0 : y.getLast hyne = 0 := by
+    rw [List.getLast_eq_getElem, hcnt, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem (by omega)]
+    simp only [Option.getD_some]
+    congr 1
+    omega
+  have hc0 : (D.getLast hne).contains 0 = true := by
+    rw [contains_iff_mem, ← hlast0]
+    exact hwj.2
+  unfold openedClasses at h
+  simp only at h
+  obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
+  have hx := forIn_each (by yields) h (L, e) (List.mem_zipIdx_iff_getElem?.mpr hL)
+  obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
+  have hy' := forIn_each (by yields) hx st hst
+  obtain ⟨⟨⟩, -, hy'⟩ := bind_ok.mp hy'
+  have hany : ((frameBoxes env.lcs (some e)).zipIdx.any fun (D, c) =>
+      isLive cl.live (st.node - env.base.nodes) c &&
+        (D.getLast?.map (·.contains 0)).getD false) = true := by
+    rw [List.any_eq_true]
+    refine ⟨(D, c), List.mem_zipIdx_iff_getElem?.mpr hD, ?_⟩
+    simp [hkc, List.getLast?_eq_some_getLast hne, hc0]
+  simp only [hany, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hy'
+  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy'
   rw [require_ok] at hreq
   simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at hreq
-  rcases hreq with (hs | ⟨⟨h0, hp⟩, hcst⟩) | ho
+  rcases hreq with (hs | ⟨⟨h0, hp'⟩, hcst⟩) | ho
   · exact .inl hs
-  · refine .inr (.inl ⟨h0, by simpa using hp, ?_⟩)
+  · refine .inr (.inl ⟨h0, by simpa using hp', ?_⟩)
     cases hs : st.start with
     | const c => exact ⟨c, rfl⟩
     | node m => rw [hs] at hcst; cases hcst
@@ -589,10 +673,10 @@ theorem opened_open {env : Env} {lv : Liveness} {b : Certificate.Body} {opens : 
 
 /-- `boundaries` accepted on a trace whose boundaries hold: each cell
 of a literal start holds its part of the start's value. -/
-theorem literals_held {env : Env} {lv : Liveness} {t : Table} {o next : Certificate.Offsets}
+theorem literals_held {env : Env} {cl : ClassLiveness} {t : Table} {o next : Certificate.Offsets}
     {declared : ℕ} {b : Certificate.Body} {opens : List ℕ} {P : ℕ → ℕ → GF256} {nv : ℕ}
     {pub : List GF256} (ht : t.Holds P nv pub)
-    (h : boundaries env lv t o next declared b opens = .ok ()) :
+    (h : boundaries env cl t o next declared b opens = .ok ()) :
     ∃ cells, literals env b = .ok cells ∧ ∀ c r val, (c, r, val) ∈ cells →
       t.virtualTrace P (o.columns + c) r = Coords.ofNat val := by
   unfold boundaries at h
@@ -610,7 +694,8 @@ theorem literals_held {env : Env} {lv : Liveness} {t : Table} {o next : Certific
       obtain ⟨cells, hcells, h⟩ := bind_ok.mp h
       refine ⟨cells, hcells, ?_⟩
       split at h
-      · obtain ⟨sl, -, h⟩ := bind_ok.mp h
+      · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+        obtain ⟨sl, -, h⟩ := bind_ok.mp h
         obtain ⟨slot, -, h⟩ := bind_ok.mp h
         obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
         obtain ⟨⟨⟩, hp, -⟩ := bind_ok.mp h
@@ -622,7 +707,8 @@ theorem literals_held {env : Env} {lv : Liveness} {t : Table} {o next : Certific
     · obtain ⟨cells, hcells, h⟩ := bind_ok.mp h
       refine ⟨cells, hcells, ?_⟩
       split at h
-      · obtain ⟨sl, -, h⟩ := bind_ok.mp h
+      · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+        obtain ⟨sl, -, h⟩ := bind_ok.mp h
         obtain ⟨slot, -, h⟩ := bind_ok.mp h
         obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
         obtain ⟨⟨⟩, hp, -⟩ := bind_ok.mp h
@@ -654,18 +740,17 @@ its face's cells, each with its part of the value G's run starts it
 at. -/
 theorem literals_state {env : Env} {b : Certificate.Body} {cells : List (ℕ × ℕ × ℕ)}
     (h : literals env b = .ok cells) (h0 : env.index = 0) {e : ℕ} {L : Graph.Loop}
-    (hL : env.table.loops[e]? = some L) (hp : L.parent = none) {exit : ℕ}
-    (hexit : ((env.frames.exits[e]?).bind (·[0]?)).join = some exit)
+    (hL : env.table.loops[e]? = some L) (hp : L.parent = none) {first : Iteration}
+    (hfirst : ∀ o, env.frameOf e 0 = .ok o → o = some first)
     {st : Graph.State} (hst : st ∈ L.states) {c : ℕ} (hc : st.start = .const c)
     (hseed : (b.roots.any fun r => r.kind == .seed && r.demand == .start st.node) = false) :
     ∃ ty v p, (⟨env.table, env.base.nodes, env.base.loops⟩ : Graph.Placed).ty st.node = some ty ∧
-      constAs env ty c = some v ∧ faceOf env b (st.node - env.base.nodes) = some p ∧
+      constAs env ty c = some v ∧ faceOf env (st.node - env.base.nodes) = some p ∧
       ∀ x ∈ (match p.word with
         | some w => (List.range (limbs ty)).map fun k =>
-            (w + k, env.frameRow (some e) (exit - L.trip), limbOf ty v.number k)
+            (w + k, first.row, limbOf ty v.number k)
         | none => (List.range p.count).map fun k =>
-            (p.first + k, env.frameRow (some e) (exit - L.trip),
-              if v.number.testBit k then 1 else 0)), x ∈ cells := by
+            (p.first + k, first.row, if v.number.testBit k then 1 else 0)), x ∈ cells := by
   unfold literals at h
   simp only [h0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at h
   obtain ⟨out, hfor, hout⟩ := bind_ok.mp h
@@ -673,7 +758,10 @@ theorem literals_state {env : Env} {b : Certificate.Body} {cells : List (ℕ × 
   subst hout
   have hmem : (L, e) ∈ env.table.loops.zipIdx := List.mem_zipIdx_iff_getElem?.mpr hL
   obtain ⟨s0, r0, hran⟩ := forIn_ran (by yields) hfor hmem
-  simp only [hp, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, hexit] at hran
+  simp only [hp, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hran
+  obtain ⟨o, hfo, hran⟩ := bind_ok.mp hran
+  obtain rfl := hfirst o hfo
+  simp only at hran
   obtain ⟨inner, hin, -⟩ := bind_ok.mp hran
   obtain ⟨s1, r1, hran1⟩ := forIn_ran (by yields) hin hst
   simp only [hc, hseed, Bool.false_eq_true, ↓reduceIte] at hran1
@@ -688,7 +776,7 @@ theorem literals_state {env : Env} {b : Certificate.Body} {cells : List (ℕ × 
       simp only [hv] at hran1
       simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hran1
     | some v =>
-      cases hpf : faceOf env b (st.node - env.base.nodes) with
+      cases hpf : faceOf env (st.node - env.base.nodes) with
       | none =>
         simp only [hv, hpf] at hran1
         simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hran1
@@ -698,7 +786,8 @@ theorem literals_state {env : Env} {b : Certificate.Body} {cells : List (ℕ × 
         · split at hr
           · simp only [pure, Except.pure, Except.ok.injEq] at hr
             exact ⟨_, hr.symm, fun y hy => hy⟩
-          · split at hr
+          · obtain ⟨o, -, hr⟩ := bind_ok.mp hr
+            split at hr
             · obtain ⟨inner', hin', hr⟩ := bind_ok.mp hr
               simp only [pure, Except.pure, Except.ok.injEq] at hr
               exact ⟨_, hr.symm, forIn_keeps (fun a s r hr => by
@@ -708,7 +797,10 @@ theorem literals_state {env : Env} {b : Certificate.Body} {cells : List (ℕ × 
                 all_goals exact ⟨_, hr.symm, fun y hy => by simp [hy]⟩) _ s inner' hin'⟩
             · simp only [pure, Except.pure, Except.ok.injEq] at hr
               exact ⟨_, hr.symm, fun y hy => hy⟩
-        · simp only [hp, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, hexit] at hr
+        · simp only [hp, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hr
+          obtain ⟨o', hfo', hr⟩ := bind_ok.mp hr
+          obtain rfl := hfirst o' hfo'
+          simp only at hr
           obtain ⟨inner', hin', hr⟩ := bind_ok.mp hr
           simp only [pure, Except.pure, Except.ok.injEq] at hr
           refine ⟨_, hr.symm, ?_⟩
@@ -746,7 +838,7 @@ theorem pairOpened_start {env : Env} {opens : List ℕ} (h : pairOpened env = .o
     env.index ≠ 0 ∧ ∃ L ∈ env.table.loops, L.parent = none ∧ ∃ st ∈ L.states, st.node = m ∧
       ∃ a slot, st.start = .node a ∧ env.base.nodes ≤ a ∧
         (env.table.nodes[a - env.base.nodes]?).map (·.op) = some (.input slot) ∧
-        (faceOf env env.body (a - env.base.nodes) = none ∨
+        (faceOf env (a - env.base.nodes) = none ∨
           env.body.roots.any (fun r => r.kind == .seed && r.demand == .start m) = true) := by
   have hnil : ¬ (pure [] : Except Refusal (List ℕ)) = .ok opens := by
     intro h'
@@ -847,9 +939,9 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     exact hpath
   obtain ⟨q, hq, hpq⟩ := firstPath_index hpath'
   obtain ⟨a, ha'⟩ : ∃ a, path.next[si]? = some a := ⟨_, List.getElem?_eq_getElem h2⟩
-  obtain ⟨_, -, -, -, hreadsOf⟩ := liveness_closed hf.liveOk
-  have hlive' : isLive H.lv.live k (p + 1) = true := by
-    have h' : isLive H.lv.live (L.states[si].node - H.env.base.nodes) (p + 1) = true := hlive
+  obtain ⟨_, -, -, -, hreadsOf⟩ := closed hf
+  have hlive' : H.cl.Live H.env k (p + 1) := by
+    have h' : H.cl.Live H.env (L.states[si].node - H.env.base.nodes) (p + 1) := hlive
     rwa [hkk] at h'
   obtain ⟨rs, hrs, hall⟩ := hreadsOf k (p + 1) hlive'
   have hrs' := stepReads_state hk hop hsc hL' h1 hstk hnd hit' hit0 (by omega) hq hpq ha' hrs
@@ -873,8 +965,8 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       v.scalar = H.env.table.nodes[k].ty ∧
       ∀ m, a = .node m → ∃ km pm, km = m - H.env.base.nodes ∧ H.env.base.nodes ≤ m ∧
         km < H.env.table.nodes.length ∧ r.value pl m = some v ∧
-        isLive H.lv.live km pm = true ∧
-        (km, pm, it.row + (H.env.body.loops[e]'hbl).block - 1) ∈ H.lv.reads.toList ∧
+        H.cl.Live H.env km pm ∧
+        H.cl.Reads H.env km pm (it.row + (H.env.body.loops[e]'hbl).block - 1) ∧
         Hold (H.view (H.blk * H.h.block + (it.row + (H.env.body.loops[e]'hbl).block - 1)))
           (H.faces.getD km default) v := by
     cases a with
@@ -890,7 +982,7 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       have hv2 : r.value pl (H.env.base.nodes + km) = some v := hv
       have hbm : H.env.base.nodes + km = m := by omega
       obtain ⟨v', hv', -, -, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-        hf.copiesOk hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
+        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
         (agrees_reads ha) rfl rfl ht hkn hlivem hrecm
       rw [hv2, Option.some.injEq] at hv'
       subst hv'
@@ -932,7 +1024,8 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     fun _ _ _ _ hna => absurd (asserted_prim (List.getElem?_eq_getElem hk) hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [List.getElem?_eq_getElem hk, hop] at h⟩
   obtain ⟨-, hgroups, hdem⟩ := rooted hf
-  obtain ⟨grp, hgrp, hgk, hgd⟩ := demanded_transition hdem hL' hit0 hc hq hstmem
+  obtain ⟨grp, hgrp, hgk, hgd⟩ := demandedClasses_transition hf.context hf.classesOk hloopsLen
+    (congrArg Env.classIndex hf.envOf) hdem hL' hit0 hc hq hstmem (by rw [hkk]; exact hsc)
     (by rw [hkk]; exact hlive')
   obtain ⟨wants, htpl, w, hw, -, hvan⟩ := hgroups grp hgrp fun m hke _ => by
     rw [hgk] at hke
@@ -957,8 +1050,11 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       (.int 0) = H.env.table.nodes[k].ty := by
     simp [hkk, List.getElem?_eq_getElem hk]
   rw [hty0] at halt
-  obtain ⟨rows, hrows, hnext1⟩ := gated_transition hf.gatedOk hgrp hgk
-  have hR0 := needed_transition hgk hgd (loopOf_state hf.orderedOk hL' hstmem) hit0 hc hq hrows
+  obtain ⟨rows, hrows, hnext1⟩ := hf.gatedOk.transitions grp hgrp hgk
+  have hb : 0 < ((H.env.body.loops[e]?).map (·.block)).getD 1 := by
+    rw [hblk]
+    exact hf.blocks _ (List.getElem_mem hbl)
+  have hR0 := needed_transition hgk hgd (loopOf_state hf.orderedOk hL' hstmem) hit0 hc hq hb hrows
   rw [hblk] at hR0
   have hR0b := hnext1 _ hR0
   have hR1 : H.blk * H.h.block + (it.row + (H.env.body.loops[e]'hbl).block - 1) + 1 <
@@ -970,7 +1066,7 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hrowk : H.row k (p + 1) =
       H.blk * H.h.block + (it.row + (H.env.body.loops[e]'hbl).block - 1) + 1 := by
     obtain ⟨_, _, _, -, hbd⟩ := hf.boundariesOk
-    have h0 := opened_row (boundaries_opened hbd) hL' hstmem
+    have h0 := openedClasses_row (boundaries_opened hbd) hL' hstmem
     rw [hkk] at h0
     simp only [Held.row, hsc, Env.frameRow, hit', Option.map_some, Option.getD_some, h0, hrow']
     omega
@@ -979,7 +1075,7 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       eval (H.view (H.blk * H.h.block + (it.row + (H.env.body.loops[e]'hbl).block - 1))) c ≠ 0 := by
     intro s c hs' hc'
     rw [(gate_on hf hgrp (by rw [hgk]; decide) hs' (fun rows' hrows' => by
-      have := needed_transition hgk hgd (loopOf_state hf.orderedOk hL' hstmem) hit0 hc hq hrows'
+      have := needed_transition hgk hgd (loopOf_state hf.orderedOk hL' hstmem) hit0 hc hq hb hrows'
       rwa [hblk] at this) hc').1]
     exact one_ne_zero
   obtain ⟨val, hvs, hvf, hvh⟩ := hf.placedSome p0 hp0 H.env.table.nodes[k]
@@ -1092,8 +1188,6 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hiters : iterations H.env.cx H.env.index H.env.table H.env.base H.env.body =
       .ok H.env.frames := wf.iters
   have hloopsLen : H.env.body.loops.length = H.env.table.loops.length := wf.loopsLen
-  have henv : H.env = Env.of H.env.cx H.env.index H.env.table H.env.base H.env.body
-      H.env.frames := wf.envOf
   have hpe' : parentOf H.env.table H.env.base e = sc := hpe
   obtain ⟨k, hstk⟩ : ∃ k, L.states[si].node = H.env.base.nodes + k :=
     ⟨L.states[si].node - H.env.base.nodes, by omega⟩
@@ -1108,9 +1202,9 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     exact ordered_states hf.orderedOk hL' _ hstmem
   have hbl : e < H.env.body.loops.length := by omega
   obtain ⟨hq, hpq⟩ := parents_at hpe' hit
-  have hfr := frames_at hiters hloopsLen he (q := q) (by rw [← henv]; exact hq)
-  simp only [← henv, hpq, hLe] at hfr
-  rcases hfr with ⟨-, hexit, hits⟩ | ⟨hm', -⟩
+  have hfr := frames_at hiters hloopsLen he (q := q) hq
+  simp only [hpq, hLe] at hfr
+  rcases hfr with ⟨-, -, hits⟩ | ⟨hm', -⟩
   swap
   · have hm0 : Graph.marks g it.inside L.rows = some true := hm
     have hm'' : Graph.marks g it.inside L.rows = some false := by rw [← hgr]; exact hm'
@@ -1132,13 +1226,14 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
         L = 0 := by
     simp [Iteration.counter, Iteration.index, hp0]
   set R0 := it.row + (H.env.body.loops[e]'hbl).start
-  obtain ⟨_, -, -, -, hreadsOf⟩ := liveness_closed hf.liveOk
-  have hlive' : isLive H.lv.live k p0 = true := by
-    have h' : isLive H.lv.live (L.states[si].node - H.env.base.nodes) p0 = true := hlive
+  obtain ⟨_, -, -, -, hreadsOf⟩ := closed hf
+  have hlive' : H.cl.Live H.env k p0 := by
+    have h' : H.cl.Live H.env (L.states[si].node - H.env.base.nodes) p0 := hlive
     rwa [hkk] at h'
   obtain ⟨rs, hrs, hall⟩ := hreadsOf k p0 hlive'
-  have hrs' := stepReads_start hk hop hsc hL' h hstk hnd hit0 hc0 hrs
-  subst hrs'
+  rw [stepReads_start hk hop hsc hL' h (by rw [← hstk]; exact findIdx_state hnd h) hit0 hc0,
+    Except.ok.injEq] at hrs
+  subst hrs
   obtain ⟨t, ht, hrecs⟩ := hall _ List.mem_cons_self
   simp only [hqd, hpe'] at ht hrecs
   have hcn : H.env.cx.nodes[L.states[si].node]? = some H.env.table.nodes[k] := by
@@ -1169,7 +1264,7 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       have hv2 : r.value pl (H.env.base.nodes + km) = some v := hv
       have hbm : H.env.base.nodes + km = m := by omega
       obtain ⟨v', hv', -, -, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-        hf.copiesOk hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
+        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
         (agrees_reads ha) rfl rfl ht hkn hlivem hrecm
       rw [hv2, Option.some.injEq] at hv'
       subst hv'
@@ -1212,7 +1307,7 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     fun _ _ _ _ h => by simp [List.getElem?_eq_getElem hk, hop] at h⟩
   obtain ⟨next, declared, opens, hpo, hbd⟩ := hf.boundariesOk
   have hrowk : H.row k p0 = H.blk * H.h.block + R0 := by
-    have h0 := opened_row (boundaries_opened hbd) hL' hstmem
+    have h0 := openedClasses_row (boundaries_opened hbd) hL' hstmem
     rw [hkk] at h0
     simp only [Held.row, hsc, Env.frameRow, hit0, Option.map_some, Option.getD_some, h0,
       Nat.add_zero]
@@ -1278,7 +1373,8 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hseed' : (H.env.body.roots.any fun r =>
       r.kind == .seed && r.demand == .start L.states[si].node) = false := by
     simpa using hseed
-  rcases opened_open (boundaries_opened hbd) hL' hstmem hit0 hc0 (by rw [hkk]; exact hlive')
+  rcases openedClasses_open hf.classesOk hloopsLen (boundaries_opened hbd) hL' hstmem
+      (by rw [hkk]; exact hsc) hit0 hc0 (by rw [hkk]; exact hlive')
     with hs | ⟨hidx, hpar, c, hcst⟩ | hopen
   · exact absurd hs hseed
   · have hsc0 : sc = none := by
@@ -1289,16 +1385,13 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     have hruns : runsAt H.env e 0 = 0 := by
       simp [runsAt, hL', runsBefore]
     have hp00 : p0 = 0 := by rw [hp0, hruns, Nat.zero_mul]
-    have hexit' : ((H.env.frames.exits[e]?).bind (·[0]?)).join = some L.trip := by
-      rw [hexit, hp00, Nat.zero_add]
-      rfl
+    rw [hp00] at hit0
     obtain ⟨cells, hcells, hcellv⟩ := literals_held hf.trace hbd
     obtain ⟨ty, v', p, hty, hv', hpf, hxs⟩ :=
-      literals_state hcells hidx hL' hpar hexit' hstmem hcst hseed'
-    have hopening : H.env.frameRow (some e) (L.trip - L.trip) = R0 := by
-      rw [Nat.sub_self, Env.frameRow, ← hp00, hit0]
-      rfl
-    rw [hopening] at hxs
+      literals_state hcells hidx hL' hpar
+        (fun o ho => (frameOf_at hf.classesOk hloopsLen ho).trans hit0)
+        hstmem hcst hseed'
+    dsimp only at hxs
     have hblk0 : H.blk = 0 := by
       have := hf.inside
       rw [hf.main hidx] at this
@@ -1318,7 +1411,7 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       exact this
     subst v'
     have hfind : H.env.body.faces.find? (·.index == L.states[si].node) = some p := by
-      rw [hkk] at hpf
+      rw [hkk, faceOf_eq] at hpf
       rw [hstk]
       exact hpf
     rw [hfaceOf p hfind, view_through, hR]

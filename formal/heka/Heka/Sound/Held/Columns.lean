@@ -9,15 +9,18 @@ public import Heka.Sound.Held
 /-!
 # Fixed columns on a held seat
 
-A node that reads a fixed column of G needs the column's value on its row, where its step reads
-it. Such a node is live only in frames that stand in the column's loop (`stepReads_column`), and
-there G's run gives it the column's value at the loop's counter (`column_value`). `values` holds
-that value on the node's row in every block, in one of two ways. On the column's placement it
-holds the word limb by limb and its bits, the column's own or views of its word's column
-(`values_column`, `values_record`). On one-hot bits, each bit is 0 or 1, at most one is set, and
-the value is the set bit's value, or zero where none is set (`values_hot`, `hot_on`). The node's
-faces then hold G's value there (`column_hold`), which gives the node its step
-(`computes_column`).
+A node that reads a fixed column of G needs the column's value on its row, where its
+step reads it. Such a node is live only in frames that stand in the column's loop
+(`stepReads_column`), and there G's run gives it the column's value at the loop's counter
+(`column_value`). `valuesClasses` holds that value on the node's row in every block, in one of
+two ways. On the column's placement it holds the word limb by limb and its bits, the column's
+own or views of its word's column (`valuesClasses_column`, `valuesClasses_record`). On one-hot
+bits, each bit is 0 or 1, at most one is set, and the value is the set bit's value, or zero
+where none is set (`valuesClasses_hot`, `hot_on`). It checks the value once for each class of
+passes where the node is live, on a row where every fixed column of Π reads, in every block,
+as on the node's row in each frame of the class (`readsClasses_live`), and the checks carry
+over between rows that read alike (`columnRead_congr`, `hotRead_congr`). The node's faces
+then hold G's value there (`column_hold`), which gives the node its step (`computes_column`).
 -/
 
 @[expose] public section
@@ -26,45 +29,9 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
-/-- `reads` accepted, for a node reading fixed column `c` live in a frame: the frame stands in
-the column's loop, and the read is on the node's row there with the value G's `column` gives. -/
-theorem reads_live {env : Env} {live : Array (Array Bool)} {b : Certificate.Body} {c : ℕ}
-    {rds : List (ℕ × ℕ)} (hr : reads env live b c = .ok rds) {col : Graph.Column}
-    (hcol : env.cx.columns[c]? = some col) {k : ℕ} (hk : k < env.table.nodes.length)
-    (hop : env.table.nodes[k].op = .column c) {q : ℕ} {it : Iteration}
-    (hit : (env.frames.list ((env.scopes[k]?).getD none))[q]? = some it)
-    (hl : ((live[k]?).bind (·[q]?)).getD false = true) :
-    ∃ owner counter, it.inside.find? (·.1 == col.owner) = some (owner, counter) ∧
-      (it.row + (b.rows[k]?).getD 0, col.shape.read counter) ∈ rds := by
-  unfold reads at hr
-  simp only [hcol] at hr
-  have hmem : (env.table.nodes[k], k) ∈ env.table.nodes.zipIdx.filter (fun (node, _) =>
-      match node.op with
-      | .column c' => c' == c
-      | _ => false) := by
-    rw [List.mem_filter]
-    refine ⟨List.mem_zipIdx_iff_getElem?.mpr (List.getElem?_eq_getElem hk), ?_⟩
-    simp [hop]
-  obtain ⟨zs, hzs, hin⟩ := flatMapM_ok_mem hr _ hmem
-  simp only at hzs
-  have hfm : (it, q) ∈ (env.frames.list ((env.scopes[k]?).getD none)).zipIdx.filter
-      (fun (_, p) => ((live[k]?).bind (·[p]?)).getD false) := by
-    rw [List.mem_filter]
-    exact ⟨List.mem_zipIdx_iff_getElem?.mpr hit, hl⟩
-  obtain ⟨hlen, hall⟩ := mapM_ok_getElem hzs
-  obtain ⟨i, hi, hiq⟩ := List.getElem_of_mem hfm
-  have hy := hall i hi (by rw [hlen]; exact hi)
-  rw [hiq] at hy
-  simp only at hy
-  split at hy
-  · rename_i owner counter hfind
-    simp only [pure, Except.pure, Except.ok.injEq] at hy
-    refine ⟨owner, counter, hfind, ?_⟩
-    rw [hy]
-    exact hin _ (List.getElem_mem _)
-  · cases hy
+variable {cutBound : ℕ}
 
-/-- The per-read checks `values` makes of a fixed column's placement on one row. -/
+/-- Per-read checks `valuesClasses` makes of a fixed column's placement on one row. -/
 def ColumnRead (t : Table) (o : Certificate.Offsets) (n : ℕ) (p : Certificate.Place)
     (ty : Graph.Scalar) (row v : ℕ) : Prop :=
   (∀ w, p.word = some w → ∀ j, j < limbs ty → ∃ shape, t.pin (o.columns + (w + j)) = some shape ∧
@@ -73,70 +40,28 @@ def ColumnRead (t : Table) (o : Certificate.Offsets) (n : ℕ) (p : Certificate.
     t.pin (o.columns + (p.first + j)) = some shape ∧
       Coords.toNat (shape.valueAtRow row n) = if v.testBit j then 1 else 0)
 
-/-- `values` accepted, for a fixed column's placement: each live read of the column passes the
-checks of `ColumnRead` on its row in every block. -/
-theorem values_column {env : Env} {live : Array (Array Bool)} {t : Table}
-    {o : Certificate.Offsets} {h : Certificate.Height} {n : ℕ} {b : Certificate.Body}
-    (hv : values env live t o h n b = .ok ()) {p : Certificate.Place} (hp : p ∈ b.columns) :
-    ∃ rds, reads env live b p.index = .ok rds ∧ ∀ row v, (row, v) ∈ rds → ∀ blk, blk < h.blocks →
-      ColumnRead t o n p (((env.cx.columns[p.index]?).map (·.ty)).getD (.int 0))
-        (blk * h.block + row) v := by
-  unfold values at hv
-  simp only at hv
-  obtain ⟨⟨⟩, hcols, -⟩ := bind_ok.mp hv
-  have hx := forIn_each (by yields) hcols p hp
-  obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
-  split at hx
-  on_goal 1 => obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
-  all_goals
-    obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
-    obtain ⟨rds, hrds, hx⟩ := bind_ok.mp hx
-    refine ⟨rds, hrds, fun row v hrv blk hblk => ?_⟩
-    obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
-    have hy := forIn_each (by yields) hx (row, v) hrv
-    obtain ⟨⟨⟩, hy, -⟩ := bind_ok.mp hy
-    obtain ⟨⟨⟩, hy, -⟩ := bind_ok.mp hy
-    have hz := forIn_each (by yields) hy (blk * h.block + row)
-      (List.mem_map.mpr ⟨blk, List.mem_range.mpr hblk, rfl⟩)
-    obtain ⟨⟨⟩, hw, hz⟩ := bind_ok.mp hz
-    refine ⟨fun w hpw j hj => ?_, fun hown j hj => ?_⟩
-    · have h2 := forIn_each (by yields) hw w (by simp [hpw])
-      obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp h2
-      have h3 := forIn_each (by yields) h2 j (List.mem_range.mpr hj)
-      obtain ⟨val, hval, h3⟩ := bind_ok.mp h3
-      split at hval
-      · rename_i shape hpin
-        simp only [pure, Except.pure, Except.ok.injEq] at hval
-        obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp h3
-        rw [require_ok, beq_iff_eq] at hreq
-        refine ⟨shape, hpin, ?_⟩
-        rw [hval, hreq]
-        simp [limbOf]
-      · cases hval
-    · rw [hown] at hz
-      simp only [↓reduceIte] at hz
-      obtain ⟨⟨⟩, hz, -⟩ := bind_ok.mp hz
-      have h3 := forIn_each (by yields) hz j (List.mem_range.mpr hj)
-      obtain ⟨val, hval, h3⟩ := bind_ok.mp h3
-      split at hval
-      · rename_i shape hpin
-        simp only [pure, Except.pure, Except.ok.injEq] at hval
-        obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp h3
-        rw [require_ok, beq_iff_eq] at hreq
-        exact ⟨shape, hpin, by rw [hval, hreq]⟩
-      · cases hval
+/-- Per-read checks `valuesClasses` makes of a fixed column's one-hot bits on one row. -/
+def HotRead (t : Table) (o : Certificate.Offsets) (n : ℕ) (hot : Certificate.Hot) (row v : ℕ) :
+    Prop :=
+  ∃ on : List ℕ, on.length = hot.values.length ∧
+    (∀ k (hk : k < on.length), ∃ shape, t.pin (o.columns + (hot.first + k)) = some shape ∧
+      Coords.toNat (shape.valueAtRow row n) = on[k]) ∧
+    on.all (· ≤ 1) = true ∧ (on.filter (· == 1)).length ≤ 1 ∧
+    ((hot.values.map fun x => x.1 + x.2 * 2 ^ 128).zip on).foldl
+      (fun x y => if y.2 = 1 then x ^^^ y.1 else x) 0 = v
 
-/-- `values` accepted: a fixed column's placement has no bits or one per bit of its value, and
-bits that are not its own are views of its word's column. -/
-theorem values_record {env : Env} {live : Array (Array Bool)} {t : Table}
+/-- Where `valuesClasses` accepts, a fixed column's placement has no bits or one per
+bit of its value, and bits that are not its own are views of its word's column. -/
+theorem valuesClasses_record {env : Env} {cl : ClassLiveness} {t : Table}
     {o : Certificate.Offsets} {h : Certificate.Height} {n : ℕ} {b : Certificate.Body}
-    (hv : values env live t o h n b = .ok ()) {p : Certificate.Place} (hp : p ∈ b.columns) :
+    {fixed : List FixedRead} (hv : valuesClasses env cl t o h n b fixed cutBound = .ok ())
+    {p : Certificate.Place} (hp : p ∈ b.columns) :
     (p.count = 0 ∨
         p.count = scalarBits (((env.cx.columns[p.index]?).map (·.ty)).getD (.int 0))) ∧
       (ownBits t o.columns p.word = false → p.count ≠ 0 → ∃ w phys, p.word = some w ∧
         sourceOf t (o.columns + w) = some (.whole phys) ∧
         ∀ j, j < p.count → sourceOf t (o.columns + p.first + j) = some (.bit phys j)) := by
-  unfold values at hv
+  unfold valuesClasses at hv
   simp only at hv
   obtain ⟨⟨⟩, hcols, -⟩ := bind_ok.mp hv
   have hx := forIn_each (by yields) hcols p hp
@@ -156,59 +81,336 @@ theorem values_record {env : Env} {live : Array (Array Bool)} {t : Table}
     simpa using this
   · cases hviews
 
-/-- The per-read checks `values` makes of a fixed column's one-hot bits on one row. -/
-def HotRead (t : Table) (o : Certificate.Offsets) (n : ℕ) (hot : Certificate.Hot) (row v : ℕ) :
-    Prop :=
-  ∃ on : List ℕ, on.length = hot.values.length ∧
-    (∀ k (hk : k < on.length), ∃ shape, t.pin (o.columns + (hot.first + k)) = some shape ∧
-      Coords.toNat (shape.valueAtRow row n) = on[k]) ∧
-    on.all (· ≤ 1) = true ∧ (on.filter (· == 1)).length ≤ 1 ∧
-    ((hot.values.map fun x => x.1 + x.2 * 2 ^ 128).zip on).foldl
-      (fun x y => if y.2 = 1 then x ^^^ y.1 else x) 0 = v
+/-- Checks of `ColumnRead` on one row hold on another where each fixed column
+they read, a limb of the word or an own bit, takes one value on both. -/
+theorem columnRead_congr {t : Table} {o : Certificate.Offsets} {n : ℕ} {p : Certificate.Place}
+    {ty : Graph.Scalar} {row row' v : ℕ}
+    (heq : ∀ c shape, t.pin (o.columns + c) = some shape →
+      ((∃ w, p.word = some w ∧ ∃ j, j < limbs ty ∧ c = w + j) ∨
+        (ownBits t o.columns p.word = true ∧ ∃ j, j < p.count ∧ c = p.first + j)) →
+      shape.valueAtRow row n = shape.valueAtRow row' n)
+    (h : ColumnRead t o n p ty row v) : ColumnRead t o n p ty row' v := by
+  obtain ⟨hw, hb⟩ := h
+  refine ⟨fun w hpw j hj => ?_, fun hown j hj => ?_⟩
+  · obtain ⟨shape, hpin, hval⟩ := hw w hpw j hj
+    exact ⟨shape, hpin, by rw [← heq _ shape hpin (.inl ⟨w, hpw, j, hj, rfl⟩)]; exact hval⟩
+  · obtain ⟨shape, hpin, hval⟩ := hb hown j hj
+    exact ⟨shape, hpin, by rw [← heq _ shape hpin (.inr ⟨hown, j, hj, rfl⟩)]; exact hval⟩
 
-/-- `values` accepted, for a fixed column's one-hot bits: each value's limbs lie below 2¹²⁸, and
-each live read of the column passes the checks of `HotRead` on its row in every block. -/
-theorem values_hot {env : Env} {live : Array (Array Bool)} {t : Table}
+/-- Checks of `HotRead` on one row hold on another
+where each one-hot bit takes one value on both. -/
+theorem hotRead_congr {t : Table} {o : Certificate.Offsets} {n : ℕ} {hot : Certificate.Hot}
+    {row row' v : ℕ}
+    (heq : ∀ k shape, k < hot.values.length →
+      t.pin (o.columns + (hot.first + k)) = some shape →
+      shape.valueAtRow row n = shape.valueAtRow row' n)
+    (h : HotRead t o n hot row v) : HotRead t o n hot row' v := by
+  obtain ⟨on, hlen, hget, hall, hle, hsum⟩ := h
+  refine ⟨on, hlen, fun k hk => ?_, hall, hle, hsum⟩
+  obtain ⟨shape, hpin, hval⟩ := hget k hk
+  exact ⟨shape, hpin, by rw [← heq k shape (by omega) hpin]; exact hval⟩
+
+/-- Where `valuesClasses` accepts, each value a fixed
+column's one-hot bits mark has its limbs below 2¹²⁸. -/
+theorem valuesClasses_limbs {env : Env} {cl : ClassLiveness} {t : Table}
     {o : Certificate.Offsets} {h : Certificate.Height} {n : ℕ} {b : Certificate.Body}
-    (hv : values env live t o h n b = .ok ()) {hot : Certificate.Hot} (hh : hot ∈ b.hots) :
-    (hot.values.all fun (low, high) => low < 2 ^ 128 && high < 2 ^ 128) = true ∧
-      ∃ rds, reads env live b hot.column = .ok rds ∧ ∀ row v, (row, v) ∈ rds →
-        ∀ blk, blk < h.blocks → HotRead t o n hot (blk * h.block + row) v := by
-  unfold values at hv
+    {fixed : List FixedRead} (hv : valuesClasses env cl t o h n b fixed cutBound = .ok ())
+    {hot : Certificate.Hot} (hh : hot ∈ b.hots) :
+    (hot.values.all fun (low, high) => low < 2 ^ 128 && high < 2 ^ 128) = true := by
+  unfold valuesClasses at hv
   simp only at hv
   obtain ⟨⟨⟩, -, hv⟩ := bind_ok.mp hv
   obtain ⟨⟨⟩, hv, -⟩ := bind_ok.mp hv
   have hx := forIn_each (by yields) hv hot hh
-  obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, h1, -⟩ := bind_ok.mp hx
   rw [require_ok] at h1
-  refine ⟨by simpa using h1, ?_⟩
+  simpa using h1
+
+/-- Where `readsClasses` accepts, a node reading fixed column `c` live in a frame
+by classes stands in the column's loop there. An entry gives the value it reads,
+a last row at or after its row, and a first row on which every fixed column of Π
+reads as on its row, in every block, where that last row is inside the block. -/
+theorem readsClasses_live {env : Env} {fs : List FixedColumn} {h : Certificate.Height} {n : ℕ}
+    (hp : passClasses env.cx env.index env.table env.base env.body (fixedRows fs h n) cutBound =
+      .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (hscopes : ∀ k, k < env.table.nodes.length →
+      (env.scopes[k]?).getD none = scope env.table (env.base.nodes + k))
+    {cl : ClassLiveness} {c : ℕ} {es : List (ℕ × ℕ × ℕ)}
+    (hr : readsClasses env cl env.body c = .ok es) {col : Graph.Column}
+    (hcol : env.cx.columns[c]? = some col) {k : ℕ} (hk : k < env.table.nodes.length)
+    (hop : env.table.nodes[k].op = .column c) {q : ℕ} {it : Iteration}
+    (hit : env.frames.at ((env.scopes[k]?).getD none) q = some it) (hl : cl.Live env k q) :
+    ∃ e ∈ es, ∃ owner counter, it.inside.find? (·.1 == col.owner) = some (owner, counter) ∧
+      e.2.2 = col.shape.read counter ∧ it.row + (env.body.rows[k]?).getD 0 ≤ e.2.1 ∧
+      (e.2.1 < h.block → ∀ f ∈ fs, ∀ blk, blk < h.blocks →
+        f.shape.valueAtRow (blk * h.block + (it.row + (env.body.rows[k]?).getD 0)) n =
+          f.shape.valueAtRow (blk * h.block + e.1) n) := by
+  obtain ⟨c', D, y, hD, hy, hyD, hkc⟩ := hl
+  have hsize : env.lcs.size = env.table.loops.length := (passClasses_at hp hlen).1
+  unfold readsClasses at hr
+  simp only [hcol] at hr
+  have hmem : (env.table.nodes[k], k) ∈ env.table.nodes.zipIdx.filter (fun (node, _) =>
+      match node.op with
+      | .column c' => c' == c
+      | _ => false) := by
+    rw [List.mem_filter]
+    refine ⟨List.mem_zipIdx_iff_getElem?.mpr (List.getElem?_eq_getElem hk), ?_⟩
+    simp [hop]
+  obtain ⟨zs, hzs, hin⟩ := flatMapM_ok_mem hr _ hmem
+  simp only at hzs
+  have hlv : (D, c') ∈ (frameBoxes env.lcs ((env.scopes[k]?).getD none)).zipIdx.filter
+      (fun (_, c) => isLive cl.live k c) := by
+    rw [List.mem_filter]
+    exact ⟨List.mem_zipIdx_iff_getElem?.mpr hD, hkc⟩
+  obtain ⟨e, he, hge⟩ := mapM_each _ hzs _ hlv
+  simp only at hge
+  split at hge
+  · rename_i owner0 counter0 hfind0
+    simp only [pure, Except.pure, Except.ok.injEq] at hge
+    subst hge
+    refine ⟨_, hin _ he, ?_⟩
+    cases hsc : (env.scopes[k]?).getD none with
+    | none =>
+      exfalso
+      rw [hsc] at hD hfind0
+      have hD0 : D = [] := by
+        have := List.mem_of_getElem? hD
+        simpa [frameBoxes] using this
+      subst hD0
+      simp [passFrame, passInside] at hfind0
+    | some l =>
+      rw [hsc] at hD hy hfind0 hit
+      have hl : l < env.lcs.size := by
+        by_contra hl
+        simp [frameBoxes, Array.getElem?_eq_none_iff.mpr (show env.lcs.size ≤ l by omega)] at hD
+      have hlt : l < env.table.loops.length := by omega
+      have hsck : scope env.table (env.base.nodes + k) = some l := by
+        rw [← hscopes k hk]
+        exact hsc
+      obtain ⟨C, hC, hm, rfl⟩ := frameBoxes_mem hl _ (List.mem_of_getElem? hD)
+      have hy0 := first_mem (classes_cut hp hlen hl C hC)
+      rw [at_eq, hy, Option.map_some, Option.some.injEq] at hit
+      subst hit
+      have hf0 : (passInside env.lcs (pointAt C.box (C.box.map fun _ => 0))
+          env.table.loops.length (some l)).find? (fun e => decide (e.1 = col.owner)) =
+            some (owner0, counter0) := hfind0
+      rw [find_passInside] at hf0
+      obtain ⟨o, ho, ho'⟩ := Option.map_eq_some_iff.mp hf0
+      simp only [Prod.mk.injEq] at ho'
+      obtain ⟨-, rfl⟩ := ho'
+      have hfy := find_passInside env.lcs y col.owner env.table.loops.length (some l)
+      rw [ho, Option.map_some] at hfy
+      refine ⟨col.owner, o.global y, hfy, ?_, ?_, ?_⟩
+      · obtain ⟨-, -, -, -, -, -, -, -, -, -, ⟨_, _, hreads, hchild, -⟩, -⟩ :=
+          loop_at hp hlen hlt hl
+        obtain ⟨rs, hrs, hcr⟩ := hchild c col o hcol ho
+          (.inr ⟨k, hsck, by simp [List.getElem?_eq_getElem hk, hop]⟩)
+        have hinr : ∀ r ∈ rs, r ∈ env.lcs[l].reads := fun r hr' => by
+          rw [hreads]
+          exact List.mem_append_left _ (List.mem_append_right _ (List.mem_flatten.mpr ⟨rs, hrs, hr'⟩))
+        exact (column_stable hp hlen hl hC hm ho hcr (shapePeriod_pos _) (shape_stable _) hinr
+          hyD hy0).symm
+      · have := passRow_le_last env.lcs env.table.loops.length (some l) hyD
+        simp only [passFrame]
+        omega
+      · intro hlast f hfm blk hblk
+        have hoff : (env.body.rows[k]?).getD 0 <
+            passSpan env.table env.base env.body l (env.body.loops[l]'(hlen ▸ hlt)) := by
+          apply lt_passSpan
+          cases hrk : env.body.rows[k]? with
+          | none => exact .inl (by simp)
+          | some x => exact .inr (.inl ⟨k, by rw [hrk]; rfl, hsck⟩)
+        have hle := passRow_le_last env.lcs env.table.loops.length (some l) hyD
+        have hle0 := passRow_le_last env.lcs env.table.loops.length (some l) hy0
+        exact fixed_row_stable hp hlen hl hlt hC hm hyD hy0 hfm hoff
+          (by simp only [passFrame] at hlast ⊢; omega) (by simp only [passFrame] at hlast ⊢; omega)
+          hblk
+  · cases hge
+
+/-- Where `valuesClasses` accepts, a node reading a fixed column live in
+a frame by classes stands in the column's loop there, and the checks of
+`ColumnRead` hold on its row in every block for the value G's `column` gives. -/
+theorem valuesClasses_column {env : Env} {t : Table} {o : Certificate.Offsets}
+    {h : Certificate.Height} {n : ℕ} {fs : List FixedColumn} (hfs : SeatPins t fs)
+    (hp : passClasses env.cx env.index env.table env.base env.body (fixedRows fs h n) cutBound =
+      .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (hscopes : ∀ k, k < env.table.nodes.length →
+      (env.scopes[k]?).getD none = scope env.table (env.base.nodes + k))
+    {cl : ClassLiveness}
+    (hv : valuesClasses env cl t o h n env.body (fixedRows fs h n) cutBound = .ok ())
+    {p : Certificate.Place} (hpc : p ∈ env.body.columns) {col : Graph.Column}
+    (hcol : env.cx.columns[p.index]? = some col) {k : ℕ} (hk : k < env.table.nodes.length)
+    (hop : env.table.nodes[k].op = .column p.index) {q : ℕ} {it : Iteration}
+    (hit : env.frames.at ((env.scopes[k]?).getD none) q = some it) (hl : cl.Live env k q) :
+    ∃ owner counter, it.inside.find? (·.1 == col.owner) = some (owner, counter) ∧
+      ∀ blk, blk < h.blocks → ColumnRead t o n p col.ty
+        (blk * h.block + (it.row + (env.body.rows[k]?).getD 0)) (col.shape.read counter) := by
+  have hty : ((env.cx.columns[p.index]?).map (·.ty)).getD (.int 0) = col.ty := by
+    rw [hcol]
+    rfl
+  unfold valuesClasses at hv
+  simp only at hv
+  obtain ⟨⟨⟩, hcols, -⟩ := bind_ok.mp hv
+  have hx := forIn_each (by yields) hcols p hpc
+  obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
+  split at hx
+  on_goal 1 => obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
+  all_goals
+    obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
+    obtain ⟨es, hes, hx⟩ := bind_ok.mp hx
+    obtain ⟨⟨first, last, v⟩, he, owner, counter, hfind, hval, hle, hfix⟩ :=
+      readsClasses_live hp hlen hscopes hes hcol hk hop hit hl
+    simp only at hval hle hfix
+    refine ⟨owner, counter, hfind, fun blk hblk => ?_⟩
+    have hne : es.isEmpty = false := by
+      cases es with
+      | nil => cases he
+      | cons => rfl
+    simp only [hne, Bool.false_eq_true, ↓reduceIte] at hx
+    obtain ⟨reads, hreads, hx⟩ := bind_ok.mp hx
+    simp only [pinSlots, fixedReadAt_keyedBy] at hreads
+    obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
+    have hy := forIn_each (by yields) hx (first, last, v) he
+    obtain ⟨⟨⟩, hlast, hy⟩ := bind_ok.mp hy
+    rw [require_ok, decide_eq_true_eq] at hlast
+    split at hy
+    rotate_left
+    · cases hy
+    rename_i rows hrows
+    obtain ⟨⟨⟩, hy, -⟩ := bind_ok.mp hy
+    obtain ⟨⟨⟩, hy, -⟩ := bind_ok.mp hy
+    simp only at hlast hy
+    obtain ⟨at0, hz, hbv⟩ := rowClasses_each hrows (by yields) hy hblk Nat.one_pos
+    obtain ⟨⟨⟩, hw, hz⟩ := bind_ok.mp hz
+    have hcr0 : ColumnRead t o n p (((env.cx.columns[p.index]?).map (·.ty)).getD (.int 0))
+        at0 v := by
+      refine ⟨fun w hpw j hj => ?_, fun hown j hj => ?_⟩
+      · have h2 := forIn_each (by yields) hw w (by simp [hpw])
+        obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp h2
+        have h3 := forIn_each (by yields) h2 j (List.mem_range.mpr hj)
+        obtain ⟨val, hval', h3⟩ := bind_ok.mp h3
+        split at hval'
+        · rename_i shape hpin
+          simp only [pure, Except.pure, Except.ok.injEq] at hval'
+          obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp h3
+          rw [require_ok, beq_iff_eq] at hreq
+          refine ⟨shape, hpin, ?_⟩
+          rw [hval', hreq]
+          simp [limbOf]
+        · cases hval'
+      · rw [hown] at hz
+        simp only [↓reduceIte] at hz
+        obtain ⟨⟨⟩, hz, -⟩ := bind_ok.mp hz
+        have h3 := forIn_each (by yields) hz j (List.mem_range.mpr hj)
+        obtain ⟨val, hval', h3⟩ := bind_ok.mp h3
+        split at hval'
+        · rename_i shape hpin
+          simp only [pure, Except.pure, Except.ok.injEq] at hval'
+          obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp h3
+          rw [require_ok, beq_iff_eq] at hreq
+          exact ⟨shape, hpin, by rw [hval', hreq]⟩
+        · cases hval'
+    have hcr := columnRead_congr
+      (row' := blk * h.block + (it.row + (env.body.rows[k]?).getD 0))
+      (fun c shape hpin hc => by
+        obtain ⟨f, hf, hF, hpin'⟩ := mapM_fixedRead hfs hreads (c := c) (by
+          rcases hc with ⟨w, hpw, j, hj, rfl⟩ | ⟨hown, j, hj, rfl⟩
+          · exact List.mem_append_left _ (List.mem_flatMap.mpr ⟨w, by simp [hpw],
+              List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩⟩)
+          · refine List.mem_append_right _ ?_
+            simp only [hown, ↓reduceIte]
+            exact List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)
+        rw [hpin] at hpin'
+        obtain rfl := Option.some.inj hpin'
+        have hv := hbv _ hF
+        simp only [FixedRead.of] at hv
+        exact hv.symm.trans (hfix hlast f hf blk hblk).symm) hcr0
+    rw [hty, hval] at hcr
+    exact hcr
+
+/-- Where `valuesClasses` accepts, a node reading a fixed column live in a frame by
+classes stands in the column's loop there, and the checks of `HotRead` on the column's
+one-hot bits hold on its row in every block for the value G's `column` gives. -/
+theorem valuesClasses_hot {env : Env} {t : Table} {o : Certificate.Offsets}
+    {h : Certificate.Height} {n : ℕ} {fs : List FixedColumn} (hfs : SeatPins t fs)
+    (hp : passClasses env.cx env.index env.table env.base env.body (fixedRows fs h n) cutBound =
+      .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (hscopes : ∀ k, k < env.table.nodes.length →
+      (env.scopes[k]?).getD none = scope env.table (env.base.nodes + k))
+    {cl : ClassLiveness}
+    (hv : valuesClasses env cl t o h n env.body (fixedRows fs h n) cutBound = .ok ())
+    {hot : Certificate.Hot} (hh : hot ∈ env.body.hots) {col : Graph.Column}
+    (hcol : env.cx.columns[hot.column]? = some col) {k : ℕ} (hk : k < env.table.nodes.length)
+    (hop : env.table.nodes[k].op = .column hot.column) {q : ℕ} {it : Iteration}
+    (hit : env.frames.at ((env.scopes[k]?).getD none) q = some it) (hl : cl.Live env k q) :
+    ∃ owner counter, it.inside.find? (·.1 == col.owner) = some (owner, counter) ∧
+      ∀ blk, blk < h.blocks → HotRead t o n hot
+        (blk * h.block + (it.row + (env.body.rows[k]?).getD 0)) (col.shape.read counter) := by
+  unfold valuesClasses at hv
+  simp only at hv
+  obtain ⟨⟨⟩, -, hv⟩ := bind_ok.mp hv
+  obtain ⟨⟨⟩, hv, -⟩ := bind_ok.mp hv
+  have hx := forIn_each (by yields) hv hot hh
+  obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
   obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
-  obtain ⟨rds, hrds, hx⟩ := bind_ok.mp hx
-  refine ⟨rds, hrds, fun row v hrv blk hblk => ?_⟩
+  obtain ⟨es, hes, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨first, last, v⟩, he, owner, counter, hfind, hval, hle, hfix⟩ :=
+    readsClasses_live hp hlen hscopes hes hcol hk hop hit hl
+  simp only at hval hle hfix
+  refine ⟨owner, counter, hfind, fun blk hblk => ?_⟩
+  have hne : es.isEmpty = false := by
+    cases es with
+    | nil => cases he
+    | cons => rfl
+  simp only [hne, Bool.false_eq_true, ↓reduceIte] at hx
+  obtain ⟨reads, hreads, hx⟩ := bind_ok.mp hx
+  simp only [pinSlots, fixedReadAt_keyedBy] at hreads
   obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
-  have hy := forIn_each (by yields) hx (row, v) hrv
+  have hy := forIn_each (by yields) hx (first, last, v) he
+  obtain ⟨⟨⟩, hlast, hy⟩ := bind_ok.mp hy
+  rw [require_ok, decide_eq_true_eq] at hlast
+  split at hy
+  rotate_left
+  · cases hy
+  rename_i rows hrows
   obtain ⟨⟨⟩, hy, -⟩ := bind_ok.mp hy
   obtain ⟨⟨⟩, hy, -⟩ := bind_ok.mp hy
-  have hz := forIn_each (by yields) hy (blk * h.block + row)
-    (List.mem_map.mpr ⟨blk, List.mem_range.mpr hblk, rfl⟩)
-  obtain ⟨on, hon, hz⟩ := bind_ok.mp hz
-  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hz
-  rw [require_ok] at hreq
-  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hreq
-  obtain ⟨⟨hall, hle⟩, hsum⟩ := hreq
-  obtain ⟨hlen, hget⟩ := mapM_ok_getElem hon
-  refine ⟨on, by simpa using hlen, fun k hk => ?_, by simpa using hall, hle, hsum⟩
-  have hk' :
-      k < (List.range (List.map (fun x => x.1 + x.2 * 2 ^ 128) hot.values).length).length := by
-    rw [hlen] at hk
-    exact hk
-  have := hget k hk' hk
-  simp only [List.getElem_range] at this
-  split at this
-  · rename_i shape hpin
-    simp only [pure, Except.pure, Except.ok.injEq] at this
-    exact ⟨shape, hpin, this⟩
-  · cases this
+  simp only at hlast hy
+  obtain ⟨at0, hz, hbv⟩ := rowClasses_each hrows (by yields) hy hblk Nat.one_pos
+  have hhr0 : HotRead t o n hot at0 v := by
+    obtain ⟨on, hon, hz⟩ := bind_ok.mp hz
+    obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hz
+    rw [require_ok] at hreq
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hreq
+    obtain ⟨⟨hall, hle'⟩, hsum⟩ := hreq
+    obtain ⟨hlen', hget⟩ := mapM_ok_getElem hon
+    refine ⟨on, by simpa using hlen', fun j hj => ?_, by simpa using hall, hle', hsum⟩
+    have hj' :
+        j < (List.range (List.map (fun x => x.1 + x.2 * 2 ^ 128) hot.values).length).length := by
+      rw [hlen'] at hj
+      exact hj
+    have := hget j hj' hj
+    simp only [List.getElem_range] at this
+    split at this
+    · rename_i shape hpin
+      simp only [pure, Except.pure, Except.ok.injEq] at this
+      exact ⟨shape, hpin, this⟩
+    · cases this
+  have hhr := hotRead_congr
+    (row' := blk * h.block + (it.row + (env.body.rows[k]?).getD 0))
+    (fun j shape hj hpin => by
+      obtain ⟨f, hf, hF, hpin'⟩ := mapM_fixedRead hfs hreads
+        (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)
+      rw [hpin] at hpin'
+      obtain rfl := Option.some.inj hpin'
+      have hv := hbv _ hF
+      simp only [FixedRead.of] at hv
+      exact hv.symm.trans (hfix hlast f hf blk hblk).symm) hhr0
+  rw [hval] at hhr
+  exact hhr
 
 /-- A shape reads one of its values, or zero. -/
 theorem read_mem (shape : Graph.Shape) (row : ℕ) :
@@ -490,19 +692,17 @@ namespace Held
 
 variable {H : Held}
 
-/-- A fixed column's placement, on a live read's row in the held block: its faces hold each value
-of the column's type whose bits are the value read. -/
+/-- Where a row of the held block passes the checks of `ColumnRead`
+for a fixed column's placement, the placement's faces hold there
+each value of the column's type whose bits are the value checked. -/
 theorem column_placed (hf : H.Facts)
     {p : Certificate.Place} (hp : p ∈ H.env.body.columns) {col : Graph.Column}
     (hcol : H.env.cx.columns[p.index]? = some col) {row : ℕ} {val : Graph.Value}
-    (hread : ∀ rds, reads H.env H.lv.live H.env.body p.index = .ok rds →
-      (row, val.number) ∈ rds)
+    (hcr : ColumnRead H.t H.o H.n p col.ty (H.blk * H.h.block + row) val.number)
     (hR : H.blk * H.h.block + row < 2 ^ H.nv) (hs : val.scalar = col.ty) (hfit : Fits val) :
     Hold (H.view (H.blk * H.h.block + row)) (placed H.o p col.ty false) val := by
-  obtain ⟨rds, hrds, hall⟩ := values_column hf.valuesOk hp
-  have hcr := hall row val.number (hread rds hrds) H.blk hf.inside
-  obtain ⟨hcount, hviews⟩ := values_record hf.valuesOk hp
-  simp only [hcol, Option.map_some, Option.getD_some] at hcr hcount
+  obtain ⟨hcount, hviews⟩ := valuesClasses_record hf.valuesOk hp
+  simp only [hcol, Option.map_some, Option.getD_some] at hcount
   obtain ⟨hw, hb⟩ := hcr
   have hpin : ∀ {c : ℕ} {shape : FixedShape}, H.t.pin c = some shape →
       H.t.virtualTrace H.P c (H.blk * H.h.block + row) =
@@ -537,8 +737,8 @@ theorem column_placed (hf : H.Facts)
         omega
       · simp [limbOf, h2]
 
-/-- A one-hot read `values` makes, on a row of the trace: the bits there each 0 or 1, at most one
-set, the set bit's value, or zero where none is, the value read. -/
+/-- One-hot read `valuesClasses` makes, on a row of the trace: the bits there each 0
+or 1, at most one set, the set bit's value, or zero where none is, the value read. -/
 theorem hot_on (hf : H.Facts) {hot : Certificate.Hot} {R v : ℕ} (hR : R < 2 ^ H.nv)
     (hhr : HotRead H.t H.o H.n hot R v) : HotOn (H.view R) H.o hot v := by
   obtain ⟨on, hlen, hpins, hle, hone, hsum⟩ := hhr
@@ -585,13 +785,12 @@ theorem hot_on (hf : H.Facts) {hot : Certificate.Hot} {R v : ℕ} (hR : R < 2 ^ 
     rw [hcell j (by omega), h1, coef_one] at this
     exact one_ne_zero this
 
-/-- A fixed column's one-hot bits, on a live read's row in the held block: the sums over them
-hold each value of type `ty` whose bits are the value read. -/
+/-- Where a row of the held block passes the checks of `HotRead` for a fixed column's one-hot bits,
+the sums over the bits hold there each value of type `ty` whose bits are the value checked. -/
 theorem column_hots (hf : H.Facts)
     {hot : Certificate.Hot} (hh : hot ∈ H.env.body.hots) {row : ℕ} {ty : Graph.Scalar}
     {val : Graph.Value} (hs : val.scalar = ty)
-    (hread : ∀ rds, reads H.env H.lv.live H.env.body hot.column = .ok rds →
-      (row, val.number) ∈ rds)
+    (hhr : HotRead H.t H.o H.n hot (H.blk * H.h.block + row) val.number)
     (hR : H.blk * H.h.block + row < 2 ^ H.nv)
     {values : List ℕ} (hvs : values = hot.values.map fun x => x.1 + x.2 * 2 ^ 128)
     {cells : List Poly}
@@ -603,9 +802,8 @@ theorem column_hots (hf : H.Facts)
         if needBits then (List.range (scalarBits ty)).map
           (fun j => Poly.sum (((values.zip cells).filter (·.1.testBit j)).map gb)) else []⟩
       val := by
-  obtain ⟨hlimbs, rds, hrds, hall⟩ := values_hot hf.valuesOk hh
-  obtain ⟨h01, hone, hset, hnone⟩ :=
-    hot_on hf hR (hall row val.number (hread rds hrds) H.blk hf.inside)
+  have hlimbs := valuesClasses_limbs hf.valuesOk hh
+  obtain ⟨h01, hone, hset, hnone⟩ := hot_on hf hR hhr
   have hvlen : values.length = hot.values.length := by rw [hvs]; simp
   have hclen : cells.length = values.length := by rw [hcs]; simp
   have hcj : ∀ j (hj : j < cells.length), cells[j] = column H.o (hot.first + j) false := by
@@ -662,25 +860,21 @@ theorem column_hold (hf : H.Facts)
     {k : ℕ} (hk : k < H.env.table.nodes.length) {c : ℕ}
     (hop : H.env.table.nodes[k].op = .column c) {q : ℕ} {it : Iteration}
     (hit : H.env.frames.at ((H.env.scopes[k]?).getD none) q = some it)
-    (hl : isLive H.lv.live k q = true) {col : Graph.Column}
+    (hl : H.cl.Live H.env k q) {col : Graph.Column}
     (hcol : H.env.cx.columns[c]? = some col) (hty : col.ty = H.env.table.nodes[k].ty)
     {owner counter : ℕ} (hfind : it.inside.find? (·.1 == col.owner) = some (owner, counter))
     {val : Graph.Value} (hs : val.scalar = col.ty) (hn : val.number = col.shape.read counter)
     (hfit : Fits val) :
     Hold (H.view (H.row k q)) (H.faces.getD k default) val := by
-  have hlist := list_of_at hit
   have hR := row_lt hf hl
   have hrow : H.row k q = H.blk * H.h.block + (it.row + (H.env.body.rows[k]?).getD 0) := by
-    simp only [row, Env.frameRow, hit, Option.map_some, Option.getD_some, Env.row]
-  have hread : ∀ c' rds, c' = c → reads H.env H.lv.live H.env.body c' = .ok rds →
-      (it.row + (H.env.body.rows[k]?).getD 0, val.number) ∈ rds := by
-    intro c' rds hc' hr
-    subst hc'
-    obtain ⟨owner', counter', hfind', hmem⟩ := reads_live hr hcol hk hop hlist hl
+    simp only [row, Env.frameRow, hit, Option.map_some, Option.getD_some, Env.row,
+      Env.rows_getElem?]
+  have hval : ∀ {owner' counter'}, it.inside.find? (·.1 == col.owner) = some (owner', counter') →
+      col.shape.read counter' = val.number := by
+    intro owner' counter' hfind'
     rw [hfind, Option.some.injEq, Prod.mk.injEq] at hfind'
-    obtain ⟨-, rfl⟩ := hfind'
-    rw [hn]
-    exact hmem
+    rw [← hfind'.2, hn]
   rw [hrow] at hR ⊢
   rw [faces_column hf.pass hk hop, view_through]
   unfold columnFaces
@@ -691,16 +885,21 @@ theorem column_hold (hf : H.Facts)
     intro p hfix
     have hp := List.mem_of_find?_eq_some hfix
     have hpc : p.index = c := by simpa using List.find?_some hfix
+    rw [← hpc] at hop hcol
+    obtain ⟨owner', counter', hfind', hcr⟩ := valuesClasses_column hf.pinsOk hf.classesOk
+      hf.loopsLen (fun _ hk => scopes hf hk) hf.valuesOk hp hcol hk hop hit hl
     rw [← hty]
-    exact column_placed hf hp (by rw [hpc]; exact hcol)
-      (fun rds hr => hread _ rds hpc hr) hR hs hfit
+    exact column_placed hf hp hcol (by rw [← hval hfind']; exact hcr H.blk hf.inside) hR hs hfit
   split
   · rename_i hot hhot
     have hh : hot ∈ H.env.body.hots := List.mem_of_find?_eq_some hhot
     have hc : hot.column = c := by simpa using List.find?_some hhot
     split
-    · exact column_hots hf hh (hs.trans hty) (fun rds hr => hread _ rds hc hr) hR rfl rfl
-        (fun _ _ => rfl) (fun _ _ => rfl) _ _
+    · rw [← hc] at hop hcol
+      obtain ⟨owner', counter', hfind', hhr⟩ := valuesClasses_hot hf.pinsOk hf.classesOk
+        hf.loopsLen (fun _ hk => scopes hf hk) hf.valuesOk hh hcol hk hop hit hl
+      exact column_hots hf hh (hs.trans hty) (by rw [← hval hfind']; exact hhr H.blk hf.inside)
+        hR rfl rfl (fun _ _ => rfl) (fun _ _ => rfl) _ _
     · rename_i hne
       cases hfix : H.env.body.columns.find? (·.index == c) with
       | none => simp [hfix] at hne
@@ -718,14 +917,14 @@ theorem computes_column (hf : H.Facts)
     (hnode : H.env.table.nodes[k]? = some node) {c : ℕ} (hop : node.op = .column c)
     {q : ℕ} {it : Iteration}
     (hit : H.env.frames.at ((H.env.scopes[k]?).getD none) q = some it) (r : Graph.Run)
-    (hl : isLive H.lv.live k q = true) :
+    (hl : H.cl.Live H.env k q) :
     ∃ v, Graph.compute (H.sim g pl tape).scope it.inside r (H.env.base.nodes + k) node =
         .value v ∧ v.scalar = node.ty ∧ Fits v ∧ H.good tape k q v := by
   have hk : k < H.env.table.nodes.length := (List.getElem?_eq_some_iff.mp hnode).1
   have hnk : H.env.table.nodes[k] = node := (List.getElem?_eq_some_iff.mp hnode).2
   have hop' : H.env.table.nodes[k].op = .column c := by rw [hnk]; exact hop
   have hgr : H.env.cx.graph = g := wf.graph
-  obtain ⟨_, -, -, -, hsteps⟩ := liveness_closed hf.liveOk
+  obtain ⟨_, -, -, -, hsteps⟩ := closed hf
   obtain ⟨rs, hrs, -⟩ := hsteps k q hl
   obtain ⟨col, hcol, owner, counter, hfind⟩ := stepReads_column hk hop' hit hrs
   obtain ⟨col', hcolg, hty⟩ := types_column hf.typesOk hf.tableAt hk hop'

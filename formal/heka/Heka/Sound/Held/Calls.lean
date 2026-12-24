@@ -38,6 +38,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- G's step of one call `c` of scope `sc`'s block, run in frame `q` at fuel `f`, as
 `Sim.CallStep` asks it of every call there. -/
 def Sim.CallOne (sim : Sim) (f : ℕ) (sc : Option ℕ) (q : ℕ) (it : Iteration)
@@ -249,6 +251,7 @@ theorem returnsInto_ok {env : Env} {owner : Option ℕ} {what : String} {i m : �
   simp only at h
   split at h
   · rename_i nd hnd
+    rw [Env.nodes_getElem?] at hnd
     obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
     obtain ⟨⟨⟩, h2, h⟩ := bind_ok.mp h
     simp only [pure, Except.pure, Except.ok.injEq] at h
@@ -265,14 +268,14 @@ theorem result_marked {H : Held} (hf : H.Facts) {ci : ℕ} {cl : Graph.Call}
     (hret : returnsInto H.env (cl.owner.map (· - H.env.base.loops)) what
       (H.env.base.calls + ci) m = .ok node) {q : ℕ} {it : Iteration}
     (hit : H.env.frames.at (cl.owner.map (· - H.env.base.loops)) q = some it)
-    (hlive : isLive H.lv.live (m - H.env.base.nodes) q = true) :
+    (hlive : H.cl.Live H.env (m - H.env.base.nodes) q) :
     Graph.marks H.env.cx.graph it.inside cl.selector = some true := by
-  obtain ⟨seeds, -, hlruns, -, -⟩ := liveness_closed hf.liveOk
+  obtain ⟨seeds, -, hlruns, -, -⟩ := Held.closed hf
   have hr := hlruns _ q hlive
   obtain ⟨hnode, hop, hsc⟩ := returnsInto_ok hret
   unfold Env.runs at hr
   rw [hsc, hit] at hr
-  simp only [hnode, Option.map_some, hop, Bool.and_eq_true] at hr
+  simp only [Env.runsAt, Env.nodes_getElem?, hnode, Option.map_some, hop, Bool.and_eq_true] at hr
   obtain ⟨-, hr⟩ := hr
   have hcx : H.env.cx.calls[H.env.base.calls + ci]? = some cl := by
     rw [hf.context, hf.baseOf]
@@ -293,11 +296,10 @@ theorem Held.call_reads {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed
     ∀ a ∈ cl.args, ∀ m, a = .node m → ∃ k p,
       H.env.target ⟨sc, q0, H.env.frameRow sc q0 +
         ((H.env.body.calls[ci]?).map (·.row)).getD 0, a⟩ = .ok (some (k, p)) ∧
-      k < n ∧ isLive H.lv.live k p = true ∧
-      (k, p, H.env.frameRow sc q0 + ((H.env.body.calls[ci]?).map (·.row)).getD 0) ∈
-        H.lv.reads.toList := by
+      k < n ∧ H.cl.Live H.env k p ∧ H.cl.Reads H.env k p
+        (H.env.frameRow sc q0 + ((H.env.body.calls[ci]?).map (·.row)).getD 0) := by
   have hgr : H.env.cx.graph = g := wf.graph
-  obtain ⟨seeds, hseeds, -, hseed, -⟩ := liveness_closed hf.liveOk
+  obtain ⟨seeds, hseeds, -, hseed, -⟩ := Held.closed hf
   obtain ⟨it', b, hit', hmkb, hreadC⟩ := seeds_call hseeds hci (by rw [hsc]; exact at_size hit)
   rw [hsc, hit, Option.some.injEq] at hit'
   subst hit'
@@ -376,7 +378,7 @@ theorem Held.callOne_of {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed
   have hsc : cl.owner.map (· - H.env.base.loops) = sc := by
     rw [hown]
     cases sc <;> simp
-  obtain ⟨seeds, hseeds, -, -, -⟩ := liveness_closed hf.liveOk
+  obtain ⟨seeds, hseeds, -, -, -⟩ := Held.closed hf
   obtain ⟨it', b, hit', hmk, -⟩ := seeds_call hseeds hci (by rw [hsc]; exact at_size hit)
   rw [hsc, hit, Option.some.injEq] at hit'
   subst hit'
@@ -511,15 +513,15 @@ theorem Held.callOne_of {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed
 /-- G's step of a call to a table function that answers by `args`, on a held seat whose callee's
 table runs at fuel `f`. -/
 theorem Held.Seat.callOne_args {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
-    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c = .ok ())
-    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c hs pub T q i)
+    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
+    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     {pl : Graph.Placed} (hpl : g.placed[H.env.index]? = some pl)
     (tape : List (Option Graph.Value)) {f : ℕ}
     {sc : Option ℕ} {q0 : ℕ} {it : Iteration} (hit : H.env.frames.at sc q0 = some it)
     {cl : Graph.Call} (hcl : cl ∈ (H.sim g pl tape).callsOf sc) {callee : Graph.Table}
     (hcallee : g.tables[cl.table]? = some callee) (hn : callee.native = none)
     (hp : callee.protocol = .args)
-    (hruns : ∀ qu iu (Hu : Held), Hu.Seat g π c hs pub T qu iu → Hu.env.index = cl.table →
+    (hruns : ∀ qu iu (Hu : Held), Hu.Seat g π c cutBound hs pub T qu iu → Hu.env.index = cl.table →
       Hu.env.index ≠ 0 → ∀ plu, g.placed[Hu.env.index]? = some plu → Hu.Runs g plu f) :
     (H.sim g pl tape).CallOne f sc q0 it cl := by
   have hf := hS.facts
@@ -535,7 +537,8 @@ theorem Held.Seat.callOne_args {g : Graph} {π : Program} {c : Certificate} {hs 
     rw [hown]
     cases sc <;> simp
   have hlen : hs.chiplets.length = π.chiplets.length := hsat.1.1.2.1
-  obtain ⟨hq, -, -, reqs, -, -, -, hreqs, -, -⟩ := wanted_placed hcheck hlen hS.hi hS.iters
+  obtain ⟨hq, -, -, reqs, -, -, -, hreqs, -, -⟩ :=
+    wanted_placed hcheck hlen hS.hi hS.classes
   have hreqs0 := hreqs
   rw [← hS.env, ← hS.body_eq, ← hS.offsets, ← hS.height] at hreqs
   obtain ⟨hrl, hreqi⟩ := mapM_ok_getElem hreqs
@@ -648,9 +651,10 @@ theorem Held.Seat.callOne_args {g : Graph} {π : Program} {c : Certificate} {hs 
     have hblk : H.blk < (seated g c q)[i].height.blocks := by rw [← hS.height]; exact hf.inside
     have hjqA : jq < ((framesC.map fun q => H.env.frameRow (cl.owner.map
         (· - H.env.base.loops)) q).map (· + record.row)).length := by simpa using hjq
-    obtain ⟨qu, iu, hiu, hqu, hq', framesU, opensU, takenSl, givenSl, G, hidxU, hiterU, hpoU,
-      htakenU, hglenU, hgivenU, hGlt, heqA, heqR⟩ :=
-      call_link hcheck hsat hS.hi hS.iters hreqs0 (ci := ci) (by rw [← hS.table_eq]; exact hci2)
+    obtain ⟨qu, iu, hiu, hqu, hq', lcsU, opensU, takenSl, givenSl, G, hidxU, hscU, hpoU, htakenU,
+      hglenU, hgivenU, hGlt, heqA, heqR⟩ :=
+      call_link hcheck hsat hS.hi hS.classes hreqs0 (ci := ci)
+        (by rw [← hS.table_eq]; exact hci2)
         (by rw [hrl]; simpa using hci2) (callee := callee) (by rw [hcl_eq]; exact hcallee) hn hp
         (by rw [hcl_eq]; exact hcin) (by rw [hcl_eq]; exact hrlen)
         (argSl := argSl) (resSl := resSl)
@@ -659,10 +663,7 @@ theorem Held.Seat.callOne_args {g : Graph} {π : Program} {c : Certificate} {hs 
         (by simp) hblk hjqA
     obtain ⟨Hu, hSu, hblkU⟩ := Held.seat_exists hcheck hsat hiu hGlt
     have hfU := hSu.facts
-    have hframesU : Hu.env.frames = framesU := by
-      have := hSu.iters
-      rw [hiterU, Except.ok.injEq] at this
-      exact this.symm
+    have hclassesU : Hu.env.lcs = lcsU := hSu.classes.eq hscU
     have htabU : (seated g c qu)[iu].table = callee := by
       obtain ⟨htabg, -⟩ := seated_spec (List.getElem_mem hiu)
       rw [hidxU, hcl_eq, hcallee, Option.some.injEq] at htabg
@@ -685,14 +686,14 @@ theorem Held.Seat.callOne_args {g : Graph} {π : Program} {c : Certificate} {hs 
       have hin := hf.inside
       exact Nat.mul_pos (by omega) (by omega)
     have h0U : Hu.env.index ≠ 0 := by
-      obtain ⟨_, _, _, hidx0, hne0, -, -⟩ := callee_placed hcheck hS.hi hS.iters hreqs0
+      obtain ⟨_, _, _, hidx0, hne0, -, -⟩ := callee_placed hcheck hS.hi hS.classes hreqs0
         (by rw [← hS.table_eq]; exact hci2) (by rw [hrl]; simpa using hci2) htpos
         (by rw [hcl_eq]; exact hcallee) hn
       rw [hidxH, ← hcl_eq, ← hidx0]
       exact hne0
     have hpU : Hu.env.table.protocol = .args := by rw [htabH]; exact hp
-    have henvU : seatEnv (Context.of g) (seated g c qu)[iu] framesU = Hu.env := by
-      rw [← hframesU]
+    have henvU : seatEnv (Context.of g) (seated g c qu)[iu] lcsU = Hu.env := by
+      rw [← hclassesU]
       exact hSu.env.symm
     rw [henvU] at htakenU hgivenU heqA heqR
     rw [← hSu.body_eq, ← hSu.offsets] at htakenU hgivenU
@@ -802,6 +803,7 @@ theorem Held.Seat.callOne_args {g : Graph} {π : Program} {c : Certificate} {hs 
         | node u =>
           have hown := hgn u (hreseq.trans hcr)
           unfold ownSlots at hown
+          rw [Env.nodes_getElem?] at hown
           have hty := hty' u hcr
           rw [hgr] at hty
           rw [hresj, hcr]

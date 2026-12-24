@@ -38,14 +38,17 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- Every call of a held seat's block calls a table of G. -/
 theorem Held.Seat.call_callee {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
-    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c = .ok ())
-    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c hs pub T q i)
+    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
+    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     {cl : Graph.Call} (hcl : cl ∈ H.env.table.calls) :
     ∃ callee, g.tables[cl.table]? = some callee := by
   have hlen : hs.chiplets.length = π.chiplets.length := hsat.1.1.2.1
-  obtain ⟨-, -, -, reqs, -, -, -, hreqs, -, -⟩ := wanted_placed hcheck hlen hS.hi hS.iters
+  obtain ⟨-, -, -, reqs, -, -, -, hreqs, -, -⟩ :=
+    wanted_placed hcheck hlen hS.hi hS.classes
   rw [← hS.env, ← hS.body_eq, ← hS.offsets, ← hS.height] at hreqs
   obtain ⟨hrl, hreqi⟩ := mapM_ok_getElem hreqs
   obtain ⟨ci, hci⟩ := List.mem_iff_getElem?.mp hcl
@@ -66,10 +69,11 @@ theorem Held.keyed_whole {H : Held} (hf : H.Facts) {k : ℕ} (hk : k < H.env.tab
     (hh : Hold (H.view R) (H.faces.getD k default) v) :
     wholeOf H.env.table.nodes[k].ty (sl.map (slotOn (H.t.virtualTrace H.P) R)) = face v := by
   unfold ownSlots at hsl
-  simp only [Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk] at hsl
+  simp only [Nat.add_sub_cancel_left, Env.nodes_getElem?, List.getElem?_eq_getElem hk] at hsl
   obtain ⟨-, cs, hkc, hsl'⟩ := argSlots_node hsl
   rw [Nat.add_sub_cancel_left] at hkc
   obtain ⟨pf, hfo, hcs⟩ := keyColumns_face hk hcol hkc
+  rw [faceOf_eq] at hfo
   have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
   have hpidx : pf.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
   rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo, Held.view_through] at hh
@@ -87,7 +91,7 @@ theorem arg_worded {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     {ty : Graph.Scalar} (harith : arithmetic ty = true) (htyped : typedAs H.env ty a = true)
     {row : ℕ}
     (hread : ∀ m, a = .node m → ∃ k p, H.env.target ⟨sc, q, row, a⟩ = .ok (some (k, p)) ∧
-      k < n ∧ isLive H.lv.live k p = true ∧ (k, p, row) ∈ H.lv.reads.toList) :
+      k < n ∧ H.cl.Live H.env k p ∧ H.cl.Reads H.env k p row) :
     ∃ v, Graph.argOf g.consts pl r ty a = some v ∧ Fits v ∧
       ∀ w, argWord H.env H.faces a = .ok w →
         eval (H.view (H.blk * H.h.block + row)) w = face v ∧ Proper w.terms := by
@@ -97,7 +101,7 @@ theorem arg_worded {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   | node m =>
     obtain ⟨k, p, ht, hkn, hlive, hrec⟩ := hread m rfl
     obtain ⟨v, hv, hvs, hfit, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-      hf.copiesOk hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
+      (Held.copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
       (Held.agrees_reads ha) (rd := ⟨sc, q, row, .node m⟩) rfl rfl ht hkn hlive hrec
     obtain ⟨mm, hmm, hkm, hlo, hhi, -, -⟩ := target_spec ht
     simp only [Graph.Arg.node.injEq] at hmm
@@ -105,8 +109,8 @@ theorem arg_worded {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     have hk : k < H.env.table.nodes.length := by omega
     have hbk : H.env.base.nodes + k = m := by omega
     have hnty : H.env.table.nodes[k].ty = ty := by
-      simp only [typedAs, ← hkm, List.getElem?_eq_getElem hk, Option.any_some,
-        beq_iff_eq] at htyped
+      simp only [typedAs, ← hkm, Env.nodes_getElem?, List.getElem?_eq_getElem hk,
+        Option.any_some, beq_iff_eq] at htyped
       exact htyped
     have hvty : v.scalar = ty := by
       rw [hvs, ← hnty]
@@ -169,10 +173,11 @@ theorem Held.port_whole {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed
     exact hsl
   have hslk' := hslk
   unfold ownSlots at hslk'
-  simp only [Nat.add_sub_cancel_left, List.getElem?_eq_getElem hkr] at hslk'
+  simp only [Nat.add_sub_cancel_left, Env.nodes_getElem?, List.getElem?_eq_getElem hkr] at hslk'
   obtain ⟨-, cs, hkc, -⟩ := argSlots_node hslk'
   rw [Nat.add_sub_cancel_left] at hkc
   obtain ⟨pf, hfo, -⟩ := keyColumns_face hkr hcol hkc
+  rw [faceOf_eq] at hfo
   have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
   have hpidx : pf.index = H.env.base.nodes + (cl.results.1 + ℓ - H.env.base.nodes) := by
     simpa using List.find?_some hfo
@@ -196,16 +201,11 @@ theorem Held.port_whole {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed
     rw [hf.context, hf.baseOf]
     have := context_calls (g := H.env.cx.graph) hf.tableAt hci2
     rw [this, (List.getElem?_eq_some_iff.mp hci).2]
-  have hitsz : H.env.frames.its.size = H.env.table.loops.length :=
-    (iterations_frames wf.iters wf.loopsLen).1
-  obtain ⟨hownR, -, -, -, -⟩ := ordered_call hf.orderedOk hci
   have hon : ∀ s cc, rt.gate = .bit s → Check.control H.env H.o s = .ok cc →
       eval (H.view (H.blk * H.h.block + (it.row + record.row))) cc ≠ 0 := by
     intro s cc hs' hc'
     rw [(gate_on hf hrt (by rw [hkind]; decide) hs' (fun rows hrows =>
-      needed_port hkind hdt hcx hrec (fun l ho => by
-        obtain ⟨h1, h2⟩ := hownR l ho
-        omega) hit (by rw [hgr]; exact hmk) hrows) hc').1]
+      needed_port hkind hdt hcx hrec hit (by rw [hgr]; exact hmk) hrows) hc').1]
     exact one_ne_zero
   have hnodep : H.env.table.nodes[pf.index - H.env.base.nodes]? = some node := by
     rw [hpidx, Nat.add_sub_cancel_left]
@@ -223,15 +223,15 @@ theorem Held.port_whole {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed
 /-- G's step of a call to a table function that answers by `:pair`, on a held seat whose callee's
 table runs at fuel `f`. -/
 theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
-    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c = .ok ())
-    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c hs pub T q i)
+    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
+    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     {pl : Graph.Placed} (hpl : g.placed[H.env.index]? = some pl)
     (tape : List (Option Graph.Value)) {f : ℕ}
     {sc : Option ℕ} {q0 : ℕ} {it : Iteration} (hit : H.env.frames.at sc q0 = some it)
     {cl : Graph.Call} (hcl : cl ∈ (H.sim g pl tape).callsOf sc) {callee : Graph.Table}
     (hcallee : g.tables[cl.table]? = some callee) (hn : callee.native = none)
     (hp : callee.protocol = .pair)
-    (hruns : ∀ qu iu (Hu : Held), Hu.Seat g π c hs pub T qu iu → Hu.env.index = cl.table →
+    (hruns : ∀ qu iu (Hu : Held), Hu.Seat g π c cutBound hs pub T qu iu → Hu.env.index = cl.table →
       Hu.env.index ≠ 0 → ∀ plu, g.placed[Hu.env.index]? = some plu → Hu.Runs g plu f) :
     (H.sim g pl tape).CallOne f sc q0 it cl := by
   have hf := hS.facts
@@ -247,7 +247,8 @@ theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs 
     rw [hown]
     cases sc <;> simp
   have hlen : hs.chiplets.length = π.chiplets.length := hsat.1.1.2.1
-  obtain ⟨hq, -, -, reqs, -, -, -, hreqs, -, -⟩ := wanted_placed hcheck hlen hS.hi hS.iters
+  obtain ⟨hq, -, -, reqs, -, -, -, hreqs, -, -⟩ :=
+    wanted_placed hcheck hlen hS.hi hS.classes
   have hreqs0 := hreqs
   rw [← hS.env, ← hS.body_eq, ← hS.offsets, ← hS.height] at hreqs
   obtain ⟨hrl, hreqi⟩ := mapM_ok_getElem hreqs
@@ -353,17 +354,15 @@ theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs 
       exact Nat.mul_pos (by omega) (by omega)
     rw [List.isEmpty_eq_false_iff.mpr (List.ne_nil_of_length_pos hrowsPos)] at hes
     simp only [Bool.false_eq_true, ↓reduceIte, List.get_eq_getElem] at hes
-    obtain ⟨qu, iu, hiu, hqu, hq', framesU, opensU, m₀, rest, slotsL, l, LL, exit, closing, G,
-      hidxU, htabU, hiterU, hpoU, hopsU, hl, hLL, hexit, hclose, hslU, hGlt, hkeq, hkeq'⟩ :=
-      pair_link hcheck hsat hS.hi hS.iters hreqs0 hcr hcallee hp
+    obtain ⟨qu, iu, hiu, hqu, hq', lcsU, opensU, m₀, rest, slotsL, l, LL, exit, closing,
+      G, hidxU, htabU, hscU, hpoU, hopsU, hl, hLL, hexit, hclose, hslU, hGlt, hkeq,
+      hkeq'⟩ :=
+      pair_link hcheck hsat hS.hi hS.classes hreqs0 hcr hcallee hp
         (L := framesC.map fun q => H.env.frameRow (cl.owner.map (· - H.env.base.loops)) q)
         (a := record.row) (by rw [← hS.height]; exact hes) hblk hLlen
     obtain ⟨Hu, hSu, hblkU⟩ := Held.seat_exists hcheck hsat hiu hGlt
     have hfU := hSu.facts
-    have hframesU : Hu.env.frames = framesU := by
-      have := hSu.iters
-      rw [hiterU, Except.ok.injEq] at this
-      exact this.symm
+    have hclassesU : Hu.env.lcs = lcsU := hSu.classes.eq hscU
     have hidxH : Hu.env.index = cl.table := by rw [hSu.index_eq, hidxU]
     have htabH : Hu.env.table = callee := by rw [hSu.table_eq, htabU]
     have hbaseH : Hu.env.base = base g cl.table := by rw [hSu.base_eq, hidxU]
@@ -382,17 +381,16 @@ theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs 
       have hin := hf.inside
       exact Nat.mul_pos (by omega) (by omega)
     have h0U : Hu.env.index ≠ 0 := by
-      obtain ⟨_, _, _, hidx0, hne0, -, -⟩ := callee_placed hcheck hS.hi hS.iters hreqs0
+      obtain ⟨_, _, _, hidx0, hne0, -, -⟩ := callee_placed hcheck hS.hi hS.classes hreqs0
         (by rw [← hS.table_eq]; exact hci2) hcr htpos (by rw [hcl_eq]; exact hcallee) hn
       rw [hidxH, ← hcl_eq, ← hidx0]
       exact hne0
     have hpU : Hu.env.table.protocol = .pair := by rw [htabH]; exact hp
-    have henvU : seatEnv (Context.of g) (seated g c qu)[iu] framesU = Hu.env := by
-      rw [← hframesU]
+    have henvU : seatEnv (Context.of g) (seated g c qu)[iu] lcsU = Hu.env := by
+      rw [← hclassesU]
       exact hSu.env.symm
-    rw [henvU] at hpoU hl hLL hclose hslU
+    rw [henvU] at hpoU hl hLL hclose hslU hexit
     rw [← hSu.body_eq, ← hSu.offsets] at hslU
-    rw [← hframesU] at hexit
     have hplu : g.placed[Hu.env.index]? = some ⟨g.tables[cl.table], (base g cl.table).nodes,
         (base g cl.table).loops⟩ := by
       rw [hidxH]
@@ -445,7 +443,7 @@ theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs 
         (by simp [hes])
       simp only [hes, List.getElem_cons_zero, Nat.add_zero] at hw
       intro x hx
-      have := request_rows_lt hcheck hsat hS.hi hS.iters hreqs0 hw hS.hq x hx
+      have := request_rows_lt hcheck hsat hS.hi hS.classes hreqs0 hw hS.hq x hx
       rwa [← hS.vars] at this
     have hRcall : H.blk * H.h.block + (H.env.frameRow sc q0 + record.row) < 2 ^ H.nv := by
       have hj2 : 2 * jq < ((framesC.map fun q =>
@@ -559,6 +557,7 @@ theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs 
         rw [hresj]
         have := hslUk j hjo (by omega)
         unfold ownSlots at this
+        rw [Env.nodes_getElem?] at this
         cases hnd : Hu.env.table.nodes[opensU[j] - Hu.env.base.nodes]? with
         | none =>
           rw [hnd] at this
@@ -586,8 +585,8 @@ theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs 
 holds the call's arguments on its first row and Keccak-f[1600] of them on its last, which are the
 results G's run gives the call. -/
 theorem Held.Seat.callOne_native {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
-    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c = .ok ())
-    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c hs pub T q i)
+    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
+    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     {pl : Graph.Placed} (hpl : g.placed[H.env.index]? = some pl)
     (tape : List (Option Graph.Value)) {f : ℕ}
     {sc : Option ℕ} {q0 : ℕ} {it : Iteration} (hit : H.env.frames.at sc q0 = some it)
@@ -608,7 +607,8 @@ theorem Held.Seat.callOne_native {g : Graph} {π : Program} {c : Certificate} {h
     rw [hown]
     cases sc <;> simp
   have hlen : hs.chiplets.length = π.chiplets.length := hsat.1.1.2.1
-  obtain ⟨hq, -, -, reqs, -, -, -, hreqs, -, -⟩ := wanted_placed hcheck hlen hS.hi hS.iters
+  obtain ⟨hq, -, -, reqs, -, -, -, hreqs, -, -⟩ :=
+    wanted_placed hcheck hlen hS.hi hS.classes
   have hreqs0 := hreqs
   rw [← hS.env, ← hS.body_eq, ← hS.offsets, ← hS.height] at hreqs
   obtain ⟨hrl, hreqi⟩ := mapM_ok_getElem hreqs
@@ -684,7 +684,7 @@ theorem Held.Seat.callOne_native {g : Graph} {π : Program} {c : Certificate} {h
     rw [List.isEmpty_eq_false_iff.mpr (List.ne_nil_of_length_pos hrowsPos)] at hes
     simp only [Bool.false_eq_true, ↓reduceIte, List.get_eq_getElem] at hes
     obtain ⟨hq', jn, hjn, blocks, k, hsame, ⟨pubn, hhold⟩, hk, hfit, hkeq, hkeq'⟩ :=
-      native_link hcheck hsat hS.hi hS.iters hreqs0 hcr
+      native_link hcheck hsat hS.hi hS.classes hreqs0 hcr
         (L := framesC.map fun q => H.env.frameRow (cl.owner.map (· - H.env.base.loops)) q)
         (a := record.row) (by rw [← hS.height]; exact hes) hblk hLlen
     rw [← hS.table, ← hS.trace, ← hS.height] at hkeq hkeq'
@@ -705,7 +705,7 @@ theorem Held.Seat.callOne_native {g : Graph} {π : Program} {c : Certificate} {h
         (by simp [hes])
       simp only [hes, List.getElem_cons_zero, Nat.add_zero] at hw
       intro x hx
-      have := request_rows_lt hcheck hsat hS.hi hS.iters hreqs0 hw hS.hq x hx
+      have := request_rows_lt hcheck hsat hS.hi hS.classes hreqs0 hw hS.hq x hx
       rwa [← hS.vars] at this
     have hRcall : H.blk * H.h.block + (H.env.frameRow sc q0 + record.row) < 2 ^ H.nv := by
       have hj2 : 2 * jq < ((framesC.map fun q =>
@@ -843,11 +843,11 @@ theorem Held.Seat.callOne_native {g : Graph} {π : Program} {c : Certificate} {h
 that answers by `args`, and one that answers by `:pair`. It holds where each callee that is a table
 function runs at the call's fuel. -/
 theorem Held.Seat.callStep {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
-    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c = .ok ())
-    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c hs pub T q i)
+    {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
+    (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     {pl : Graph.Placed} (hpl : g.placed[H.env.index]? = some pl)
     (tape : List (Option Graph.Value)) {f : ℕ}
-    (hruns : ∀ cl ∈ H.env.table.calls, ∀ qu iu (Hu : Held), Hu.Seat g π c hs pub T qu iu →
+    (hruns : ∀ cl ∈ H.env.table.calls, ∀ qu iu (Hu : Held), Hu.Seat g π c cutBound hs pub T qu iu →
       Hu.env.index = cl.table → Hu.env.index ≠ 0 → ∀ plu, g.placed[Hu.env.index]? = some plu →
       Hu.Runs g plu f)
     {sc : Option ℕ} {q0 : ℕ} {it : Iteration} (hit : H.env.frames.at sc q0 = some it) :

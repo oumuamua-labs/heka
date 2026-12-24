@@ -19,10 +19,10 @@ node before the point where G's block runs the effect (`ordered_effect`), and th
 agrees on each. `types` reads an assertion's operand as one bit and a publish's operands as nodes
 (`types_effect`).
 
-An assertion that runs is held by a group of roots (`demanded_assert`), gated on that row
-(`needed_effect`). `:assert` roots force the bit. `:assert=` roots hold the operands of the `=`
-folded into the assertion equal on that `=`'s own row, where `good` makes the `=` true. Either way
-the bit is one, as G's run requires.
+An assertion that runs is held by a group of roots (`demandedClasses_assert`),
+gated on that row (`needed_effect`). `:assert` roots force the bit. `:assert=` roots
+hold the operands of the `=` folded into the assertion equal on that `=`'s own row,
+where `good` makes the `=` true. Either way the bit is one, as G's run requires.
 -/
 
 @[expose] public section
@@ -30,6 +30,8 @@ the bit is one, as G's run requires.
 namespace Heka.Sound
 
 open Statement Hekate Heka.Check
+
+variable {cutBound : ℕ}
 
 /-- `Env.seeds` accepted: G's `marks` decides the effect's
 selector in each frame of its scope, and where it marks the frame
@@ -212,36 +214,76 @@ theorem types_effect {g : Graph} (h : types g = .ok ()) {i : ℕ} {t : Graph.Tab
     | node m => exact ⟨m, rfl⟩
     | const c => simp at this
 
-/-- `demanded` accepted: an assertion its selector marks in a frame
-of its scope is held by a group of `:assert` or `:assert=` roots. -/
-theorem demanded_assert {env : Env} {lv : Liveness} {entries : Array (Option Lowered)}
-    (h : demanded env lv entries = .ok ()) {i : ℕ} {e : Graph.Effect}
-    (he : env.table.effects[i]? = some e) (hk : e.kind = .assert) {q : ℕ}
-    (hq : q < env.frames.size (e.owner.map (· - env.base.loops))) {it : Iteration}
-    (hit : env.frames.at (e.owner.map (· - env.base.loops)) q = some it)
+/-- Where `demandedClasses` accepts, an assertion its selector marks in
+a frame of its scope is held by a group of `:assert` or `:assert=` roots. -/
+theorem demandedClasses_assert {env : Env} {fixed : List FixedRead}
+    (hcx : env.cx = Context.of env.cx.graph)
+    (hp : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (hord : ordered env.index env.table env.base = .ok ()) {cl : ClassLiveness}
+    {entries : Array (Option Lowered)} (h : demandedClasses env cl entries = .ok ()) {i : ℕ}
+    {e : Graph.Effect} (he : env.table.effects[i]? = some e) (hk : e.kind = .assert) {q : ℕ}
+    {it : Iteration} (hit : env.frames.at (e.owner.map (· - env.base.loops)) q = some it)
     (hmk : Graph.marks env.cx.graph it.inside e.selector = some true) :
     ∃ r ∈ env.body.roots, r.demand = .effect (env.base.effects + i) ∧
       (r.kind = .assert ∨ r.kind = .assertEq) := by
-  unfold demanded at h
+  have hsize := (passClasses_at hp hlen).1
+  rw [at_eq] at hit
+  cases hy : (passList env.lcs env.table.loops.length (e.owner.map (· - env.base.loops)))[q]?
+    with
+  | none => rw [hy] at hit; cases hit
+  | some y =>
+  rw [hy, Option.map_some, Option.some.injEq] at hit
+  subst hit
+  obtain ⟨D, hD, hmkD⟩ : ∃ D ∈ frameBoxes env.lcs (e.owner.map (· - env.base.loops)),
+      Graph.marks env.cx.graph (passInside env.lcs (pointAt D (D.map fun _ => 0))
+        env.table.loops.length (e.owner.map (· - env.base.loops))) e.selector = some true := by
+    cases hown : e.owner.map (· - env.base.loops) with
+    | none =>
+      rw [hown] at hy hmk
+      simp only [passList] at hy
+      have hy0 : y = [] := by
+        rcases q with _ | q
+        · simpa using hy.symm
+        · simp at hy
+      subst hy0
+      exact ⟨[], by simp [frameBoxes], hmk⟩
+    | some l =>
+      rw [hown] at hy hmk
+      have hl : l < env.lcs.size := by
+        by_contra hge
+        rw [passList_past (by omega)] at hy
+        simp at hy
+      obtain ⟨C, hC, hm, hyC⟩ :=
+        ((passList_spec hp hlen l hl).1 y).mp (List.mem_of_getElem? hy)
+      obtain ⟨o, ho, hol⟩ := Option.map_eq_some_iff.mp hown
+      have hbound := ((ordered_effect hord he).1 o ho).1
+      have hrows : e.selector ∈ marksOn env.cx env.table env.base l :=
+        effect_marksOn env.cx (List.mem_of_getElem? he) (by rw [ho]; congr 1; omega)
+      refine ⟨C.box, box_frame hl hC hm, ?_⟩
+      rw [marks_stable hcx hp hlen hl hrows hC hm (first_mem (classes_cut hp hlen hl C hC)) hyC]
+      exact hmk
+  unfold demandedClasses at h
   simp only at h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, heffs, -⟩ := bind_ok.mp h
-  have hy := forIn_each (by yields) heffs (e, i) (List.mem_zipIdx_iff_getElem?.mpr he)
-  simp only [hk, ↓reduceIte] at hy
-  obtain ⟨runs, hruns, hy⟩ := bind_ok.mp hy
-  obtain ⟨it', b, hit', hmk', hin⟩ := runsOn_spec hruns hq
-  rw [hit, Option.some.injEq] at hit'
-  subst hit'
-  rw [hmk, Option.some.injEq] at hmk'
-  subst hmk'
-  have hne : runs.isEmpty = false :=
-    List.isEmpty_eq_false_iff.mpr (List.ne_nil_of_mem (hin rfl))
-  simp only [hne, Bool.not_false, ↓reduceIte] at hy
-  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
+  have hy' := forIn_each (by yields) heffs (e, i) (List.mem_zipIdx_iff_getElem?.mpr he)
+  simp only [hk, ↓reduceIte] at hy'
+  obtain ⟨marked, hmarked, hy'⟩ := bind_ok.mp hy'
+  have hDm : D ∈ marked := by
+    unfold Env.markedBoxes at hmarked
+    obtain ⟨o, hfo, ho⟩ := filterMapM_ok hmarked D hD
+    rw [hmkD] at hfo
+    simp only [↓reduceIte, pure, Except.pure, Except.ok.injEq] at hfo
+    exact ho D hfo.symm
+  have hne : marked.isEmpty = false := List.isEmpty_eq_false_iff.mpr (List.ne_nil_of_mem hDm)
+  simp only [hne, Bool.not_false, ↓reduceIte] at hy'
+  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy'
   rw [require_ok] at hreq
-  simp only [Bool.or_eq_true, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hreq
+  simp only [rootsSet_any, Bool.or_eq_true, List.any_eq_true, Bool.and_eq_true,
+    beq_iff_eq] at hreq
   rcases hreq with ⟨r, hr, hk', hd⟩ | ⟨r, hr, hk', hd⟩
   · exact ⟨r, hr, hd, .inl hk'⟩
   · exact ⟨r, hr, hd, .inr hk'⟩
@@ -275,7 +317,7 @@ theorem assertEq_template {env : Env} {o : Certificate.Offsets} {faces : Array F
       asserted env m = true ∧ argWord env faces x = .ok wx ∧ argWord env faces y = .ok wy ∧
       wants = [ws] ∧ gatedBy env o r.gate [wx + wy] = .ok ws := by
   unfold groupTemplates at h
-  simp only [hk, hd] at h
+  simp only [hk, hd, Env.nodes_getElem?] at h
   split at h
   · rename_i m hm
     split at h
@@ -289,40 +331,6 @@ theorem assertEq_template {env : Env} {o : Certificate.Offsets} {faces : Array F
       exact ⟨m, x, y, wx, wy, ws, hm, hxy, hreq, hwx, hwy, h.symm, hws⟩
     · cases h
   · cases h
-
-/-- `ordered` accepted: an effect runs in a loop of its table, and reads nodes of
-its table evaluated before G's block runs it, by its position and its block's end. -/
-theorem ordered_effect {index : ℕ} {table : Graph.Table} {base : Base}
-    (h : ordered index table base = .ok ()) {k : ℕ} {e : Graph.Effect}
-    (he : table.effects[k]? = some e) :
-    (∀ l, e.owner = some l → base.loops ≤ l ∧ l < base.loops + table.loops.length) ∧
-    ∀ m, Graph.Arg.node m ∈ e.args → base.nodes ≤ m ∧ m < e.after ∧
-      (e.owner = none → m < base.nodes + table.nodes.length) ∧
-      ∀ l L, e.owner = some l → table.loops[l - base.loops]? = some L →
-        m < L.nodes.1 + L.nodes.2 := by
-  unfold ordered at h
-  simp only at h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp h
-  have hx := forIn_each (by yields) h2 (e, k) (List.mem_zipIdx_iff_getElem?.mpr he)
-  obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
-  obtain ⟨⟨⟩, h3, -⟩ := bind_ok.mp hx
-  rw [require_ok] at h1 h3
-  refine ⟨fun l hl => ?_, fun m hm => ?_⟩
-  · simpa [hl] using h1
-  · rw [List.all_eq_true] at h3
-    have hmm := h3 _ hm
-    cases ho : e.owner with
-    | none =>
-      simp only [ho, Bool.and_eq_true, decide_eq_true_eq, lt_min_iff] at hmm
-      exact ⟨hmm.1, hmm.2.1, fun _ => hmm.2.2, fun l L hl => by cases hl⟩
-    | some l =>
-      simp only [ho, Bool.and_eq_true, decide_eq_true_eq, lt_min_iff] at hmm
-      refine ⟨hmm.1, hmm.2.1, fun h => (by cases h), fun l' L hl hL => ?_⟩
-      cases hl
-      have := hmm.2.2
-      rw [hL] at this
-      simpa using this
 
 /-- An assertion's group is needed on the row its node
 is read on, in each frame its selector marks. -/
@@ -377,55 +385,43 @@ theorem needed_effect {env : Env} {r : Certificate.Roots}
   have hrow : env.frameRow (e.owner.map (· - env.base.loops)) q = it.row := by
     simp only [Env.frameRow, hit, Option.map_some, Option.getD_some]
   rw [hrow]
-  have kept : ∀ (p : Iteration → Except Refusal (Option Iteration)) (frames runs : List Iteration),
-      p it = .ok (some it) → it ∈ frames → frames.filterMapM p = .ok runs → it ∈ runs :=
-    fun p frames runs hp hmem hf => by
-      obtain ⟨o, ho, hin⟩ := filterMapM_ok hf it hmem
-      rw [hp, Except.ok.injEq] at ho
-      exact hin it ho.symm
-  have within : ∀ frames : List Iteration,
-      (match e.owner with
-        | none => (pure [Iteration.top] : Except Refusal (List Iteration))
-        | some l =>
-          if (decide (env.base.loops ≤ l) && decide (l - env.base.loops < env.frames.its.size)) =
-              true then pure (env.frames.list (some (l - env.base.loops)))
-          else throw (Refusal.record env.index
-            (toString "loop " ++ toString l ++ toString " is not one of its loops"))) =
-        .ok frames → it ∈ frames := by
-    intro frames hfr
-    cases ho : e.owner with
-    | none =>
-      rw [ho] at hfr hit
-      simp only [pure, Except.pure, Except.ok.injEq] at hfr
-      subst hfr
-      obtain ⟨-, rfl⟩ := at_top hit
-      exact List.mem_singleton_self _
-    | some l =>
-      rw [ho] at hfr hit
-      simp only at hfr
-      split at hfr
-      · simp only [pure, Except.pure, Except.ok.injEq] at hfr
-        subst hfr
-        exact List.mem_of_getElem? (list_of_at hit)
-      · cases hfr
-  unfold needed at hn
-  rcases hkind with hk | hk <;> simp only [hk, hd, hcx, hhead] at hn <;>
-    rcases hsplit with ⟨hs, ho, rfl⟩ | ⟨l, hs, ho, rfl⟩ | ⟨l, hs, ho, hreach⟩
-  all_goals first
-    | (have hc : e.owner.isNone = true := by simp [ho]
-       simp only [hs, hc, ↓reduceIte] at hn)
-    | (have hc : (e.owner == some (env.base.loops + l)) = true := by simp [ho]
-       simp only [hs, hc, ↓reduceIte] at hn)
-    | (have hc : (e.owner == some (env.base.loops + l)) = false := by simp [ho]
-       simp only [hs, hc, Bool.false_eq_true, ↓reduceIte, hreach] at hn)
-  all_goals
-    obtain ⟨ready, hrdy, hn⟩ := bind_ok.mp hn
-    obtain ⟨frames, hfr, hn⟩ := bind_ok.mp hn
-    obtain ⟨runs, hru, hn⟩ := bind_ok.mp hn
-    simp only [pure, Except.pure, Except.ok.injEq] at hrdy hn
-    subst hn hrdy
-    exact List.mem_map.mpr ⟨it, kept _ frames runs (by simp [hmk, pure, Except.pure])
-      (within frames hfr) hru, rfl⟩
+  obtain ⟨scope, at_, hin, hall⟩ := needed_mem hn
+  have hat : scope = e.owner.map (· - env.base.loops) ∧ at_ it = .ok (some rd) := by
+    unfold neededIn at hin
+    rcases hkind with hk | hk <;> simp only [hk, hd, hcx, hhead] at hin <;>
+      rcases hsplit with ⟨hs, ho, rfl⟩ | ⟨l, hs, ho, rfl⟩ | ⟨l, hs, ho, hreach⟩
+    all_goals first
+      | (have hc : e.owner.isNone = true := by simp [ho]
+         simp only [hs, hc, ↓reduceIte] at hin)
+      | (have hc : (e.owner == some (env.base.loops + l)) = true := by simp [ho]
+         simp only [hs, hc, ↓reduceIte] at hin)
+      | (have hc : (e.owner == some (env.base.loops + l)) = false := by simp [ho]
+         simp only [hs, hc, Bool.false_eq_true, ↓reduceIte, hreach] at hin)
+    all_goals
+      obtain ⟨ready, hrdy, hin⟩ := bind_ok.mp hin
+      obtain ⟨sc, hsc, hin⟩ := bind_ok.mp hin
+      simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hrdy hin
+      obtain ⟨rfl, rfl⟩ := hin
+      subst hrdy
+      refine ⟨?_, by simp [hmk, Env.row]⟩
+      cases ho' : e.owner with
+      | none =>
+        rw [ho'] at hsc
+        simp only [pure, Except.pure, Except.ok.injEq] at hsc
+        subst hsc
+        rfl
+      | some l' =>
+        rw [ho'] at hsc
+        simp only at hsc
+        split at hsc
+        · simp only [pure, Except.pure, Except.ok.injEq] at hsc
+          subst hsc
+          rfl
+        · cases hsc
+  obtain ⟨rfl, hat⟩ := hat
+  obtain ⟨o, ho, hmem⟩ := hall it (List.mem_of_getElem? (list_of_at hit))
+  rw [hat, Except.ok.injEq] at ho
+  exact hmem rd ho.symm
 
 /-- A constant `types` reads as a bit and no static integer: G's
 run reads it as a bit whose number is the constant's coordinates. -/
@@ -478,8 +474,8 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       Graph.marks g it.inside e.selector = some true →
       ∀ vs : List Graph.Value, List.Forall₂ (fun a v => ∃ m rd p, a = .node m ∧
           H.env.ready sc (m - H.env.base.nodes) = some rd ∧
-          isLive H.lv.live (m - H.env.base.nodes) p = true ∧
-          (m - H.env.base.nodes, p, H.env.frameRow sc q + rd) ∈ H.lv.reads.toList ∧
+          H.cl.Live H.env (m - H.env.base.nodes) p ∧
+          H.cl.Reads H.env (m - H.env.base.nodes) p (H.env.frameRow sc q + rd) ∧
           H.good tape (m - H.env.base.nodes) p v ∧
           Hold (H.view (H.blk * H.h.block + (H.env.frameRow sc q + rd)))
             (H.faces.getD (m - H.env.base.nodes) default) v ∧
@@ -500,7 +496,7 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hsc : e.owner.map (· - H.env.base.loops) = sc := by
     rw [hown]
     cases sc <;> simp
-  obtain ⟨seeds, hseeds, -, hseed, -⟩ := liveness_closed hf.liveOk
+  obtain ⟨seeds, hseeds, -, hseed, -⟩ := closed hf
   obtain ⟨it', b, hit', hmk, hreads⟩ := seeds_effect hseeds hi (by rw [hsc]; exact at_size hit)
   rw [hsc, hit, Option.some.injEq] at hit'
   subst hit'
@@ -526,7 +522,7 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hread : ∀ m, Graph.Arg.node m ∈ e.args → b = true → ∃ rd k p v,
       H.env.ready sc (m - H.env.base.nodes) = some rd ∧ k = m - H.env.base.nodes ∧
       H.env.base.nodes ≤ m ∧ k < H.env.table.nodes.length ∧
-      isLive H.lv.live k p = true ∧ (k, p, H.env.frameRow sc q + rd) ∈ H.lv.reads.toList ∧
+      H.cl.Live H.env k p ∧ H.cl.Reads H.env k p (H.env.frameRow sc q + rd) ∧
       r.value pl m = some v ∧ v.scalar = (H.sim g pl tape).ty k ∧ H.good tape k p v ∧
       Hold (H.view (H.blk * H.h.block + (H.env.frameRow sc q + rd))) (H.faces.getD k default)
         v := by
@@ -542,7 +538,7 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     have hv2 : r.value pl (H.env.base.nodes + k) = some v := hv
     have hbm : H.env.base.nodes + k = m := by omega
     obtain ⟨v', hv', -, -, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-      hf.copiesOk hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside (agrees_reads ha)
+      (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside (agrees_reads ha)
       rfl rfl ht' hkn hlive hrec
     rw [hv2, Option.some.injEq] at hv'
     subst hv'
@@ -574,8 +570,8 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       obtain ⟨vs, hvs⟩ := mapM_of_forall hall
       have hrel : List.Forall₂ (fun a v => ∃ m rd p, a = .node m ∧
           H.env.ready sc (m - H.env.base.nodes) = some rd ∧
-          isLive H.lv.live (m - H.env.base.nodes) p = true ∧
-          (m - H.env.base.nodes, p, H.env.frameRow sc q + rd) ∈ H.lv.reads.toList ∧
+          H.cl.Live H.env (m - H.env.base.nodes) p ∧
+          H.cl.Reads H.env (m - H.env.base.nodes) p (H.env.frameRow sc q + rd) ∧
           H.good tape (m - H.env.base.nodes) p v ∧
           Hold (H.view (H.blk * H.h.block + (H.env.frameRow sc q + rd)))
             (H.faces.getD (m - H.env.base.nodes) default) v ∧
@@ -597,8 +593,8 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       have hmk' : Graph.marks H.env.cx.graph it.inside e.selector = some true := by
         rw [hgr]
         exact hmk
-      obtain ⟨grp, hgrp, hgd, hgk⟩ := demanded_assert hdem hi hk
-        (by rw [hsc]; exact at_size hit) (by rw [hsc]; exact hit) hmk'
+      obtain ⟨grp, hgrp, hgd, hgk⟩ := demandedClasses_assert hf.context hf.classesOk
+        hf.loopsLen hf.orderedOk hdem hi hk (by rw [hsc]; exact hit) hmk'
       obtain ⟨wants, htpl, w, hw, -, hwv⟩ := hgroups grp hgrp fun m hke _ => by
         rcases hgk with h | h <;> rw [h] at hke <;> cases hke
       have hcx : H.env.cx.effects[H.env.base.effects + i]? = some e := by
@@ -633,7 +629,7 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
         obtain ⟨bv, rfl⟩ := scalar_word hty
         refine ⟨bv, by simp [Graph.argValue, Graph.operand, hv], ?_⟩
         have hRlt : H.blk * H.h.block + (H.env.frameRow sc q + rd) < 2 ^ H.nv := by
-          have := inBlock_read hf.blockOk hrec
+          have := inBlockClasses_read hf.blockOk hrec
           have hmul := Nat.mul_le_mul_right H.h.block (show H.blk + 1 ≤ H.h.blocks from hf.inside)
           rw [Nat.add_mul, Nat.one_mul] at hmul
           have := hf.fit
@@ -712,13 +708,13 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
             have hnone : ∀ p' ∈ H.env.body.faces, p'.index - H.env.base.nodes ≠ k := by
               intro p' hp' hpk
               unfold asserted at hasserted
-              simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at hasserted
+              simp only [Env.faceAt_eq, Bool.and_eq_true, Option.isNone_iff_eq_none] at hasserted
               have hidx : p'.index = m := by
                 have := (hf.range p' hp').1
                 omega
               have := List.find?_eq_none.mp hasserted.2 p' hp'
               simp [hidx] at this
-            have hrowk := (copies_read hf.copiesOk hrec).2 hnone
+            have hrowk := (copied hf hrec).2 hnone
             simp only [Held.row]
             rw [← hrowk]
           rw [hRrow] at heq
@@ -753,9 +749,10 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
             intro s c' hs' _
             exfalso
             obtain ⟨-, -, -, rows, -, -, hrows, -⟩ :=
-              gated_group hf.gatedOk hgrp (by rw [hgk]; decide) hs'
-            unfold needed at hrows
-            simp [hgk, hgd, hcx, hargs1, throw, throwThe, MonadExceptOf.throw] at hrows
+              hf.gatedOk.groups _ hgrp (by rw [hgk]; decide) _ hs'
+            unfold needed neededIn at hrows
+            simp [hgk, hgd, hcx, hargs1, throw, throwThe, MonadExceptOf.throw, bind,
+              Except.bind] at hrows
           obtain ⟨e1, p1⟩ := eval_one (v := H.view 0)
           obtain ⟨ec, pc⟩ := const_eval (H.view 0) hlt
           obtain ⟨ea, pa⟩ := add_eval (H.view 0) p1 pc

@@ -295,6 +295,7 @@ theorem gather_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces} 
       · rename_i c hop
         split at h
         · rename_i hot hhot
+          rw [Env.nodes_getElem?] at hop
           obtain ⟨h01, hone, hset, hnone⟩ := hcells i c hot (by rw [hargs]; rfl) hop hhot
           obtain ⟨picked, hpicked, h⟩ := bind_ok.mp h
           obtain ⟨hlen, hpick⟩ := mapM_ok_getElem hpicked
@@ -422,7 +423,7 @@ theorem nodeFaces_gather {env : Env} {o : Certificate.Offsets} {cap : ℕ} {pre 
       face = (ownFaces env o (env.base.nodes + k) node.ty).getD out ∧
       entry = some ⟨[], [], out⟩ := by
   unfold nodeFaces at h
-  simp only [hop] at h
+  simp only [hop, Env.faceAt_eq] at h
   obtain ⟨_, -, h⟩ := bind_ok.mp h
   obtain ⟨out, hout, h⟩ := bind_ok.mp h
   simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
@@ -488,7 +489,7 @@ theorem computes_gather (hf : H.Facts)
     {q : ℕ} {it : Iteration}
     (hit : H.env.frames.at ((H.env.scopes[k]?).getD none) q = some it) {r : Graph.Run}
     (ha : (H.sim g pl tape).Agrees r ((H.env.scopes[k]?).getD none) q k)
-    (ht : (H.sim g pl tape).Typed r) (hl : isLive H.lv.live k q = true) :
+    (ht : (H.sim g pl tape).Typed r) (hl : H.cl.Live H.env k q) :
     ∃ v, Graph.compute (H.sim g pl tape).scope it.inside r (H.env.base.nodes + k) node =
         .value v ∧ v.scalar = node.ty ∧ Fits v ∧ H.good tape k q v := by
   have hk : k < H.env.table.nodes.length := (List.getElem?_eq_some_iff.mp hnode).1
@@ -497,8 +498,8 @@ theorem computes_gather (hf : H.Facts)
   have hgr : H.env.cx.graph = g := wf.graph
   have hc : H.env.cx.consts = g.consts.toArray := by rw [consts_of hf, hgr]
   have hord := ordered_args hf.orderedOk hk
-  have hargs := args_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk hf.copiesOk hf.rootsOk
-    hf.liveOk hf.inc hf.range hf.count hf.placedSome hf.inside hk (.inr (.inr (.inl hop')))
+  have hargs := args_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk (copied hf) hf.rootsOk
+    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside hk (.inr (.inr (.inl hop')))
     hord (agrees_reads ha) hl
   have hR := row_lt hf hl
   obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hf.pass
@@ -507,7 +508,7 @@ theorem computes_gather (hf : H.Facts)
   obtain ⟨i, items, hai⟩ := gather_args hout
   have hai' : node.args = .node i :: items := by rw [← hnk]; exact hai
   have hi := hord i (by rw [hai]; exact List.mem_cons_self)
-  obtain ⟨_, -, -, -, hreadsOf⟩ := liveness_closed hf.liveOk
+  obtain ⟨_, -, -, -, hreadsOf⟩ := closed hf
   obtain ⟨rs, hrs, hall⟩ := hreadsOf k q hl
   rw [stepReads_args hk (.inr (.inr (.inl hop'))) hit, Except.ok.injEq] at hrs
   subst hrs
@@ -547,15 +548,15 @@ theorem computes_gather (hf : H.Facts)
       simpa [Context.of] using hcolg
     have hh : hot ∈ H.env.body.hots := List.mem_of_find?_eq_some hhot
     have hhc : hot.column = c := by simpa using List.find?_some hhot
-    obtain ⟨-, rds, hrds, hallr⟩ := values_hot hf.valuesOk hh
-    rw [hhc] at hrds
-    obtain ⟨owner', counter', hfind', hmem'⟩ :=
-      reads_live hrds hcol hki hopi (list_of_at hiti) hli
+    obtain ⟨owner', counter', hfind', hhr⟩ := valuesClasses_hot hf.pinsOk hf.classesOk
+      hf.loopsLen
+      (fun _ hk => scopes hf hk) hf.valuesOk hh (by rw [hhc]; exact hcol) hki
+      (by rw [hhc]; exact hopi) hiti hli
     rw [hfind, Option.some.injEq, Prod.mk.injEq] at hfind'
     obtain ⟨-, rfl⟩ := hfind'
     have hrow : it.row + H.env.row k =
         iti.row + (H.env.body.rows[i - H.env.base.nodes]?).getD 0 := by
-      obtain ⟨-, hnone⟩ := copies_read hf.copiesOk hrec
+      obtain ⟨-, hnone⟩ := copied hf hrec
       have := hnone fun p hp hpk => by
         obtain ⟨nd, hnd, hcolp, -⟩ := facesHold_face hf.facesOk hp
         rw [hpk, List.getElem?_eq_getElem hki, Option.some.injEq] at hnd
@@ -566,7 +567,7 @@ theorem computes_gather (hf : H.Facts)
     have hrowk : H.row k q = H.blk * H.h.block + (it.row + H.env.row k) := by
       simp only [row, Env.frameRow, hit, Option.map_some, Option.getD_some]
     rw [hun, hrowk, hrow]
-    exact hot_on hf (by rw [← hrow, ← hrowk]; exact hR) (hallr _ _ hmem' H.blk hf.inside)
+    exact hot_on hf (by rw [← hrow, ← hrowk]; exact hR) (hhr H.blk hf.inside)
   have htypes := types_gather hf.typesOk hf.tableAt hk hop'
   rw [← hf.context, hnk] at htypes
   have htail : ∀ a ∈ node.args.tail, a ∈ H.env.table.nodes[k].args := fun a ha' => by
@@ -630,7 +631,7 @@ theorem computes_gather (hf : H.Facts)
       (by rw [hidx, Nat.add_sub_cancel_left]; exact hnode) _ hR
     have := defined_hold hgroups hdem hk (low := ⟨[], [], out⟩)
       (by rw [Array.getElem?_eq_getElem (by omega), hentry]) hwo pw hfind (hf.count p hp)
-      (runsNowhere_live hf.liveOk hl) hR (define_on hf hl) hfv ew
+      (runs_somewhere hf hk hl) hR (define_on hf hl) hfv ew
       ⟨val, by rw [hvs, hsc], hvf, by rw [hnk]; exact hvh⟩
     rwa [hnk] at this
 

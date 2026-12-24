@@ -4,19 +4,20 @@
 
 module
 
+public import Heka.Sound.Gated
 public import Heka.Sound.Held.States
 public import Heka.Sound.Link
 
 /-!
 # Every seat holds
 
-The steps are proved on a held seat, and the end theorems need one in every block C gives each
-table. On a program `check` accepts and traces Π satisfies, every seat holds in every block C gives
-it (`Held.seat_exists`). A seat is a table of G that C places in a table of Π (`Held.Seat`). It
-carries its environment on the frames `iterations` gives it, the trace and height of its table of
-Π, C's offsets and height for it, and the facts its acceptance and the trace give it. Π's table
-holds the trace at its height (`table_holds`), and that height fits every block of the seat
-(`program_fit`).
+The steps are proved on a held seat, and the end theorems need one in every block C
+gives each table. On a program `check` accepts and traces Π satisfies, every seat holds
+in every block C gives it (`Held.seat_exists`). A seat is a table of G that C places in
+a table of Π (`Held.Seat`). It carries its environment on the pass classes `checkSeat`
+builds for it, the trace and height of its table of Π, C's offsets and height for it,
+and the facts its acceptance and the trace give it. Π's table holds the trace at its
+height (`table_holds`), and that height fits every block of the seat (`program_fit`).
 
 A held seat's run simulation is well formed (`Held.Seat.wf`). G places the table where `base`
 puts it (`placed_getElem?`). `types` makes a node a state or a call's result exactly where a loop
@@ -31,10 +32,12 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- `program` accepted: every height at which Π admits the table, its fixed shapes valid and its
 boundaries inside, holds every block of each seat. -/
 theorem program_fit {cx : Context} {c : Certificate} {declared p : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t = .ok runs) {s : Seated}
+    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t cutBound = .ok runs) {s : Seated}
     (hs : s ∈ seated cx.graph c p) {v : ℕ} (hv : v ≤ maxTableVars)
     (hvalid : FixedColumn.ValidAll t.fixed t.virtualLayout v)
     (hb : ∀ b ∈ t.boundaries, b.row < 2 ^ v) :
@@ -51,10 +54,10 @@ theorem program_fit {cx : Context} {c : Certificate} {declared p : ℕ} {t : Tab
     split at hx
     · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hx
     · rename_i hfind
+      by_contra hlt
       have := List.find?_eq_none.mp hfind v (List.mem_range.mpr (by omega))
-      simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, not_and] at this
-      have := this ⟨hvalid, fun b hb' => by simpa using hb b hb'⟩
-      omega
+      rw [Bool.and_eq_true, admits_iff, decide_eq_true_eq] at this
+      exact this ⟨by omega, hvalid, hb⟩
 
 /-- Traces Π satisfies hold each table of Π at its height, the main table under the public
 inputs and a chiplet under none, and Π admits each table at its height. -/
@@ -78,18 +81,17 @@ theorem table_holds {π : Program} {hs : Heights} {pub : List GF256} {T : ℕ �
     exact ⟨by simpa using hh, by simpa using ha,
       hsat.1.1.2.2 _ (by simp)⟩
 
-/-- `H` holds the seat `seated` lists `i`-th in table `q` of Π, on traces `T` that Π satisfies at
-heights `hs` under public inputs `pub`: the seat's environment on the frames `iterations` gives
-it, the table with its trace and height, the seat's offsets and height, its boundaries accepted
-under the program's count of public inputs, and the facts the checker's acceptance and the trace
-give it. -/
-structure Held.Seat (g : Graph) (π : Program) (c : Certificate) (hs : Heights)
+/-- `H` holds the seat `seated` lists `i`-th in table `q` of Π, on traces `T`
+that Π satisfies at heights `hs` under public inputs `pub`, with the seat's environment on
+the pass classes `checkSeat` builds for it under bound `cutBound`, the table with its trace
+and height, the seat's offsets and height, its boundaries accepted under the program's
+count of public inputs, and the facts the checker's acceptance and the trace give it. -/
+structure Held.Seat (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ) (hs : Heights)
     (pub : List GF256) (T : ℕ → ℕ → ℕ → GF256) (q i : ℕ) (H : Held) : Prop where
   hi : i < (seated g c q).length
   hq : q < (tableList π hs).length
-  env : H.env = seatEnv (Context.of g) (seated g c q)[i] H.env.frames
-  iters : iterations (Context.of g) (seated g c q)[i].index (seated g c q)[i].table
-    (base g (seated g c q)[i].index) (seated g c q)[i].body = .ok H.env.frames
+  env : H.env = seatEnv (Context.of g) (seated g c q)[i] H.env.lcs
+  classes : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] H.env.lcs
   table : H.t = (tableList π hs)[q].1.1
   trace : H.P = T q
   vars : H.nv = (tableList π hs)[q].1.2
@@ -97,18 +99,40 @@ structure Held.Seat (g : Graph) (π : Program) (c : Certificate) (hs : Heights)
   height : H.h = (seated g c q)[i].height
   recordsOk : records (Context.of g) (seated g c q)[i].index (seated g c q)[i].table
     (seated g c q)[i].body = .ok ()
-  paths : H.env.paths = .ok ()
+  paths : PathsTake H.env
   declared : ∃ next opens, pairOpened H.env = .ok opens ∧
-    boundaries H.env H.lv H.t H.o next π.numPublicInputs H.env.body opens = .ok ()
+    boundaries H.env H.cl H.t H.o next π.numPublicInputs H.env.body opens = .ok ()
   facts : H.Facts
+
+/-- Where `ordered` accepts, a loop runs nodes of its table and carries states among them. -/
+theorem ordered_loop_range {index : ℕ} {table : Graph.Table} {base : Base}
+    (h : ordered index table base = .ok ()) {e : ℕ} {L : Graph.Loop}
+    (hL : table.loops[e]? = some L) :
+    base.nodes ≤ L.nodes.1 ∧ L.nodes.1 + L.nodes.2 ≤ base.nodes + table.nodes.length ∧
+      ∀ st ∈ L.states, L.nodes.1 ≤ st.node ∧ st.node < L.nodes.1 + L.nodes.2 := by
+  unfold ordered at h
+  simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp h
+  have hx := forIn_each (by yields) hloop (L, e) (List.mem_zipIdx_iff_getElem?.mpr hL)
+  simp only at hx
+  obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp hx
+  rw [require_ok] at h1 h2
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
+  rw [List.all_eq_true] at h2
+  refine ⟨h1.1.2, h1.2, fun st hst => ?_⟩
+  simpa using h2 st hst
 
 /-- On a program `check` accepts and traces Π satisfies, every seat holds in every one of its
 blocks. -/
 theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
-    (hcheck : check g π c = .ok ()) {hs : Heights} {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256}
-    (hsat : Sat π hs pub T) {q i : ℕ} (hi : i < (seated g c q).length) {blk : ℕ}
-    (hblk : blk < (seated g c q)[i].height.blocks) :
-    ∃ H : Held, H.Seat g π c hs pub T q i ∧ H.blk = blk := by
+    (hcheck : check g π c cutBound = .ok ()) {hs : Heights} {pub : List GF256}
+    {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π hs pub T) {q i : ℕ} (hi : i < (seated g c q).length)
+    {blk : ℕ} (hblk : blk < (seated g c q)[i].height.blocks) :
+    ∃ H : Held, H.Seat g π c cutBound hs pub T q i ∧ H.blk = blk := by
   obtain ⟨-, htypes, -, -, taken, -, hhead, -, -⟩ := check_ok hcheck
   obtain ⟨hq0, runs, hrun⟩ := seated_program hcheck hi
   have hlen : hs.chiplets.length = π.chiplets.length := hsat.1.1.2.1
@@ -116,15 +140,16 @@ theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
     simp only [tableList, List.length_zipIdx, List.length_zip, List.length_cons, hlen]
     simpa using hq0
   obtain ⟨h1, h2, htl⟩ := tableList_getElem π hs hql
-  have hrun' : program (Context.of g) c π.numPublicInputs q (tableList π hs)[q].1.1 =
+  have hrun' : program (Context.of g) c π.numPublicInputs q (tableList π hs)[q].1.1 cutBound =
       .ok runs := by
     rw [htl]
     exact hrun
   obtain ⟨hlay, hshp, -⟩ := program_seats hrun'
   obtain ⟨_, _, _, hseats⟩ := program_tiles hrun'
   obtain ⟨calls, hc⟩ := hseats i hi
-  obtain ⟨-, -, -, hrec, hfits, -, -, -, n, frames, lv, opens, hnv, -, hord, hiter, hpaths, hlv,
-    hval, hcop, hinb, hgat, hpo, hbnd, -, hroots, hguarded⟩ := checkSeat_ok hc
+  obtain ⟨-, -, -, hrec, hfits, -, -, -, n, lcs, cl, opens, hnv, -, hadmits, hord, hlcs,
+    hpaths, hcl, hval, hcop, hinb, hgat, hpo, hbnd, -, hroots, hguarded⟩ := checkSeat_ok hc
+  have hloopsLen := records_loops hrec
   obtain ⟨hhold, hadm, hmax⟩ := table_holds hsat hql
   obtain ⟨faces, entries, hpass, -, hgroups, hdem, hfh⟩ := roots_hold hroots hhold.2.1
   obtain ⟨htabg, hseatg⟩ := seated_spec (List.getElem_mem hi)
@@ -138,12 +163,15 @@ theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
     rw [context_nodes htabg hk, List.getElem?_eq_getElem hk]
   have hbound : ∀ b ∈ (tableList π hs)[q].1.1.boundaries, b.row < 2 ^ (tableList π hs)[q].1.2 :=
     fun b hb => (List.forall_iff_forall_mem.mp hhold.2.2.1 b hb).2.1
-  refine ⟨⟨seatEnv (Context.of g) (seated g c q)[i] frames, lv, (tableList π hs)[q].1.1,
-    (seated g c q)[i].offsets, (seated g c q)[i].height, n, T q, (tableList π hs)[q].1.2,
+  refine ⟨⟨seatEnv (Context.of g) (seated g c q)[i] lcs, cl, (tableList π hs)[q].1.1,
+    (seated g c q)[i].offsets, (seated g c q)[i].height, n, cutBound, T q, (tableList π hs)[q].1.2,
     if q = 0 then pub else [], faces, entries,
     (seatEnd (Context.of g) c q (tableList π hs)[q].1.1 i).columns -
       (seated g c q)[i].offsets.columns, blk⟩,
-    ⟨hi, hql, rfl, hiter, rfl, rfl, rfl, rfl, rfl, hrec, hpaths, ⟨_, opens, hpo, hbnd⟩, ?_⟩, rfl⟩
+    ⟨hi, hql, rfl, ⟨_, n, by rw [htl]; exact List.getElem?_eq_getElem h1, hnv, hlcs,
+      hloopsLen⟩,
+      rfl, rfl, rfl, rfl, rfl, hrec, paths_frames rfl hlcs hloopsLen hpaths,
+      ⟨_, opens, hpo, hbnd⟩, ?_⟩, rfl⟩
   exact {
     trace := hhold
     expander := hadm.2.2.1
@@ -153,13 +181,18 @@ theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
     inside := hblk
     pass := hpass
     facesOk := hfh
+    pinsOk := ⟨fun _ hf => List.mem_of_mem_drop (List.mem_of_mem_take hf),
+      (admits_iff.mp hadmits).1.2⟩
     copiesOk := hcop
     valuesOk := hval
     rootsOk := hroots
-    liveOk := hlv
-    guardedOk := hguarded
+    liveOk := hcl
+    classesOk := hlcs
+    guardedOk := guarded_frames rfl hlcs hloopsLen hguarded
     blockOk := hinb
-    gatedOk := hgat
+    gatedOk := gated_frames (by exact ⟨fun _ hf => List.mem_of_mem_drop (List.mem_of_mem_take hf),
+        (admits_iff.mp hadmits).1.2⟩) rfl htabg hlcs hloopsLen hrec
+      (fun _ _ hL => (ordered_loop_range hord hL).1) hgat
     claimsOk := hfits
     inc := hinc
     range := hrange
@@ -186,7 +219,9 @@ theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
       rw [hh, Option.some.injEq] at hseatg
       simp only [Certificate.Seat.placed.injEq] at hseatg
       obtain ⟨-, -, rfl, -⟩ := hseatg
-      exact hb1 }
+      exact hb1
+    loopsLen := hloopsLen
+    envOf := rfl }
 
 /-- `Graph.placed`'s fold over tables: it pushes one placed table for each, at the node and loop
 counts of the tables before it. -/
@@ -291,119 +326,48 @@ theorem types_table {g : Graph} (h : types g = .ok ()) {i : ℕ} {t : Graph.Tabl
   rw [require_ok, Bool.and_eq_true, beq_iff_eq] at hlen
   exact hlen.2
 
-/-- `records` accepted: the seat's loop and call records are the table's loops and calls, in
-order. -/
-theorem records_index {cx : Context} {index : ℕ} {table : Graph.Table} {b : Certificate.Body}
-    (h : records cx index table b = .ok ()) :
-    b.loops.map (·.index) = List.range' (base cx.graph index).loops table.loops.length ∧
-      b.calls.map (·.index) = List.range' (base cx.graph index).calls table.calls.length := by
-  unfold records at h
-  simp only at h
-  obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, h3, -⟩ := bind_ok.mp h
-  rw [require_ok, beq_iff_eq] at h1 h3
-  exact ⟨h1, h3⟩
-
-/-- `ordered` accepted: a call runs in a loop of its table, returns into nodes of its table in
-its own loop, and reads nodes evaluated before its results and its block's end. -/
-theorem ordered_call {index : ℕ} {table : Graph.Table} {base : Base}
-    (h : ordered index table base = .ok ()) {k : ℕ} {c : Graph.Call}
-    (hc : table.calls[k]? = some c) :
-    (∀ l, c.owner = some l → base.loops ≤ l ∧ l < base.loops + table.loops.length) ∧
-    base.nodes ≤ c.results.1 ∧ c.results.1 + c.results.2 ≤ base.nodes + table.nodes.length ∧
-    (∀ m, Graph.Arg.node m ∈ c.args → base.nodes ≤ m ∧ m < c.results.1 ∧
-      (c.owner = none → m < base.nodes + table.nodes.length) ∧
-      ∀ l L, c.owner = some l → table.loops[l - base.loops]? = some L →
-        m < L.nodes.1 + L.nodes.2) ∧
-    ∀ n, c.results.1 ≤ n → n < c.results.1 + c.results.2 →
-      scope table n = c.owner.map (· - base.loops) := by
-  unfold ordered at h
-  simp only at h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, h3, -⟩ := bind_ok.mp h
-  have hx := forIn_each (by yields) h3 (c, k) (List.mem_zipIdx_iff_getElem?.mpr hc)
-  simp only at hx
-  obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
-  obtain ⟨⟨⟩, h2, hx⟩ := bind_ok.mp hx
-  obtain ⟨⟨⟩, h4, hx⟩ := bind_ok.mp hx
-  obtain ⟨⟨⟩, h5, -⟩ := bind_ok.mp hx
-  rw [require_ok] at h1 h2 h4 h5
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
-  rw [List.all_eq_true] at h4 h5
-  refine ⟨fun l hl => by simpa [hl] using h1, h2.1, h2.2, fun m hm => ?_, fun n h1n h2n => ?_⟩
-  · have hmm := h4 _ hm
-    cases ho : c.owner with
-    | none =>
-      simp only [ho, Bool.and_eq_true, decide_eq_true_eq, lt_min_iff] at hmm
-      exact ⟨hmm.1, hmm.2.1, fun _ => hmm.2.2, fun l L hl => by cases hl⟩
-    | some l =>
-      simp only [ho, Bool.and_eq_true, decide_eq_true_eq, lt_min_iff] at hmm
-      refine ⟨hmm.1, hmm.2.1, fun h => (by cases h), fun l' L hl hL => ?_⟩
-      cases hl
-      have := hmm.2.2
-      rw [hL] at this
-      simpa using this
-  · have hmem : n ∈ List.range' c.results.1 c.results.2 :=
-      List.mem_range'.mpr ⟨n - c.results.1, by omega, by omega⟩
-    simpa using h5 n hmem
-
-/-- `ordered` accepted: a loop runs nodes of its table and carries states among them. -/
-theorem ordered_loop_range {index : ℕ} {table : Graph.Table} {base : Base}
-    (h : ordered index table base = .ok ()) {e : ℕ} {L : Graph.Loop}
-    (hL : table.loops[e]? = some L) :
-    base.nodes ≤ L.nodes.1 ∧ L.nodes.1 + L.nodes.2 ≤ base.nodes + table.nodes.length ∧
-      ∀ st ∈ L.states, L.nodes.1 ≤ st.node ∧ st.node < L.nodes.1 + L.nodes.2 := by
-  unfold ordered at h
-  simp only at h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp h
-  have hx := forIn_each (by yields) hloop (L, e) (List.mem_zipIdx_iff_getElem?.mpr hL)
-  simp only at hx
-  obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
-  obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp hx
-  rw [require_ok] at h1 h2
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
-  rw [List.all_eq_true] at h2
-  refine ⟨h1.1.2, h1.2, fun st hst => ?_⟩
-  simpa using h2 st hst
-
 namespace Held.Seat
 
 variable {g : Graph} {π : Program} {c : Certificate} {hs : Heights} {pub : List GF256}
   {T : ℕ → ℕ → ℕ → GF256} {q i : ℕ} {H : Held}
 
-theorem cx_eq (hS : H.Seat g π c hs pub T q i) : H.env.cx = Context.of g := by
+theorem cx_eq (hS : H.Seat g π c cutBound hs pub T q i) : H.env.cx = Context.of g := by
   rw [hS.env]
   rfl
 
-theorem index_eq (hS : H.Seat g π c hs pub T q i) :
+theorem index_eq (hS : H.Seat g π c cutBound hs pub T q i) :
     H.env.index = ((seated g c q)[i]'hS.hi).index := by
   rw [hS.env]
   rfl
 
-theorem table_eq (hS : H.Seat g π c hs pub T q i) :
+theorem table_eq (hS : H.Seat g π c cutBound hs pub T q i) :
     H.env.table = ((seated g c q)[i]'hS.hi).table := by
   rw [hS.env]
   rfl
 
-theorem base_eq (hS : H.Seat g π c hs pub T q i) :
+theorem base_eq (hS : H.Seat g π c cutBound hs pub T q i) :
     H.env.base = base g ((seated g c q)[i]'hS.hi).index := by
   rw [hS.env]
   rfl
 
-theorem body_eq (hS : H.Seat g π c hs pub T q i) :
+theorem body_eq (hS : H.Seat g π c cutBound hs pub T q i) :
     H.env.body = ((seated g c q)[i]'hS.hi).body := by
   rw [hS.env]
   rfl
 
+/-- Loops the certificate of a held seat records carry
+the indices of the loops of its table in order. -/
+theorem loops_index (hS : H.Seat g π c cutBound hs pub T q i) :
+    H.env.body.loops.map (·.index) = List.range' H.env.base.loops H.env.table.loops.length := by
+  obtain ⟨hloops, -⟩ := records_index hS.recordsOk
+  rw [show (Context.of g).graph = g from rfl, ← hS.base_eq, ← hS.table_eq, ← hS.body_eq]
+    at hloops
+  exact hloops
+
 /-- The run simulation of a held seat's table is well formed: G's table placed where `base`
 puts it, its loops a forest, its calls, states and returned nodes in their scopes, its records
 the table's, its paths decided. -/
-theorem wf (hS : H.Seat g π c hs pub T q i) {pl : Graph.Placed}
+theorem wf (hS : H.Seat g π c cutBound hs pub T q i) {pl : Graph.Placed}
     (hpl : g.placed[H.env.index]? = some pl) (tape : List (Option Graph.Value)) :
     (H.sim g pl tape).WF := by
   have hf := hS.facts
@@ -412,15 +376,9 @@ theorem wf (hS : H.Seat g π c hs pub T q i) {pl : Graph.Placed}
   have htab := hS.table_eq
   have hbase := hS.base_eq
   have hbody := hS.body_eq
-  have hiter : iterations H.env.cx H.env.index H.env.table H.env.base H.env.body =
-      .ok H.env.frames := by
-    rw [hcx, hidx, htab, hbase, hbody]
-    exact hS.iters
-  obtain ⟨hloops, -⟩ := records_index hS.recordsOk
-  rw [show (Context.of g).graph = g from rfl, ← hbase, ← htab, ← hbody] at hloops
-  have hlen : H.env.body.loops.length = H.env.table.loops.length := by
-    have := congrArg List.length hloops
-    simpa using this
+  have hlen := hf.loopsLen
+  have hiter := iterations_eq hf.context hf.classesOk hlen
+  have hloops := hS.loops_index
   have htabg : g.tables[H.env.index]? = some H.env.table := by
     have := hf.tableAt
     rw [hcx] at this

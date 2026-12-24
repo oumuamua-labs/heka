@@ -9,14 +9,14 @@ public import Heka.Sound.Held
 /-!
 # Streams and inputs on a held seat
 
-An input and a stream take their values from outside the table's own nodes, and their steps need
-those values to be the ones the trace holds. G's run reads an input off the tape. It reads a
-stream either off the tape at its iteration's slot, or as the element its iteration's index names.
-The tape is one the trace holds (`TapeHeld`). C ties a stream of elements it commits to its
-element by the tie roots `demanded` requires, gated on at the stream's row (`control_tie`,
-`tied_hold`). The one exception is an element that is an input C commits nowhere, and there the
-stream's faces hold the input's value on the tape. These facts give a stream its step
-(`computes_stream`), and an input its tape slot's value (`computes_input`).
+An input and a stream take their values from outside the table's own nodes, and their steps
+need those values to be the ones the trace holds. G's run reads an input off the tape. It
+reads a stream either off the tape at its iteration's slot, or as the element its iteration's
+index names. The tape is one the trace holds (`TapeHeld`). C ties a stream of elements it
+commits to its element by the tie roots `demandedClasses` requires, gated on at the stream's
+row (`control_tie`, `tied_hold`). The one exception is an element that is an input C commits
+nowhere, and there the stream's faces hold the input's value on the tape. These facts give
+a stream its step (`computes_stream`), and an input its tape slot's value (`computes_input`).
 -/
 
 @[expose] public section
@@ -24,6 +24,8 @@ stream's faces hold the input's value on the tape. These facts give a stream its
 namespace Heka.Sound
 
 open Statement Hekate Heka.Check
+
+variable {cutBound : ℕ}
 
 variable {ast : ConstraintAst GF256}
 
@@ -61,22 +63,50 @@ theorem stepReads_stream {env : Env} {k p : ℕ} (hk : k < env.table.nodes.lengt
       exact .inr ⟨htp, a, ha, h.symm⟩
     · cases h
 
-/-- `demanded` accepted, for a committed stream of elements live in a frame where it runs: its
-element there is an input C commits nowhere, or a tie holds it. -/
-theorem demanded_stream {env : Env} {lv : Liveness} {entries : Array (Option Lowered)}
-    (h : demanded env lv entries = .ok ()) {s : ℕ} (hs : s < env.table.nodes.length)
+/-- Where `demandedClasses` accepts, for a committed stream of elements live by classes in
+a frame where it runs, its element there is an input C commits nowhere, or a tie holds it. -/
+theorem demandedClasses_stream {env : Env} {fixed : List FixedRead}
+    (hcx : env.cx = Context.of env.cx.graph)
+    (hp : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (henv : env = Env.of env.cx env.index env.table env.base env.body env.lcs)
+    {cl : ClassLiveness} {entries : Array (Option Lowered)}
+    (h : demandedClasses env cl entries = .ok ()) {s : ℕ} (hs : s < env.table.nodes.length)
     (hop : env.table.nodes[s].op = .stream)
     (hnt : env.table.tapes.find? (·.1 == env.base.nodes + s) = none)
     (hcom : (env.body.faces.find? (·.index == env.base.nodes + s)).isSome = true)
     {l : ℕ} (hsc : (env.scopes[s]?).getD none = some l) {q : ℕ} {it : Iteration}
     (hit : env.frames.at (some l) q = some it) (hrun : env.runs s q = true)
-    (hlive : isLive lv.live s q = true) :
+    (hlive : cl.Live env s q) :
     (∃ a slot, env.table.nodes[s].args[it.index]? = some (.node a) ∧
       (env.table.nodes[a - env.base.nodes]?).map (·.op) = some (.input slot) ∧
       env.body.faces.find? (·.index == a) = none) ∨
     env.body.roots.any (fun r => r.kind == .tie &&
       r.demand == .element (env.base.nodes + s) it.index) = true := by
-  unfold demanded at h
+  have hsize := (passClasses_at hp hlen).1
+  obtain ⟨c, D, y, hD, hy, hyD, hkc⟩ := hlive
+  rw [hsc] at hD hy
+  have hl : l < env.lcs.size := by
+    by_contra hge
+    simp [frameBoxes, Array.getElem?_eq_none_iff.mpr (show env.lcs.size ≤ l by omega)] at hD
+  have hsc' : scope env.table (env.base.nodes + s) = some l := by
+    have := scopes_of (cx := env.cx) (index := env.index) (b := env.body) (lcs := env.lcs)
+      (base := env.base) hs
+    rw [← henv] at this
+    rw [← this]
+    exact hsc
+  have hrun' := hrun
+  unfold Env.runs at hrun'
+  rw [hsc, hit] at hrun'
+  rw [at_eq, hy, Option.map_some, Option.some.injEq] at hit
+  subst hit
+  obtain ⟨C, hC, hm, rfl⟩ := frameBoxes_mem hl _ (List.mem_of_getElem? hD)
+  have hra := runsAt_class hcx hp hlen hs hsc' hl hC hm hyD
+    (first_mem (classes_cut hp hlen hl C hC))
+  rw [← henv] at hra
+  dsimp only at hrun'
+  rw [hra] at hrun'
+  unfold demandedClasses at h
   simp only at h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
@@ -102,27 +132,31 @@ theorem demanded_stream {env : Env} {lv : Liveness} {entries : Array (Option Low
     intro x hx' hxe
     have := List.find?_eq_none.mp hnt x hx'
     exact this hxe
-  simp only [hop, hany, hcom, hsc, Bool.not_false, Bool.and_true, ↓reduceIte] at hx
+  simp only [Env.faceAt_eq, hop, hany, hcom, hsc, Bool.not_false, Bool.and_true, ↓reduceIte] at hx
   obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
-  have hy := forIn_each (by yields) hx (it, q) (List.mem_zipIdx_iff_getElem?.mpr (list_of_at hit))
-  have hl' : ((lv.live[s]?).bind (·[q]?)).getD false = true := hlive
-  simp only [hrun, hl', Bool.true_and, ↓reduceIte] at hy
+  have hw := forIn_each (by yields) hx (C.box, c) (List.mem_zipIdx_iff_getElem?.mpr hD)
+  simp only [hrun', hkc, Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hw
+  obtain ⟨⟨⟩, hw, -⟩ := bind_ok.mp hw
+  have hy' := forIn_each (by yields) hw y hyD
+  simp only [env.args_at hs, List.getElem?_toArray] at hy'
   by_cases ht : env.body.roots.any (fun r => r.kind == .tie &&
-      r.demand == .element (env.base.nodes + s) it.index) = true
+      r.demand == .element (env.base.nodes + s)
+        (passFrame env.lcs env.table.loops.length (some l) y).index) = true
   · exact .inr ht
   · left
-    rcases ite_eq_iff.mp hy with ⟨-, hy⟩ | ⟨hal, -⟩
-    · obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
-      rw [require_ok] at hreq
+    rcases ite_eq_iff.mp hy' with ⟨-, hy'⟩ | ⟨hal, -⟩
+    · obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy'
+      rw [require_ok, rootsSet_any] at hreq
       exact absurd hreq ht
     · simp only [Bool.not_eq_true', Bool.not_eq_false] at hal
-      cases ha : env.table.nodes[s].args[it.index]? with
+      cases ha : env.table.nodes[s].args[(passFrame env.lcs env.table.loops.length
+          (some l) y).index]? with
       | none => simp [ha] at hal
       | some arg =>
         cases arg with
         | const c => simp [ha] at hal
         | node a =>
-          simp only [ha, Bool.and_eq_true] at hal
+          simp only [ha, Bool.and_eq_true, Env.nodes_getElem?] at hal
           obtain ⟨hinput, hfree⟩ := hal
           cases hn : env.table.nodes[a - env.base.nodes]? with
           | none => simp [hn] at hinput
@@ -147,7 +181,8 @@ theorem tie_template {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
         [(placed o p (((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0))
             false).wordOf + w] = .ok ws := by
   unfold groupTemplates at h
-  simp only [hk, hd] at h
+  simp only [hk, hd, Env.faceAt_eq, Env.nodes_getElem?, Env.args_getElem?, Option.bind_map,
+    Function.comp_def, List.getElem?_toArray] at h
   split at h
   · rename_i a ha
     cases hfind : List.find? (fun x => x.index == m) env.body.faces with
@@ -175,13 +210,20 @@ theorem needed_tie {env : Env} {r : Certificate.Roots} (hkind : r.kind = .tie) {
     {q : ℕ} {it : Iteration} (hit : env.frames.at (some l) q = some it) (hidx : it.index = k)
     (hrun : env.runs s q = true) :
     env.frameRow (some l) q + env.row s ∈ rows := by
-  unfold needed at hn
-  simp only [hkind, hd, Nat.add_sub_cancel_left, hsc, pure, Except.pure, Except.ok.injEq] at hn
-  subst hn
-  rw [List.mem_map]
-  refine ⟨(it, q), List.mem_filter.mpr ⟨List.mem_zipIdx_iff_getElem?.mpr (list_of_at hit), ?_⟩, ?_⟩
-  · simp [hidx, hrun]
-  · simp [Env.frameRow, hit, Env.row]
+  obtain ⟨scope, at_, hin, hall⟩ := needed_mem hn
+  have hin' : some l = scope ∧ (fun it =>
+      (pure (if it.index == k && env.runsAt s it then some (env.row s) else none) :
+        Except Refusal (Option ℕ))) = at_ := by
+    unfold neededIn at hin
+    simpa [hkind, hd, hsc, pure, Except.pure, Env.row] using hin
+  obtain ⟨rfl, rfl⟩ := hin'
+  unfold Env.runs at hrun
+  rw [hsc, hit] at hrun
+  obtain ⟨o, ho, hmem⟩ := hall it (List.mem_of_getElem? (list_of_at hit))
+  simp only [hidx, beq_self_eq_true, hrun, Bool.and_self, ↓reduceIte, pure, Except.pure,
+    Except.ok.injEq] at ho
+  have := hmem _ ho.symm
+  simpa [Env.frameRow, hit] using this
 
 /-- A committed stream on a row its tie roots' gate sets: its placement holds the value its
 element's word holds there, where the placement holds some value of the value's type there. -/
@@ -269,7 +311,7 @@ theorem control_tie (hf : H.Facts) {r : Certificate.Roots} (hr : r ∈ H.env.bod
     (hs : r.gate = .bit sel) (hc : Check.control H.env H.o sel = .ok c) :
     eval (H.view (H.row s q)) c = 1 := by
   obtain ⟨s', control, shape, rows, hfind, hpin, hrows, hall⟩ :=
-    gated_group hf.gatedOk hr (by rw [hkind]; decide) hs
+    hf.gatedOk.groups r hr (by rw [hkind]; decide) _ hs
   have hmem := needed_tie hkind hd hrows hsc hit hidx hrun
   have hne := (hall _ hmem).2 H.blk hf.inside
   obtain ⟨s'', col, hfind', rfl⟩ := control_column hc
@@ -305,12 +347,12 @@ each slot holds what its readers need:
   state's faces hold on its run's opening row, where the state is live. -/
 def TapeHeld (tape : List (Option Graph.Value)) : Prop :=
   (∀ k node q slot, H.env.table.nodes[k]? = some node → node.op = .input slot →
-    isLive H.lv.live k q = true → ∃ v, (tape[slot]?).join = some v ∧ v.scalar = node.ty ∧
+    H.cl.Live H.env k q → ∃ v, (tape[slot]?).join = some v ∧ v.scalar = node.ty ∧
       Fits v ∧ Hold (H.view (H.row k q)) (H.faces.getD k default) v) ∧
   (∀ s q it a slot v, (H.env.table.nodes[s]?).map (·.op) = some .stream →
     H.env.table.tapes.find? (·.1 == H.env.base.nodes + s) = none →
     H.env.frames.at ((H.env.scopes[s]?).getD none) q = some it →
-    isLive H.lv.live s q = true →
+    H.cl.Live H.env s q →
     (H.env.table.nodes[s]?).bind (·.args[it.index]?) = some (.node a) →
     (H.env.table.nodes[a - H.env.base.nodes]?).map (·.op) = some (.input slot) →
     H.env.body.faces.find? (·.index == a) = none →
@@ -318,7 +360,7 @@ def TapeHeld (tape : List (Option Graph.Value)) : Prop :=
   (∀ s node q it m tp, H.env.table.nodes[s]? = some node → node.op = .stream →
     H.env.table.tapes.find? (·.1 == H.env.base.nodes + s) = some (m, tp) →
     H.env.frames.at ((H.env.scopes[s]?).getD none) q = some it →
-    isLive H.lv.live s q = true → tp.first ≤ it.index → it.index < tp.first + tp.count →
+    H.cl.Live H.env s q → tp.first ≤ it.index → it.index < tp.first + tp.count →
     0 ≤ (tp.base : ℤ) + tp.stride * ((it.index : ℤ) - tp.first) →
     ∃ v, (tape[((tp.base : ℤ) + tp.stride * ((it.index : ℤ) - tp.first)).toNat]?).join =
         some v ∧ v.scalar = node.ty ∧ Fits v ∧
@@ -327,7 +369,7 @@ def TapeHeld (tape : List (Option Graph.Value)) : Prop :=
     (∃ L ∈ H.env.table.loops, ∃ st ∈ L.states,
       st.node = H.env.base.nodes + k ∧ st.start = .node a) →
     (H.env.table.nodes[a - H.env.base.nodes]?).map (·.op) = some (.input slot) →
-    (tape[slot]?).join = some v → isLive H.lv.live k 0 = true →
+    (tape[slot]?).join = some v → H.cl.Live H.env k 0 →
     Hold (H.view (H.row k 0)) (H.faces.getD k default) v) ∧
   ∀ (slot : ℕ) (v : Graph.Value), (tape[slot]?).join = some v → Fits v
 
@@ -336,7 +378,7 @@ row. -/
 theorem computes_input {g : Graph} {pl : Graph.Placed} {tape : List (Option Graph.Value)}
     (htape : H.TapeHeld tape) {k : ℕ} {node : Graph.Node}
     (hnode : H.env.table.nodes[k]? = some node) {slot : ℕ} (hop : node.op = .input slot)
-    {q : ℕ} (inside : List (ℕ × ℕ)) (r : Graph.Run) (hl : isLive H.lv.live k q = true) :
+    {q : ℕ} (inside : List (ℕ × ℕ)) (r : Graph.Run) (hl : H.cl.Live H.env k q) :
     ∃ v, Graph.compute (H.sim g pl tape).scope inside r (H.env.base.nodes + k) node =
         .value v ∧ v.scalar = node.ty ∧ Fits v ∧ H.good tape k q v := by
   obtain ⟨v, hv, hs, hfit, hhold⟩ := htape.1 k node q slot hnode hop hl
@@ -355,7 +397,7 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     (hop : node.op = .stream) {q : ℕ} {it : Iteration}
     (hit : H.env.frames.at ((H.env.scopes[k]?).getD none) q = some it) {r : Graph.Run}
     (ha : (H.sim g pl tape).Agrees r ((H.env.scopes[k]?).getD none) q k)
-    (ht : (H.sim g pl tape).Typed r) (hl : isLive H.lv.live k q = true) :
+    (ht : (H.sim g pl tape).Typed r) (hl : H.cl.Live H.env k q) :
     ∃ v, Graph.compute (H.sim g pl tape).scope it.inside r (H.env.base.nodes + k) node =
         .value v ∧ v.scalar = node.ty ∧ Fits v ∧ H.good tape k q v := by
   have hk : k < H.env.table.nodes.length := (List.getElem?_eq_some_iff.mp hnode).1
@@ -375,7 +417,7 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     intro x hx
     rw [htab, ← hx]
     congr 1
-  obtain ⟨_, -, hruns, -, hreadsOf⟩ := liveness_closed hf.liveOk
+  obtain ⟨_, -, hruns, -, hreadsOf⟩ := closed hf
   obtain ⟨rs, hrs, hall⟩ := hreadsOf k q hl
   obtain ⟨l, hhead, hcase⟩ := stepReads_stream hk hop' hit hrs
   rcases hcase with ⟨m, tp, htp, h1, h2, h3⟩ | ⟨hnt, a, ha', rfl⟩
@@ -387,7 +429,7 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     obtain ⟨tg, htg, htarget⟩ := hall _ (List.mem_singleton_self _)
     have hrowk : H.row k q = H.blk * H.h.block + (it.row + H.env.row k) := by
       simp only [row, Env.frameRow, hit, Option.map_some, Option.getD_some]
-    have helem : ∀ m, a = .node m → ∃ qa, isLive H.lv.live (m - H.env.base.nodes) qa = true ∧
+    have helem : ∀ m, a = .node m → ∃ qa, H.cl.Live H.env (m - H.env.base.nodes) qa ∧
         ∃ u, r.value pl m = some u ∧ Fits u ∧ H.good tape (m - H.env.base.nodes) qa u ∧
           Hold (H.view (H.row k q)) (H.faces.getD (m - H.env.base.nodes) default) u := by
       intro m hm
@@ -399,7 +441,7 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       have hlt := (hord m hmem).2
       obtain ⟨u, hu, -, hgu⟩ := ha (m - H.env.base.nodes) (by omega) qa hloc hla
       obtain ⟨u', hu', -, -, hh⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-        hf.copiesOk hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
+        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
         (agrees_reads ha) rfl rfl htg (by omega) hla hreca
       have hu2 : r.value pl (H.env.base.nodes + (m - H.env.base.nodes)) = some u := hu
       rw [hu2, Option.some.injEq] at hu'
@@ -445,7 +487,8 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       have hit' : H.env.frames.at (some l') q = some it := by rw [← hsc']; exact hit
       obtain ⟨-, hgroups, hdem⟩ := rooted hf
       have hrun := hruns k q hl
-      rcases demanded_stream hdem hk hop' hnt (by rw [hfind]; rfl) hsc' hit' hrun hl with
+      rcases demandedClasses_stream hf.context hf.classesOk hf.loopsLen hf.envOf hdem hk hop' hnt
+          (by rw [hfind]; rfl) hsc' hit' hrun hl with
         ⟨a', slot, ha2, hinp, hfree⟩ | htie
       · rw [ha', Option.some.injEq] at ha2
         subst ha2

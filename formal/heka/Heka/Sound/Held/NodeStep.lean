@@ -99,11 +99,11 @@ theorem seeds_refusing {env : Env} {seeds : List Read} (h : env.seeds = .ok seed
       exact ⟨_, hr'.symm, by simp⟩
 
 /-- A builtin that can refuse, running in a frame: liveness finds it live there. -/
-theorem refusing_live {env : Env} {lv : Liveness} (hlv : liveness env = .ok lv) {k : ℕ}
+theorem refusing_live {env : Env} {cl : ClassLiveness} (hcl : cl.Closed env) {k : ℕ}
     (hk : k < env.table.nodes.length) (href : refuses env.table.nodes[k] = true) {q : ℕ}
     (hq : q < env.frames.size ((env.scopes[k]?).getD none)) (hrun : env.runs k q = true) :
-    isLive lv.live k q = true := by
-  obtain ⟨seeds, hseeds, -, hseed, -⟩ := liveness_closed hlv
+    cl.Live env k q := by
+  obtain ⟨seeds, hseeds, -, hseed, -⟩ := hcl
   obtain ⟨t, ht, hall⟩ := hseed _ (seeds_refusing hseeds hk href hq hrun)
   obtain ⟨k', q', rfl⟩ := target_some rfl ht
   obtain ⟨m, hm, hkk, -, -, hloc, -⟩ := target_spec ht
@@ -227,11 +227,11 @@ theorem computes (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   | state => exact absurd hop hst
   | returned i => exact absurd hop (hret i)
   | placeholder =>
-    obtain ⟨_, -, -, -, hreadsOf⟩ := liveness_closed hf.liveOk
+    obtain ⟨_, -, -, -, hreadsOf⟩ := closed hf
     obtain ⟨rs, hrs, -⟩ := hreadsOf k q hl
     exact (stepReads_valueless hk (.inl (by rw [hnk, hop])) hit hrs).elim
   | recurred =>
-    obtain ⟨_, -, -, -, hreadsOf⟩ := liveness_closed hf.liveOk
+    obtain ⟨_, -, -, -, hreadsOf⟩ := closed hf
     obtain ⟨rs, hrs, -⟩ := hreadsOf k q hl
     exact (stepReads_valueless hk (.inr (by rw [hnk, hop])) hit hrs).elim
 
@@ -256,10 +256,7 @@ theorem total (hf : H.Facts) {g : Graph} {pl : Graph.Placed} {tape : List (Optio
           have h' : H.env.table.nodes[k].op = .returned i := h
           rw [hop'] at h'
           cases h') hit hreach
-      have := refusing_live hf.liveOk hk (by rw [hnk]; exact href) (at_size hit) hrun'
-      have hdead' : isLive H.lv.live k q = false := hdead
-      rw [hdead'] at this
-      cases this
+      exact hdead (refusing_live (closed hf) hk (by rw [hnk]; exact href) (at_size hit) hrun')
     · obtain ⟨inputs, hinputs, hentry⟩ := types_entry hf.typesOk hf.tableAt hk (.inl ⟨name, hop'⟩)
       rw [← hf.context, hnk] at hinputs
       obtain ⟨e, he⟩ := Option.isSome_iff_exists.mp hentry
@@ -293,7 +290,7 @@ theorem total (hf : H.Facts) {g : Graph} {pl : Graph.Placed} {tape : List (Optio
 theorem nodeStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     {tape : List (Option Graph.Value)} (wf : (H.sim g pl tape).WF) (htape : H.TapeHeld tape) :
     (H.sim g pl tape).NodeStep :=
-  Sim.node_step wf hf.liveOk hf.guardedOk (computes hf wf htape) (total hf wf htape)
+  Sim.node_step wf (closed hf) hf.guardedOk (computes hf wf htape) (total hf wf htape)
     (hints hf g pl tape)
 
 end Held

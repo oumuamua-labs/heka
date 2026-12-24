@@ -22,12 +22,12 @@ result and per input, in order, all in one loop at the table's top. Each state s
 of its place, nothing else reads that input, and the two have one type. C either commits the input
 nowhere, or a seed root ties it to the state.
 
-An opened state that is live on the opening row holds its argument there (`Held.opened_hold`). An
-input that C commits nowhere has no faces, and it holds any value. An input that a seed root ties
-is read on the opening row alone (`pair_input_read`). There the seed equates its word with the
-state's, and the copies carry the input's value from its own row, which makes the input hold the
-argument (`Held.pair_input_hold`). No stream reads an input, since the state's start is its only
-reader, and a table function keeps no tape of its own. These facts give `Held.tapeHeld_pair`.
+An opened state that is live on the opening row holds its argument there (`Held.opened_hold`).
+An input that C commits nowhere has no faces, and it holds any value. An input that a seed root
+ties is read on the opening row alone (`classLiveness_pair_input`). There the seed equates its word
+with the state's, and the copies carry the input's value from its own row, which makes the input
+hold the argument (`Held.pair_input_hold`). No stream reads an input, since the state's start is its
+only reader, and a table function keeps no tape of its own. These facts give `Held.tapeHeld_pair`.
 
 The callee's results are its opened states. They are all ready on one row at the table's top
 (`Held.readyRow_pair`), and the callee's run returns them to the caller from that row.
@@ -92,7 +92,7 @@ theorem pairOpened_spec {env : Env} {opens : List ℕ} (h : pairOpened env = .ok
             (env.table.nodes[(inputsBySlot env.table env.base.nodes)[ℓ] -
                 env.base.nodes]?).map (·.ty) =
               (env.table.nodes[opens[ℓ] - env.base.nodes]?).map (·.ty) ∧
-            (faceOf env env.body ((inputsBySlot env.table env.base.nodes)[ℓ] -
+            (faceOf env ((inputsBySlot env.table env.base.nodes)[ℓ] -
                 env.base.nodes) = none ∨
               env.body.roots.any (fun r => r.kind == .seed && r.demand == .start opens[ℓ]) =
                 true) := by
@@ -109,7 +109,7 @@ theorem pairOpened_spec {env : Env} {opens : List ℕ} (h : pairOpened env = .ok
         L.states[si].start = .node x.2 ∧ readers env.table x.2 = 1 ∧
         (env.table.nodes[x.2 - env.base.nodes]?).map (·.ty) =
           (env.table.nodes[m - env.base.nodes]?).map (·.ty) ∧
-        (faceOf env env.body (x.2 - env.base.nodes) = none ∨
+        (faceOf env (x.2 - env.base.nodes) = none ∨
           env.body.roots.any (fun r => r.kind == .seed && r.demand == .start m) = true)
   obtain ⟨ms, hms, hmslen, -, hall⟩ := forIn_opened (P := P) (fun x s r hr => by
       split at hr
@@ -125,7 +125,7 @@ theorem pairOpened_spec {env : Env} {opens : List ℕ} (h : pairOpened env = .ok
           rw [require_ok, List.any_eq_true] at h2
           rw [require_ok, Bool.or_eq_true, Option.isNone_iff_eq_none] at h3
           obtain ⟨st, hst, hall⟩ := h2
-          simp only [Bool.and_eq_true, beq_iff_eq] at hall
+          simp only [Bool.and_eq_true, beq_iff_eq, Env.nodes_getElem?] at hall
           obtain ⟨⟨⟨hnode, hin⟩, hread⟩, hty⟩ := hall
           obtain ⟨si, hsi, rfl⟩ := List.getElem_of_mem hst
           have hLl : env.table.loops[l]? = some L := by
@@ -176,7 +176,7 @@ theorem Held.opened_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Place
     {v : Graph.Value} (hvs : v.scalar = H.env.table.nodes[k].ty) (hfit : Fits v)
     (hwhole : wholeOf H.env.table.nodes[k].ty (sl.map (slotOn (H.t.virtualTrace H.P)
       (H.blk * H.h.block + H.env.frameRow (some l) 0))) = face v)
-    (hlive : isLive H.lv.live k 0 = true) :
+    (hlive : H.cl.Live H.env k 0) :
     H.row k 0 = H.blk * H.h.block + H.env.frameRow (some l) 0 ∧
       Hold (H.view (H.row k 0)) (H.faces.getD k default) v := by
   have hop : H.env.table.nodes[k].op = .state :=
@@ -188,7 +188,7 @@ theorem Held.opened_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Place
     exact ordered_states hf.orderedOk hL st hst
   obtain ⟨next, declared, opens, hpo, hbd⟩ := hf.boundariesOk
   have hrow0 : H.env.row k = 0 := by
-    have h0 := opened_row (boundaries_opened hbd) hL hst
+    have h0 := openedClasses_row (boundaries_opened hbd) hL hst
     rwa [hstk, Nat.add_sub_cancel_left] at h0
   have hrowk : H.row k 0 = H.blk * H.h.block + H.env.frameRow (some l) 0 := by
     simp only [Held.row, hsc, hrow0, Nat.add_zero]
@@ -215,26 +215,30 @@ theorem Held.pair_input_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.P
     (hop : H.env.table.nodes[ka].op = .input slot)
     (hsc : (H.env.scopes[ka]?).getD none = none)
     (hty : H.env.table.nodes[ka].ty = H.env.table.nodes[kst].ty)
-    (hcov : faceOf H.env H.env.body ka = none ∨
+    (hcov : faceOf H.env ka = none ∨
       H.env.body.roots.any (fun r => r.kind == .seed && r.demand == .start L.states[si].node) =
         true)
     {v : Graph.Value} (hvs : v.scalar = H.env.table.nodes[ka].ty) (hfit : Fits v)
     (hwhole : wholeOf H.env.table.nodes[kst].ty (sl.map (slotOn (H.t.virtualTrace H.P)
       (H.blk * H.h.block + H.env.frameRow (some l) 0))) = face v)
-    {q : ℕ} (hlive : isLive H.lv.live ka q = true) :
+    {q : ℕ} (hlive : H.cl.Live H.env ka q) :
     Hold (H.view (H.row ka q)) (H.faces.getD ka default) v := by
   have hfacesA : H.faces.getD ka default =
       ((ownFaces H.env H.o (H.env.base.nodes + ka) H.env.table.nodes[ka].ty).getD
         ⟨none, []⟩).through (Arena.of H.t.ast rootCap tableBudget symbolTerms) :=
     faces_kept hf.pass hka (.inl ⟨slot, hop⟩)
   rcases hcov with hfree | hseed
-  · unfold faceOf at hfree
+  · rw [faceOf_eq] at hfree
     rw [hfacesA]
     simp only [ownFaces, hfree, Option.map_none, Option.getD_none, Faces.through, List.map_nil]
     unfold Hold
     exact ⟨fun p hp => absurd hp (by simp), fun p hp => absurd hp (by simp), .inl rfl⟩
-  obtain ⟨rfl, it, hit, hc0, hread, hlst⟩ := pair_input_read hf.liveOk hp wf.iters wf.loopsLen hL
-    hpar hsi hstart h1 hka hop hsc hlive
+  have hcls := hf.classesOk
+  have hord := hf.orderedOk
+  rw [hf.baseOf] at hcls hord
+  obtain ⟨rfl, it, hit, hc0, hread, hlst⟩ := classLiveness_pair_input hf.context hcls
+    hf.loopsLen hord hf.blocks (by rw [← hf.baseOf]; exact hf.envOf) hf.liveOk hp hL hpar hsi
+    hstart h1 hka hop hsc hlive
   rw [hstk, Nat.add_sub_cancel_left] at hlst
   have hstmem : L.states[si] ∈ L.states := List.getElem_mem hsi
   obtain ⟨hrowst, hstate⟩ := Held.opened_hold hf wf hL hstmem hkst hstk hsl
@@ -269,11 +273,11 @@ theorem Held.pair_input_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.P
   obtain ⟨pst, hfst, hne⟩ : ∃ pst, H.env.body.faces.find? (·.index == L.states[si].node) =
       some pst ∧ (pst.word.isSome ∨ pst.count = 1) := by
     unfold ownSlots at hsl
-    simp only [Nat.add_sub_cancel_left, List.getElem?_eq_getElem hkst] at hsl
+    simp only [Nat.add_sub_cancel_left, Env.nodes_getElem?, List.getElem?_eq_getElem hkst] at hsl
     obtain ⟨-, cs, hkc, -⟩ := argSlots_node hsl
     rw [Nat.add_sub_cancel_left] at hkc
     obtain ⟨pst, hfo, hcs⟩ := keyColumns_face hkst hcol hkc
-    unfold faceOf at hfo
+    rw [faceOf_eq] at hfo
     refine ⟨pst, by rw [hstk]; exact hfo, ?_⟩
     rcases hcs with ⟨w', hw', -⟩ | ⟨-, hc1, -⟩
     · exact .inl (by rw [hw']; rfl)
@@ -330,8 +334,8 @@ theorem Held.pair_input_hold {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.P
   obtain ⟨u, hus, hfu, hhu⟩ := hf.placedSome pa hpa _ hnodep _ (Held.row_lt hf hlive)
   have hty' : ((H.env.table.nodes[ka]?).map (·.ty)).getD (.int 0) = H.env.table.nodes[ka].ty := by
     simp [List.getElem?_eq_getElem hka]
-  have hkeyed := copied_hold hf.trace hf.shapes hf.fit hf.copiesOk hf.rootsOk
-    (fun p hp => (hf.range p hp).1) hread hka hfoa (hf.count pa hpa) hf.inside hfu
+  have hkeyed := copied_hold hf.trace hf.shapes hf.fit hf.rootsOk
+    (fun p hp => (hf.range p hp).1) (Held.copied hf hread) hfoa (hf.count pa hpa) hf.inside hfu
     (fun R hR => by
       obtain ⟨val, hvs', hvf, hvh⟩ := hf.placedSome pa hpa _ hnodep R hR
       exact ⟨val, by rw [hvs', hus], hvf, by rw [hty']; exact hvh⟩)
@@ -368,7 +372,7 @@ theorem Held.tapeHeld_pair {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Pla
     {m : ℕ} (hm : m ∈ opens) {l : ℕ}
     (hl : (H.env.scopes[m - H.env.base.nodes]?).getD none = some l) {LL : Graph.Loop}
     (hLL : H.env.table.loops[l]? = some LL) {exit : ℕ}
-    (hexit : ((H.env.frames.exits[l]?).bind (·[0]?)).join = some exit)
+    (hexit : H.env.frames.exitAt l 0 = some exit)
     (hargs : ∀ ℓ (h1 : ℓ < (inputsBySlot H.env.table H.env.base.nodes).length)
       (h2 : ℓ < args.length) (h3 : ℓ < slotsL.length) k (hk : k < H.env.table.nodes.length),
       (inputsBySlot H.env.table H.env.base.nodes)[ℓ] = H.env.base.nodes + k →
@@ -423,7 +427,7 @@ theorem Held.tapeHeld_pair {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Pla
         (H.env.table.nodes[(inputsBySlot H.env.table H.env.base.nodes)[ℓ] -
             H.env.base.nodes]?).map (·.ty) =
           (H.env.table.nodes[opens[ℓ] - H.env.base.nodes]?).map (·.ty) ∧
-        (faceOf H.env H.env.body ((inputsBySlot H.env.table H.env.base.nodes)[ℓ] -
+        (faceOf H.env ((inputsBySlot H.env.table H.env.base.nodes)[ℓ] -
             H.env.base.nodes) = none ∨
           H.env.body.roots.any (fun r => r.kind == .seed && r.demand == .start opens[ℓ]) =
             true) := by
