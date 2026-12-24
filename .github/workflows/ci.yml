@@ -176,6 +176,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy on every hasher
         run: cargo clippy --workspace --all-features --locked -- -D warnings
+      - name: Clippy on the unpinned checker's tests
+        run: >-
+          cargo clippy --workspace --all-targets --features hkc/unpinned-checker --locked
+          -- -D warnings
       - name: Clippy on the fuzz targets
         run: cargo clippy --manifest-path hkc/fuzz/Cargo.toml --all-targets --locked -- -D warnings
       - uses: actions/download-artifact@v4
@@ -187,7 +191,13 @@ jobs:
           tar -xf "$RUNNER_TEMP/lean.tar" -C "$RUNNER_TEMP" heka-check
           echo "HEKA_CHECK=$RUNNER_TEMP/heka-check" >> "$GITHUB_ENV"
       - name: Nextest
-        run: cargo nextest run --workspace --locked --cargo-profile quick
+        run: >-
+          cargo nextest run --workspace --locked --cargo-profile quick
+          --features hkc/unpinned-checker
+      - name: hkc without the unpinned-checker feature refuses HEKA_CHECK_UNPINNED
+        run: >-
+          cargo nextest run --locked --cargo-profile quick -p hkc --test cli
+          -E 'test(=build_refuses_unpinned_checker_without_feature)'
       - name: Heka layout
         run: cargo run --locked -p hkc -- fmt --check .
 
