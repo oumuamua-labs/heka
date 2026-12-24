@@ -4,7 +4,7 @@
 
 module
 
-public import Heka.Sound.Reads
+public import Heka.Sound.Accept
 
 /-!
 # The schedule's frames
@@ -20,6 +20,70 @@ the runs before it leave, `runsBefore` of them, with its exit the last.
 -/
 
 @[expose] public section
+
+namespace Heka.Check
+
+open Statement Hekate
+
+/-- Iterations of each loop of a table in one block, each loop's in its
+run order, and for each loop and each frame of its parent the position of
+the last iteration of its run there, `none` where it does not run there. -/
+structure Frames where
+  its : Array (Array Iteration)
+  exits : Array (Array (Option ℕ))
+
+/-- Count of the frames of a scope, one for the block
+at table top and one for each iteration of a loop. -/
+def Frames.size (f : Frames) : Option ℕ → ℕ
+  | none => 1
+  | some k => ((f.its[k]?).map (·.size)).getD 0
+
+/-- Frame `p` of a scope: the block at table top, its one frame, or iteration `p` of the loop. -/
+def Frames.at (f : Frames) : Option ℕ → ℕ → Option Iteration
+  | none, 0 => some .top
+  | none, _ + 1 => none
+  | some k, p => (f.its[k]?).bind (·[p]?)
+
+/-- Frames of a scope in their order, the block alone at table top. -/
+def Frames.list (f : Frames) : Option ℕ → List Iteration
+  | none => [.top]
+  | some k => ((f.its[k]?).map (·.toList)).getD []
+
+/-- Position of the exit of loop `k`'s run in frame `q` of
+its parent, `none` where the loop does not run there. -/
+def Frames.exitAt (f : Frames) (k q : ℕ) : Option ℕ := ((f.exits[k]?).bind (·[q]?)).join
+
+/-- Frames of table `index`'s loops in one block, by C's schedule and G's loops: a loop
+at table top runs once where its rows mark, and a nested loop once on each iteration
+of its parent its rows mark, each run its `trip` iterations and its exit, counted
+on across runs. Refused where G's run would refuse to decide whether a loop runs. -/
+def iterations (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
+    (b : Certificate.Body) : Except Refusal Frames :=
+  (table.loops.zip b.loops).foldlM (init := (⟨#[], #[]⟩ : Frames)) fun f (L, l) => do
+    let orphan := Refusal.record index s!"loop {l.index}'s parent is no earlier loop of its table"
+    let parents : Array (Option ℕ × Iteration) ← match L.parent with
+      | none => pure #[(none, .top)]
+      | some p =>
+        match f.its[p - base.loops]? with
+        | some its =>
+          if base.loops ≤ p then pure (its.mapIdx fun q it => (some q, it)) else throw orphan
+        | none => throw orphan
+    let mut iters : Array Iteration := #[]
+    let mut exits : Array (Option ℕ) := #[]
+    let mut run := 0
+    for (q, it) in parents do
+      match Graph.marks cx.graph it.inside L.rows with
+      | none => throw (.record index s!"loop {l.index} runs on a column of a loop it is not in")
+      | some false => exits := exits.push none
+      | some true =>
+        for j in List.range (L.trip + 1) do
+          iters := iters.push
+            ⟨it.row + l.start + j * l.block, (l.index, run * (L.trip + 1) + j) :: it.inside, q⟩
+        exits := exits.push (some (iters.size - 1))
+        run := run + 1
+    pure ⟨f.its.push iters, f.exits.push exits⟩
+
+end Heka.Check
 
 namespace Heka.Sound
 
@@ -124,6 +188,75 @@ theorem unroll_forIn {g : Graph} {L : Graph.Loop} {l : Certificate.Loop} {ε : T
           simp
         · rw [h2, hsize]
           simp
+
+/-- Unrolling of a loop over parent frames where its
+`rows` decide every frame gives its frames and exits. -/
+theorem unroll_some {g : Graph} {L : Graph.Loop} {l : Certificate.Loop} :
+    ∀ (run : ℕ) (ps : List (Option ℕ × Iteration)),
+      (∀ x ∈ ps, Graph.marks g x.2.inside L.rows ≠ none) →
+      ∃ is es, unrollList g L l run ps = some (is, es)
+  | _, [], _ => ⟨[], [], rfl⟩
+  | run, (q, it) :: ps, h => by
+    simp only [unrollList]
+    cases hm : Graph.marks g it.inside L.rows with
+    | none => exact absurd hm (h _ List.mem_cons_self)
+    | some v =>
+      cases v with
+      | false =>
+        obtain ⟨is, es, hu⟩ := unroll_some run ps fun x hx => h x (List.mem_cons_of_mem _ hx)
+        exact ⟨is, none :: es, by rw [hu]; rfl⟩
+      | true =>
+        obtain ⟨is, es, hu⟩ := unroll_some (run + 1) ps fun x hx =>
+          h x (List.mem_cons_of_mem _ hx)
+        exact ⟨runFrames L l run q it ++ is, some (run * (L.trip + 1) + L.trip) :: es,
+          by rw [hu]; rfl⟩
+
+/-- Loop over parent frames whose body runs a loop once in each frame its rows mark,
+pushing the run's iterations and its exit's position, and a `none` exit in each frame they
+do not: accepted where `unrollList` gives frames, with them after what it started from. -/
+theorem forIn_unroll {g : Graph} {L : Graph.Loop} {l : Certificate.Loop} {ε : Type}
+    {body : Option ℕ × Iteration → Array Iteration × Array (Option ℕ) × ℕ →
+      Except ε (ForInStep (Array Iteration × Array (Option ℕ) × ℕ))}
+    (hfalse : ∀ q it iters exits run, Graph.marks g it.inside L.rows = some false →
+      body (q, it) (iters, exits, run) = .ok (.yield (iters, exits.push none, run)))
+    (htrue : ∀ q it iters exits run, Graph.marks g it.inside L.rows = some true →
+      body (q, it) (iters, exits, run) = .ok (.yield (iters ++ (runFrames L l run q it).toArray,
+        exits.push (some (iters.size + L.trip)), run + 1))) :
+    ∀ (ps : List (Option ℕ × Iteration)) (iters : Array Iteration) (exits : Array (Option ℕ))
+      (run : ℕ) (is : List Iteration) (es : List (Option ℕ)),
+      iters.size = run * (L.trip + 1) → unrollList g L l run ps = some (is, es) →
+      forIn ps (iters, exits, run) body = .ok (iters ++ is.toArray, exits ++ es.toArray,
+        run + (ps.filter fun x => Graph.marks g x.2.inside L.rows == some true).length)
+  | [], iters, exits, run, is, es, _, h => by
+    simp only [unrollList, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    simp [pure, Except.pure]
+  | (q, it) :: ps, iters, exits, run, is, es, hsize, h => by
+    simp only [unrollList] at h
+    rw [List.forIn_cons]
+    cases hm : Graph.marks g it.inside L.rows with
+    | none => rw [hm] at h; cases h
+    | some v =>
+      cases v with
+      | false =>
+        rw [hm] at h
+        simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
+        obtain ⟨⟨is', es'⟩, hu, rfl, rfl⟩ := h
+        rw [hfalse q it iters exits run hm]
+        simp only [bind, Except.bind]
+        rw [forIn_unroll hfalse htrue ps iters (exits.push none) run is' es' hsize hu]
+        simp [hm]
+      | true =>
+        rw [hm] at h
+        simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
+        obtain ⟨⟨is', es'⟩, hu, rfl, rfl⟩ := h
+        rw [htrue q it iters exits run hm]
+        simp only [bind, Except.bind]
+        rw [forIn_unroll hfalse htrue ps (iters ++ (runFrames L l run q it).toArray)
+          (exits.push (some (iters.size + L.trip))) (run + 1) is' es'
+          (by simp [hsize, runFrames_length, Nat.succ_mul]) hu, hsize]
+        simp [hm]
+        omega
 
 /-- The runs before parent frame `i`: the frames before it the loop's rows mark. -/
 def runsBefore (g : Graph) (L : Graph.Loop) (ps : List (Option ℕ × Iteration)) (i : ℕ) : ℕ :=

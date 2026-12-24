@@ -16,10 +16,14 @@ checks share one vocabulary: what a refusal names (`Refusal`), G with its record
 (`Context`), the widths and levels of G's types as Π's columns hold them, and the frames G's run
 computes in.
 
-A frame is the block at table top, or one iteration of a loop in one block, with the row C's
-schedule puts it on and the loops and counters it stands in, as G's run builds them
-(`iterations`). Every row a check compares is a row of some frame, and every value G's run gives
-a node is given in some frame: frames are where the trace and the run meet.
+A loop's run takes as many iterations as its trip count and one more at its exit, which G's
+run counts from 0 to the trip count (`Iteration.counter`). A frame is the block at table top,
+or one iteration of a loop in one block, with the row C's schedule puts it on and the loops
+and counters it stands in, as G's run counts them (`Iteration`). Every row a check compares
+is a row of some frame, and every value G's run gives a node is given in some frame: frames
+are where the trace and the run meet. A loop's frames, its exit's included, are its passes,
+and the checker reads them a class at a time, a class holding the passes on which everything
+a check reads takes one value but the row, which checks bound on its last (`Heka.Check.Passes`).
 -/
 
 @[expose] public section
@@ -77,6 +81,83 @@ def increasing : List ℕ → Bool
 
 def inRange (first count i : ℕ) : Bool := first ≤ i && i < first + count
 
+/-- First key in `xs`, 0 for none, from which keys rising by one fill `xs.length` slots. -/
+def keyBase {α : Type} (key : α → ℕ) (xs : List α) : ℕ := (xs.head?.map key).getD 0
+
+/-- Entries of `xs` in `size` slots, slot `k` holding the first entry whose `key` is
+`base + k`, built once where a check would search `xs` for each node. -/
+def keyedBy {α : Type} (key : α → ℕ) (base size : ℕ) (xs : List α) : Array (Option α) :=
+  xs.foldr (init := Array.replicate size none) fun x a =>
+    if base ≤ key x then a.setIfInBounds (key x - base) (some x) else a
+
+/-- First entry of `xs` whose `key` is `m`, read off the slots `keyed` that `keyedBy` fills
+from `base`, and searched for in `xs` where `m` lies outside them. -/
+def keyedAt {α : Type} (keyed : Array (Option α)) (key : α → ℕ) (base : ℕ) (xs : List α)
+    (m : ℕ) : Option α :=
+  match (if base ≤ m then keyed[m - base]? else none) with
+  | some found => found
+  | none => xs.find? (key · == m)
+
+/-- `keyedBy` fills `size` slots. -/
+theorem keyedBy_size {α : Type} (key : α → ℕ) (base size : ℕ) (xs : List α) :
+    (keyedBy key base size xs).size = size := by
+  induction xs with
+  | nil => simp [keyedBy]
+  | cons x xs ih =>
+    simp only [keyedBy, List.foldr_cons] at ih ⊢
+    split <;> simp [ih]
+
+/-- Slot `k` of `keyedBy` holds what searching `xs` for key `base + k` finds. -/
+theorem keyedBy_getElem? {α : Type} (key : α → ℕ) (base size : ℕ) (xs : List α) (k : ℕ) :
+    (keyedBy key base size xs)[k]? =
+      if k < size then some (xs.find? (key · == base + k)) else none := by
+  induction xs with
+  | nil => simp [keyedBy, Array.getElem?_replicate]
+  | cons x xs ih =>
+    have hsize := keyedBy_size key base size xs
+    simp only [keyedBy] at ih hsize ⊢
+    rw [List.foldr_cons]
+    split
+    · rename_i hle
+      rw [Array.getElem?_setIfInBounds, hsize]
+      by_cases hx : key x - base = k
+      · subst hx
+        simp [Nat.add_sub_cancel' hle]
+      · simp only [hx, ↓reduceIte]
+        rw [ih]
+        have hne : (key x == base + k) = false := by
+          simp only [beq_eq_false_iff_ne]
+          omega
+        simp [hne]
+    · rename_i hlt
+      rw [ih]
+      have hne : (key x == base + k) = false := by
+        simp only [beq_eq_false_iff_ne]
+        omega
+      simp [hne]
+
+/-- `keyedAt` finds what searching `xs` finds. -/
+theorem keyedAt_eq {α : Type} {keyed : Array (Option α)} {key : α → ℕ} {base size : ℕ}
+    {xs : List α} (h : keyed = keyedBy key base size xs) (m : ℕ) :
+    keyedAt keyed key base xs m = xs.find? (key · == m) := by
+  unfold keyedAt
+  split
+  · rename_i found hfound
+    split at hfound
+    · rename_i hle
+      rw [h, keyedBy_getElem?] at hfound
+      split at hfound
+      · rw [Nat.add_sub_cancel' hle] at hfound
+        exact (Option.some.inj hfound).symm
+      · cases hfound
+    · cases hfound
+  · rfl
+
+/-- `keyedAt` over the slots `keyedBy` fills finds what searching `xs` finds. -/
+@[simp] theorem keyedAt_keyedBy {α : Type} (key : α → ℕ) (base size : ℕ) (xs : List α) (m : ℕ) :
+    keyedAt (keyedBy key base size xs) key base xs m = xs.find? (key · == m) :=
+  keyedAt_eq rfl m
+
 section Types
 
 def towerBits : Graph.Tower → ℕ
@@ -130,6 +211,8 @@ and effects. -/
 structure Context where
   graph : Graph
   nodes : Array Graph.Node
+  /-- Count of each node's arguments, which the checks read once per demand. -/
+  argCounts : Array ℕ
   consts : Array Graph.Constant
   columns : Array Graph.Column
   loops : Array Graph.Loop
@@ -139,6 +222,7 @@ structure Context where
 def Context.of (g : Graph) : Context where
   graph := g
   nodes := (g.tables.flatMap Graph.Table.nodes).toArray
+  argCounts := (g.tables.flatMap Graph.Table.nodes).toArray.map (·.args.length)
   consts := g.consts.toArray
   columns := g.columns.toArray
   loops := (g.tables.flatMap Graph.Table.loops).toArray
@@ -182,28 +266,6 @@ structure Iteration where
 
 /-- The frame at table top: the block itself. -/
 def Iteration.top : Iteration := ⟨0, [], none⟩
-
-/-- The iterations of each loop of a table in one block, each loop's in its run order, and for
-each loop and each frame of its parent the position of the last iteration of its run there,
-`none` where it does not run there. -/
-structure Frames where
-  its : Array (Array Iteration)
-  exits : Array (Array (Option ℕ))
-
-/-- The frames of a scope: the block at table top, or each iteration of the loop. -/
-def Frames.size (f : Frames) : Option ℕ → ℕ
-  | none => 1
-  | some k => ((f.its[k]?).map (·.size)).getD 0
-
-/-- Frame `p` of a scope: the block at table top, its one frame, or iteration `p` of the loop. -/
-def Frames.at (f : Frames) : Option ℕ → ℕ → Option Iteration
-  | none, 0 => some .top
-  | none, _ + 1 => none
-  | some k, p => (f.its[k]?).bind (·[p]?)
-
-def Frames.list (f : Frames) : Option ℕ → List Iteration
-  | none => [.top]
-  | some k => ((f.its[k]?).map (·.toList)).getD []
 
 /-- The index among `table`'s loops of the innermost one holding node `n`. -/
 def scope (table : Graph.Table) (n : ℕ) : Option ℕ :=
@@ -252,66 +314,11 @@ def Iteration.index (it : Iteration) : ℕ := (it.inside.head?.map (·.2)).getD 
 /-- The iteration's place in its run: 0 for the first, the loop's `trip` for the exit. -/
 def Iteration.counter (it : Iteration) (L : Graph.Loop) : ℕ := it.index % (L.trip + 1)
 
-/-- The frames of table `index`'s loops in one block, by C's schedule and G's loops: a loop at
-table top runs once where its rows mark, and a nested loop once on each iteration of its parent
-its rows mark, each run its `trip` iterations and its exit, counted on across runs. Refused
-where G's run would refuse to decide whether a loop runs. -/
-def iterations (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
-    (b : Certificate.Body) : Except Refusal Frames :=
-  (table.loops.zip b.loops).foldlM (init := (⟨#[], #[]⟩ : Frames)) fun f (L, l) => do
-    let orphan := Refusal.record index s!"loop {l.index}'s parent is no earlier loop of its table"
-    let parents : Array (Option ℕ × Iteration) ← match L.parent with
-      | none => pure #[(none, .top)]
-      | some p =>
-        match f.its[p - base.loops]? with
-        | some its =>
-          if base.loops ≤ p then pure (its.mapIdx fun q it => (some q, it)) else throw orphan
-        | none => throw orphan
-    let mut iters : Array Iteration := #[]
-    let mut exits : Array (Option ℕ) := #[]
-    let mut run := 0
-    for (q, it) in parents do
-      match Graph.marks cx.graph it.inside L.rows with
-      | none => throw (.record index s!"loop {l.index} runs on a column of a loop it is not in")
-      | some false => exits := exits.push none
-      | some true =>
-        for j in List.range (L.trip + 1) do
-          iters := iters.push
-            ⟨it.row + l.start + j * l.block, (l.index, run * (L.trip + 1) + j) :: it.inside, q⟩
-        exits := exits.push (some (iters.size - 1))
-        run := run + 1
-    pure ⟨f.its.push iters, f.exits.push exits⟩
-
 /-- The scopes from `scope` out to table top, `scope` first, with `fuel` steps out. -/
 def outward (table : Graph.Table) (base : Base) : ℕ → Option ℕ → List (Option ℕ)
   | _, none => [none]
   | 0, some k => [some k]
   | fuel + 1, some k => some k :: outward table base fuel (parentOf table base k)
-
-/-- The frame of scope `target` whose value a reader in frame `p` of scope `from_` reads, as G's
-run leaves its values: out to the innermost scope holding both, then in through each inner loop's
-last iteration of its run in that frame. `none` where an inner loop does not run there, whose
-nodes G's run clears. -/
-def Frames.locate (f : Frames) (table : Graph.Table) (base : Base) (from_ : Option ℕ) (p : ℕ)
-    (target : Option ℕ) : Option ℕ := do
-  let fuel := table.loops.length
-  let up := outward table base fuel from_
-  let down := outward table base fuel target
-  let meet ← up.find? down.contains
-  let mut scope := from_
-  let mut pos := p
-  for _ in up do
-    if scope == meet then break
-    match scope with
-    | none => break
-    | some k =>
-      let it ← (f.its[k]?).bind (·[pos]?)
-      scope := parentOf table base k
-      pos := it.parent.getD 0
-  (down.takeWhile (· != meet)).reverse.foldlM (init := pos) fun pos s =>
-    match s with
-    | some k => ((f.exits[k]?).bind (·[pos]?)).join
-    | none => none
 
 end Frames
 
