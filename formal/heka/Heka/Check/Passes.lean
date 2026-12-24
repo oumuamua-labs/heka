@@ -160,11 +160,10 @@ def columnReads (index : ℕ) (o : LoopClasses) (breaks : List ℕ) (period : �
       ⟨#[], .nil, s * runs, 0, List.replicate i 0 ++ [1], 1, []⟩
   pure (⟨rising thresholds, rising_lt _, 1, 0, radix o.dims, 1, []⟩ :: own ++ outer)
 
-/-- Scope of each node of a table, counted from its first, and of the node each of its guards names,
-with what each loop's cut reads of the loops inside it, found once for all its loops. -/
+/-- Scope of each node of a table, counted from its first, with what each loop's checks read of
+the table and of the body C gives it, and of the loops inside it, found once for all its loops. -/
 structure Scopes where
   nodes : Array (Option ℕ)
-  guards : List (Option ℕ)
   /-- Column each node's guard marks it by, `none` where its guard is no column. -/
   marks : Array (Option ℕ)
   /-- Per loop, the loops inside it at any depth. -/
@@ -174,13 +173,48 @@ structure Scopes where
   conditioned : Array (List ℕ)
   /-- Op and argument count of each node, which the cut reads by index. -/
   ops : Array (Graph.Op × ℕ)
+  /-- Parent of each loop, counted from the table's first, `none` at table top. -/
+  parents : Array (Option ℕ)
+  /-- Per loop, the nodes in its scope, counted from the table's first, in order. -/
+  loopNodes : Array (List ℕ)
+  /-- Per loop, the selectors of its paths. -/
+  paths : Array (List Graph.Rows)
+  /-- Per loop, the `rows` of the loops it holds directly. -/
+  childRows : Array (List Graph.Rows)
+  /-- Per loop, the rows on which each guarded node in its scope runs. -/
+  guardRows : Array (List Graph.Rows)
+  /-- Per loop, the selectors of the effects it runs. -/
+  effectRows : Array (List Graph.Rows)
+  /-- Per loop, the selectors of the calls it makes. -/
+  callRows : Array (List Graph.Rows)
+  /-- Per loop, the rows C gives the nodes in its scope. -/
+  nodeRows : Array (List ℕ)
+  /-- Per loop, the rows C gives the calls it makes. -/
+  callEnds : Array (List ℕ)
+  /-- Per loop, the row past each run of the loops it holds directly. -/
+  runEnds : Array (List ℕ)
+  /-- Per node, a pair of breakpoints for each root of C that ties one of its elements. -/
+  ties : Array (List (List ℕ))
 
-/-- Scopes of the nodes and guards of table `table`, whose first node is `base.nodes`,
-with the loops inside each loop and the nodes there that carry a run condition. -/
-def Scopes.of (table : Graph.Table) (base : Base) : Scopes :=
+/-- Scopes of the nodes of table `table`, whose first node is `base.nodes`,
+with what each loop holds of the table and of its body `b`, and the loops
+inside each loop and the nodes there that carry a run condition. -/
+def Scopes.of (table : Graph.Table) (base : Base) (b : Certificate.Body) : Scopes :=
   let fuel := table.loops.length
   let nodes := (List.range table.nodes.length).toArray.map fun m => scope table (base.nodes + m)
-  let around (p : ℕ) : List ℕ := (outward table base fuel (parentOf table base p)).filterMap id
+  let parents := table.loops.toArray.map fun L => L.parent.map (· - base.loops)
+  let around (p : ℕ) : List ℕ := (outwardIn parents fuel (parents[p]?).join).filterMap id
+  let rel (o : Option ℕ) : Option ℕ :=
+    o.bind fun p => if base.loops ≤ p then some (p - base.loops) else none
+  let nodeScope (m : ℕ) : Option ℕ := (nodes[m]?).getD (scope table (base.nodes + m))
+  let tied (r : Certificate.Roots) : Option ℕ :=
+    match r.demand with
+    | .element s _ => if base.nodes ≤ s then some (s - base.nodes) else none
+    | _ => none
+  let pair (r : Certificate.Roots) : List ℕ :=
+    match r.demand with
+    | .element _ e => [e, e + 1]
+    | _ => []
   let marks := table.guards.foldr (init := Array.replicate table.nodes.length none) fun g marks =>
     if base.nodes ≤ g.1 then
       marks.modify (g.1 - base.nodes) fun _ =>
@@ -198,41 +232,29 @@ def Scopes.of (table : Graph.Table) (base : Base) : Scopes :=
           (around p).foldl (fun conditioned a => conditioned.modify a (m :: ·)) conditioned
         else conditioned
       | none => conditioned
-  ⟨nodes, table.guards.map fun g => scope table g.1, marks, inside, conditioned,
-    table.nodes.toArray.map fun node => (node.op, node.args.length)⟩
-
-/-- Scope of node `m` of the table, counted from its first, read off `sc`
-where it holds the node and found by `scope` where it does not. -/
-def Scopes.node (sc : Scopes) (table : Graph.Table) (base : Base) (m : ℕ) : Option ℕ :=
-  match sc.nodes[m]? with
-  | some s => s
-  | none => scope table (base.nodes + m)
+  ⟨nodes, marks, inside, conditioned,
+    table.nodes.toArray.map fun node => (node.op, node.args.length),
+    parents, bucketsBy (fun m => (nodes[m]?).join) id fuel (List.range table.nodes.length),
+    table.loops.toArray.map fun L => L.paths.map (·.selector),
+    bucketsBy (rel ·.parent) (·.rows) fuel table.loops,
+    bucketsBy (fun g => scope table g.1) (·.2) fuel table.guards,
+    bucketsBy (rel ·.owner) (·.selector) fuel table.effects,
+    bucketsBy (rel ·.owner) (·.selector) fuel table.calls,
+    bucketsBy (nodeScope ·.2) (·.1) fuel b.rows.zipIdx,
+    bucketsBy (rel ·.1.owner) (·.2.row) fuel (table.calls.zip b.calls),
+    bucketsBy (rel ·.1.parent) (fun p => p.2.start + p.2.rows) fuel (table.loops.zip b.loops),
+    bucketsBy tied pair table.nodes.length b.roots⟩
 
 /-- Marks G reads on each pass of loop `k` of the table, its scopes `sc`, which are its
 children's `rows`, its paths' selectors, the guards of the nodes it holds with the selectors
 of the calls they return from, and the selectors of the effects and calls it runs. -/
-def loopMarks (cx : Context) (table : Graph.Table) (base : Base) (sc : Scopes) (k : ℕ) :
-    List Graph.Rows :=
-  let here (o : Option ℕ) : Bool := o == some (base.loops + k)
-  (table.loops.filter (here ·.parent)).map (·.rows) ++
-    ((table.loops[k]?).map fun L => L.paths.map (·.selector)).getD [] ++
-    ((table.guards.zip sc.guards).filter (·.2 == some k)).map (·.1.2) ++
-    (List.range table.nodes.length).filterMap (fun m =>
-      if sc.node table base m == some k then
-        match ((sc.ops[m]?).map (·.1) : Option Graph.Op) with
-        | some (.returned i) => (cx.calls[i]?).map (·.selector)
-        | _ => none
-      else none) ++
-    (table.effects.filter (here ·.owner)).map (·.selector) ++
-    (table.calls.filter (here ·.owner)).map (·.selector)
-
-/-- Breakpoints at the index of each element of `stream` the roots of
-`b` tie, and past it, which keep that element alone on its class. -/
-def tieBreaks (b : Certificate.Body) (stream : ℕ) : List ℕ :=
-  b.roots.flatMap fun r =>
-    match r.demand with
-    | .element s k => if s == stream then [k, k + 1] else []
-    | _ => []
+def loopMarks (cx : Context) (sc : Scopes) (k : ℕ) : List Graph.Rows :=
+  sc.childRows.getD k [] ++ sc.paths.getD k [] ++ sc.guardRows.getD k [] ++
+    (sc.loopNodes.getD k []).filterMap (fun m =>
+      match ((sc.ops[m]?).map (·.1) : Option Graph.Op) with
+      | some (.returned i) => (cx.calls[i]?).map (·.selector)
+      | _ => none) ++
+    sc.effectRows.getD k [] ++ sc.callRows.getD k []
 
 /-- Global indices on which whether G's run streams an element off `tape` may change: its first,
 past its last, and past the last whose slot is on the tape where its stride runs backward. -/
@@ -281,14 +303,9 @@ def rowForm (lcs : Array LoopClasses) : ℕ → Option ℕ → ℕ × List ℕ
 
 /-- Count of rows from a pass's first that holds every row the checks
 read on a pass of loop `k`, and the row after each, its scopes `sc`. -/
-def loopSpan (table : Graph.Table) (base : Base) (sc : Scopes) (b : Certificate.Body) (k : ℕ)
-    (l : Certificate.Loop) : ℕ :=
-  let here (o : Option ℕ) : Bool := o == some (base.loops + k)
-  let nodes := (b.rows.zipIdx.filter fun (_, m) => sc.node table base m == some k).map (·.1)
-  let calls := ((table.calls.zip b.calls).filter (here ·.1.owner)).map (·.2.row)
-  let runs := ((table.loops.zip b.loops).filter (here ·.1.parent)).map fun (_, m) =>
-    m.start + m.rows
-  (l.block :: nodes ++ calls ++ runs).foldl max 0 + 2
+def loopSpan (sc : Scopes) (k : ℕ) (l : Certificate.Loop) : ℕ :=
+  (l.block :: sc.nodeRows.getD k [] ++ sc.callEnds.getD k [] ++ sc.runEnds.getD k []).foldl max 0
+    + 2
 
 /-- Read on which a pass of `lc` is its run's first, a later one
 before its exit, or its exit, one of the three on each class. -/
@@ -478,7 +495,7 @@ before it, with the classes `first` of a first cut for the run conditions of the
 inside it. Refused where its parent is no earlier loop, where its `rows` reads a column
 of a loop a pass is not in, or where its cut may take more than `cutBound` pieces. -/
 def loopClasses (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base) (sc : Scopes)
-    (b : Certificate.Body) (fixed : List FixedRead) (cutBound : ℕ) (first lcs : Array LoopClasses)
+    (fixed : List FixedRead) (cutBound : ℕ) (first lcs : Array LoopClasses)
     (L : Graph.Loop) (l : Certificate.Loop) (k : ℕ) : Except Refusal LoopClasses := do
   let refuse := Refusal.record index
   let fuel := table.loops.length
@@ -500,7 +517,7 @@ def loopClasses (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
   let dims := outerDims ++ [L.trip + 1]
   let runs := RankIndex.of outerDims.length (outerTree up) runsIn
   let here : LoopClasses :=
-    ⟨l.index, parent, L.trip, l.start, l.block, loopSpan table base sc b k l, dims, runsIn, runs,
+    ⟨l.index, parent, L.trip, l.start, l.block, loopSpan sc k l, dims, runsIn, runs,
       outer, [], [], cutTree dims [], rfl⟩
   let owned (c : ℕ) : Except Refusal (List BoxRead) :=
     match cx.columns[c]? with
@@ -511,25 +528,21 @@ def loopClasses (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
       | some o => columnReads index o (shapeBreaks col.shape) (shapePeriod col.shape)
       | none => pure []
     | none => pure []
-  let marked := (loopMarks cx table base sc k).filterMap fun rows =>
+  let marked := (loopMarks cx sc k).filterMap fun rows =>
     match rows with
     | .marked c => some c
     | _ => none
-  let read := (List.range table.nodes.length).filterMap fun m =>
-    if sc.node table base m == some k then
-      match ((sc.ops[m]?).map (·.1) : Option Graph.Op) with
-      | some (.column c) => some c
-      | _ => none
-    else none
+  let read := (sc.loopNodes.getD k []).filterMap fun m =>
+    match ((sc.ops[m]?).map (·.1) : Option Graph.Op) with
+    | some (.column c) => some c
+    | _ => none
   let rowsReads ← (dedupSorted (marked ++ read).mergeSort).mapM owned
-  let nodeReads ← (List.range table.nodes.length).mapM fun m =>
-    if sc.node table base m == some k then
-      match sc.ops[m]? with
-      | some (.stream, count) =>
-        columnReads index here ((((table.tapes.find? (·.1 == base.nodes + m)).map
-          (tapeBreaks ·.2)).getD (List.range (count + 1))) ++ tieBreaks b (base.nodes + m)) 1
-      | _ => pure []
-    else pure []
+  let nodeReads ← (sc.loopNodes.getD k []).mapM fun m =>
+    match (sc.ops[m]? : Option (Graph.Op × ℕ)) with
+    | some (.stream, count) =>
+      columnReads index here ((((table.tapes.find? (·.1 == base.nodes + m)).map
+        (tapeBreaks ·.2)).getD (List.range (count + 1))) ++ (sc.ties.getD m []).flatten) 1
+    | _ => pure []
   let conditions := innerConditions cx table base sc k
   let ofColumns ← conditions.1.mapM
     (innerColumnReads cx index k here lcs first fuel (sc.inside.getD k []))
@@ -548,9 +561,10 @@ def loopClasses (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
 carry, a stream's bounds or a column that loop owns, which `innerReads` reads off a first cut. -/
 def Scopes.deep (sc : Scopes) (cx : Context) (table : Graph.Table) (base : Base)
     (b : Certificate.Body) : Bool :=
+  let loops := b.loops.toArray
   (List.range table.loops.length).any fun k =>
-    let around := ((outward table base table.loops.length (some k)).filterMap id).filterMap
-      fun p => (b.loops[p]?).map (·.index)
+    let around := ((outwardIn sc.parents table.loops.length (some k)).filterMap id).filterMap
+      fun p => (loops[p]?).map (·.index)
     let conditions := innerConditions cx table base sc k
     !conditions.2.isEmpty ||
       conditions.1.any fun c => (cx.columns[c]?).any (!around.contains ·.owner)
@@ -562,10 +576,10 @@ pieces. Where a loop reads a run condition that only the runs of a loop inside i
 def passClasses (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
     (b : Certificate.Body) (fixed : List FixedRead) (cutBound : ℕ) :
     Except Refusal (Array LoopClasses) := do
-  let sc := Scopes.of table base
+  let sc := Scopes.of table base b
   let cut (first : Array LoopClasses) : Except Refusal (Array LoopClasses) :=
     (table.loops.zip b.loops).zipIdx.foldlM (init := #[]) fun lcs ((L, l), k) => do
-      pure (lcs.push (← loopClasses cx index table base sc b fixed cutBound first lcs L l k))
+      pure (lcs.push (← loopClasses cx index table base sc fixed cutBound first lcs L l k))
   let first ← cut #[]
   if sc.deep cx table base b then cut first else pure first
 

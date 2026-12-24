@@ -548,9 +548,12 @@ theorem locate_box {env : Env}
   simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
     Option.some.injEq] at hb
   obtain ⟨m, hm, E, hEm, rfl⟩ := hb
-  obtain ⟨qm, z, hz, hpre, hloc⟩ := locate_out h hlen target r.scope hm hq
+  rw [outwardIn_eq env.parents_eq] at hEm
+  have hfind := hm
+  rw [Env.meet_eq] at hfind
+  obtain ⟨qm, z, hz, hpre, hloc⟩ := locate_out h hlen target r.scope hfind hq
   have hmem : m ∈ outward env.table env.base env.table.loops.length target := by
-    simpa using List.find?_some hm
+    simpa using List.find?_some hfind
   have hkept := passList_length h hlen hz
   have hsingles : E.map (fun l => (⟨((env.lcs[l]?).map (·.trip)).getD 0, 1, 1⟩ :
       Progression)) = (E.map fun l => ((env.lcs[l]?).map (·.trip)).getD 0).map

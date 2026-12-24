@@ -370,44 +370,98 @@ def passSpan (table : Graph.Table) (base : Base) (b : Certificate.Body) (k : ℕ
     m.start + m.rows
   (l.block :: nodes ++ calls ++ runs).foldl max 0 + 2
 
-/-- `Scopes.of` gives each node the scope `scope` finds for it. -/
-theorem Scopes.node_of (table : Graph.Table) (base : Base) (m : ℕ) :
-    (Scopes.of table base).node table base m = scope table (base.nodes + m) := by
-  by_cases hm : m < table.nodes.length <;> simp [Scopes.node, Scopes.of, hm]
+/-- Breakpoints at the index of each element of `stream` the roots of
+`b` tie, and past it, which keep that element alone on its class. -/
+def tieBreaks (b : Certificate.Body) (stream : ℕ) : List ℕ :=
+  b.roots.flatMap fun r =>
+    match r.demand with
+    | .element s k => if s == stream then [k, k + 1] else []
+    | _ => []
 
 /-- `Scopes.of` reads each node's op and argument count off the table. -/
-@[simp] theorem Scopes.ops_of (table : Graph.Table) (base : Base) (m : ℕ) :
-    (Scopes.of table base).ops[m]? =
+@[simp] theorem Scopes.ops_of (table : Graph.Table) (base : Base) (b : Certificate.Body)
+    (m : ℕ) :
+    (Scopes.of table base b).ops[m]? =
       (table.nodes[m]?).map fun node => (node.op, node.args.length) := by
   simp only [Scopes.of, Array.getElem?_map, List.getElem?_toArray]
 
-/-- Guards of `gs` that `f` places in loop `k`, read off the list of
-their places, are those `f` places there, in their order. -/
-theorem zip_guards (gs : List (ℕ × Graph.Rows)) (f : ℕ × Graph.Rows → Option ℕ) (k : ℕ) :
-    ((gs.zip (gs.map f)).filter (·.2 == some k)).map (·.1.2) =
-      (gs.filter fun g => f g == some k).map (·.2) := by
-  induction gs with
+/-- Owner or parent `o`, counted from a table's first loop `first`,
+is the table's loop `k` exactly where `o` is `first + k`. -/
+theorem rel_beq (first k : ℕ) (o : Option ℕ) :
+    ((o.bind fun p => if first ≤ p then some (p - first) else none) == some k) =
+      (o == some (first + k)) := by
+  cases o with
+  | none => rfl
+  | some p =>
+    by_cases hp : first ≤ p
+    · simp only [Option.bind_some, hp, ↓reduceIte, Option.some_beq_some]
+      apply Bool.eq_iff_iff.mpr
+      simp only [beq_iff_eq]
+      omega
+    · simp only [Option.bind_some, hp, ↓reduceIte, Option.some_beq_some]
+      apply Bool.eq_iff_iff.mpr
+      simp only [reduceCtorEq, false_iff, beq_iff_eq]
+      omega
+
+/-- Nodes `Scopes.of` files under loop `k` are those in its scope, in order. -/
+theorem Scopes.loopNodes_of (table : Graph.Table) (base : Base) (b : Certificate.Body) {k : ℕ}
+    (hk : k < table.loops.length) :
+    (Scopes.of table base b).loopNodes.getD k [] =
+      (List.range table.nodes.length).filter fun m => scope table (base.nodes + m) == some k := by
+  simp only [Scopes.of]
+  rw [bucketsBy_getD _ _ _ _ hk, List.map_id_fun, id_eq]
+  apply List.filter_congr
+  intro m hm
+  simp [List.mem_range.mp hm]
+
+/-- Breakpoints `Scopes.of` files under node `m` are those `tieBreaks` gives its elements. -/
+theorem Scopes.ties_of (table : Graph.Table) (base : Base) (b : Certificate.Body) {m : ℕ}
+    (hm : m < table.nodes.length) :
+    ((Scopes.of table base b).ties.getD m []).flatten = tieBreaks b (base.nodes + m) := by
+  simp only [Scopes.of]
+  rw [bucketsBy_getD _ _ _ _ hm]
+  unfold tieBreaks
+  induction b.roots with
   | nil => rfl
-  | cons g gs ih =>
-    by_cases hg : (f g == some k) = true
-    · simp only [List.map_cons, List.zip_cons_cons, List.filter_cons, hg, ↓reduceIte, ih]
-    · simp only [List.map_cons, List.zip_cons_cons, List.filter_cons, hg, ↓reduceIte, ih,
-        Bool.false_eq_true]
+  | cons r rs ih =>
+    rw [List.flatMap_cons, ← ih, List.filter_cons]
+    rcases hd : r.demand with _ | _ | _ | _ | _ | ⟨s, e⟩
+    all_goals simp
+    by_cases hs : base.nodes ≤ s
+    · by_cases he : s = base.nodes + m
+      · subst he
+        simp [hd]
+      · have : s - base.nodes ≠ m := by omega
+        simp [hs, this, he]
+    · have : s ≠ base.nodes + m := by omega
+      simp [hs, this]
 
 /-- `loopMarks` on the table's scopes are the marks `marksOn` reads. -/
-theorem loopMarks_of (cx : Context) (table : Graph.Table) (base : Base) (k : ℕ) :
-    loopMarks cx table base (Scopes.of table base) k = marksOn cx table base k := by
+theorem loopMarks_of (cx : Context) (table : Graph.Table) (base : Base) (b : Certificate.Body)
+    {k : ℕ} (hk : k < table.loops.length) :
+    loopMarks cx (Scopes.of table base b) k = marksOn cx table base k := by
   unfold loopMarks marksOn
-  simp only [Scopes.node_of, Scopes.ops_of, Option.map_map, Function.comp_def]
-  simp only [Scopes.of, zip_guards]
+  rw [Scopes.loopNodes_of table base b hk, List.filterMap_filter]
+  simp only [Scopes.ops_of, Option.map_map, Function.comp_def]
+  simp only [Scopes.of]
+  rw [bucketsBy_getD _ _ _ _ hk, bucketsBy_getD _ _ _ _ hk, bucketsBy_getD _ _ _ _ hk,
+    bucketsBy_getD _ _ _ _ hk]
+  simp only [rel_beq, Array.getD_eq_getD_getElem?, Array.getElem?_map, List.getElem?_toArray]
   rfl
 
 /-- `loopSpan` on the table's scopes is `passSpan`. -/
-theorem loopSpan_of (table : Graph.Table) (base : Base) (b : Certificate.Body) (k : ℕ)
-    (l : Certificate.Loop) :
-    loopSpan table base (Scopes.of table base) b k l = passSpan table base b k l := by
+theorem loopSpan_of (table : Graph.Table) (base : Base) (b : Certificate.Body) {k : ℕ}
+    (hk : k < table.loops.length) (l : Certificate.Loop) :
+    loopSpan (Scopes.of table base b) k l = passSpan table base b k l := by
   unfold loopSpan passSpan
-  simp only [Scopes.node_of]
+  simp only [Scopes.of]
+  rw [bucketsBy_getD _ _ _ _ hk, bucketsBy_getD _ _ _ _ hk, bucketsBy_getD _ _ _ _ hk]
+  have hnode : ∀ m, ((List.range table.nodes.length).toArray.map
+      (fun m => scope table (base.nodes + m)))[m]?.getD (scope table (base.nodes + m)) =
+      scope table (base.nodes + m) := by
+    intro m
+    by_cases hm : m < table.nodes.length <;> simp [hm]
+  simp only [hnode, rel_beq]
 
 /-- Each group of reads `innerReads` gives is a `columnReads`
 of its loop or moves along no more than that loop's counters. -/
@@ -491,8 +545,8 @@ the boxes of its parent its `rows` marks. Its cut reads the ends of its runs and
 stream and fixed column of Π read on its passes, and its classes are the boxes of that cut. -/
 theorem loopClasses_ok {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
     {b : Certificate.Body} {first pre : Array LoopClasses} {L : Graph.Loop}
-    {l : Certificate.Loop} {k : ℕ} {lc : LoopClasses}
-    (h : loopClasses cx index table base (Scopes.of table base) b fixed cutBound first pre L l k =
+    {l : Certificate.Loop} {k : ℕ} {lc : LoopClasses} (hk : k < table.loops.length)
+    (h : loopClasses cx index table base (Scopes.of table base b) fixed cutBound first pre L l k =
       .ok lc) :
     ∃ (parent : Option ℕ) (runsIn : List (List Progression)) (here : LoopClasses)
       (rowsReads nodeReads : List (List BoxRead)) (reads : List BoxRead),
@@ -544,8 +598,8 @@ theorem loopClasses_ok {cx : Context} {index : ℕ} {table : Graph.Table} {base 
         tree := cutTree here.dims reads
         tree_eq := rfl } := by
   unfold loopClasses at h
-  simp only [loopMarks_of, loopSpan_of, Scopes.node_of, Scopes.ops_of, Option.map_map,
-    Function.comp_def] at h
+  simp only [loopMarks_of cx table base b hk, loopSpan_of table base b hk,
+    Scopes.loopNodes_of table base b hk, Scopes.ops_of, Option.map_map, Function.comp_def] at h
   obtain ⟨⟨⟩, hreq0, h⟩ := bind_ok.mp h
   rw [require_ok] at hreq0
   have hpar : ∀ p, L.parent = some p → base.loops ≤ p ∧ p - base.loops < k := by
@@ -587,17 +641,20 @@ theorem loopClasses_ok {cx : Context} {index : ℕ} {table : Graph.Table} {base 
       · exact .inl (List.mem_filterMap.mpr ⟨_, hm, rfl⟩)
       · obtain ⟨node, hnode, hnop⟩ := Option.map_eq_some_iff.mp hop
         have hm : m < table.nodes.length := (List.getElem?_eq_some_iff.mp hnode).1
-        refine .inr (List.mem_filterMap.mpr ⟨m, List.mem_range.mpr hm, ?_⟩)
-        simp only [hsc, beq_self_eq_true, ↓reduceIte, hnode, Option.map_some, hnop])
+        refine .inr (List.mem_filterMap.mpr
+          ⟨m, List.mem_filter.mpr ⟨List.mem_range.mpr hm, by simp [hsc]⟩, ?_⟩)
+        simp only [hnode, Option.map_some, hnop])
     refine ⟨rs, hrs, ?_⟩
     simp only [hcol] at hM'
     rw [ho] at hM'
     exact hM'
   · intro m node hsc hnode hop
     have hm : m < table.nodes.length := (List.getElem?_eq_some_iff.mp hnode).1
-    obtain ⟨rs, hrs, hM'⟩ := mapM_each _ hnodes m (List.mem_range.mpr hm)
+    obtain ⟨rs, hrs, hM'⟩ := mapM_each _ hnodes m
+      (List.mem_filter.mpr ⟨List.mem_range.mpr hm, by simp [hsc]⟩)
     refine ⟨rs, List.mem_append_left _ (List.mem_append_left _ hrs), ?_⟩
-    simp only [hsc, beq_self_eq_true, ↓reduceIte, hnode, Option.map_some, hop] at hM'
+    simp only [hnode, Option.map_some, hop] at hM'
+    rw [Scopes.ties_of table base b hm] at hM'
     exact hM'
   · have hown : ∀ (col : Graph.Column) (o here : LoopClasses),
         (if col.owner == l.index then some here
@@ -626,10 +683,7 @@ theorem loopClasses_ok {cx : Context} {index : ℕ} {table : Graph.Table} {base 
     · rcases List.mem_append.mp hrs with hrs | hrs
       · obtain ⟨m, -, hM'⟩ := mapM_ok_mem hnodes rs hrs
         split at hM'
-        · split at hM'
-          · exact .inr (.inl ⟨_, _, _, .inl rfl, hM'⟩)
-          · simp only [pure, Except.pure, Except.ok.injEq] at hM'
-            exact .inl hM'.symm
+        · exact .inr (.inl ⟨_, _, _, .inl rfl, hM'⟩)
         · simp only [pure, Except.pure, Except.ok.injEq] at hM'
           exact .inl hM'.symm
       · obtain ⟨cg, hcg, hrscg⟩ := List.mem_flatten.mp hrs
@@ -651,19 +705,19 @@ theorem passClasses_at {cx : Context} {index : ℕ} {table : Graph.Table} {base 
     (hlen : b.loops.length = table.loops.length) :
     lcs.size = table.loops.length ∧ ∃ first : Array LoopClasses,
       ∀ k (hk : k < table.loops.length) (hl : k < lcs.size),
-        loopClasses cx index table base (Scopes.of table base) b fixed cutBound first
+        loopClasses cx index table base (Scopes.of table base b) fixed cutBound first
           (lcs.extract 0 k) table.loops[k] (b.loops[k]'(hlen ▸ hk)) k = .ok lcs[k] := by
   have hcut : ∀ (first lcs : Array LoopClasses),
       (table.loops.zip b.loops).zipIdx.foldlM (init := #[]) (fun lcs ((L, l), k) => do
-        pure (lcs.push (← loopClasses cx index table base (Scopes.of table base) b fixed
+        pure (lcs.push (← loopClasses cx index table base (Scopes.of table base b) fixed
           cutBound first lcs L l k))) = .ok lcs →
       lcs.size = table.loops.length ∧ ∀ k (hk : k < table.loops.length) (hl : k < lcs.size),
-        loopClasses cx index table base (Scopes.of table base) b fixed cutBound first
+        loopClasses cx index table base (Scopes.of table base b) fixed cutBound first
           (lcs.extract 0 k) table.loops[k] (b.loops[k]'(hlen ▸ hk)) k = .ok lcs[k] := by
     intro first lcs h
     obtain ⟨ext, rfl, hext, hall⟩ := foldlM_push
       (fun lcs (x : (Graph.Loop × Certificate.Loop) × ℕ) =>
-        loopClasses cx index table base (Scopes.of table base) b fixed cutBound first lcs x.1.1
+        loopClasses cx index table base (Scopes.of table base b) fixed cutBound first lcs x.1.1
           x.1.2 x.2) _ _ _ h
     have hz : (table.loops.zip b.loops).zipIdx.length = table.loops.length := by simp [hlen]
     refine ⟨by simp [hext, hz], fun k hk hl => ?_⟩
@@ -694,7 +748,7 @@ theorem span_at {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
     lcs[k].span = passSpan table base b k (b.loops[k]'(hlen ▸ hk)) := by
   obtain ⟨-, _, hat⟩ := passClasses_at h hlen
   obtain ⟨_, _, _, _, _, _, -, -, -, -, hhere, -, -, -, -, hlc⟩ :=
-    loopClasses_ok (hat k hk hkl)
+    loopClasses_ok hk (hat k hk hkl)
   rw [hlc, hhere]
 
 /-- Where `passClasses` accepts, each loop's parent comes before it. -/
@@ -705,7 +759,7 @@ theorem passClasses_parents {cx : Context} {index : ℕ} {table : Graph.Table} {
   obtain ⟨hsize, _, hat⟩ := passClasses_at h hlen
   intro j hj q hq
   obtain ⟨parent, _, here, _, _, _, hparent, hpar, -, -, hhere, -, -, -, -, hlc⟩ :=
-    loopClasses_ok (hat j (by omega) hj)
+    loopClasses_ok (by omega) (hat j (by omega) hj)
   rw [hlc, hhere] at hq
   simp only at hq
   subst hparent
@@ -720,7 +774,7 @@ theorem classes_cut {cx : Context} {index : ℕ} {table : Graph.Table} {base : B
     ∀ C ∈ lcs[p].classes, C.box ∈ cutBox lcs[p].dims lcs[p].reads := by
   obtain ⟨hsize, _, hat⟩ := passClasses_at h hlen
   obtain ⟨parent, runsIn, here, rowsReads, nodeReads, reads, -, -, -, -, -, -, -, -, -, hlc⟩ :=
-    loopClasses_ok (hat p (by omega) hp)
+    loopClasses_ok (by omega) (hat p (by omega) hp)
   intro C hC
   rw [hlc] at hC ⊢
   obtain ⟨B, hB, rfl⟩ := List.mem_map.mp hC
@@ -780,7 +834,7 @@ theorem loop_at {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
     (0, []) (fun f₁ f₂ => by cases f₁ <;> cases f₂ <;> rfl)
     (fun _ _ lc hlc => by simp [rowForm, hlc]) (fun _ _ hlc => by simp [rowForm, hlc])
   obtain ⟨parent, runsIn, here, rowsReads, nodeReads, reads, hparent, hpar, hruns, hnone, hhere,
-    hcols, hstreams, hconv, hreads, hlc⟩ := loopClasses_ok (hat k hk hkl)
+    hcols, hstreams, hconv, hreads, hlc⟩ := loopClasses_ok hk (hat k hk hkl)
   subst hparent
   have hfuel : table.loops.length = (table.loops.length - 1) + 1 := by omega
   have hpk : ∀ p, table.loops[k].parent.map (· - base.loops) = some p → p < k := by
@@ -966,7 +1020,7 @@ theorem runs_at {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
   obtain ⟨hsize, _, hat⟩ := passClasses_at h hlen
   have hkt : k < table.loops.length := by omega
   obtain ⟨parent, runsIn, here, rowsReads, nodeReads, reads, -, -, -, -, hhere, -, -, -, -, hlc⟩ :=
-    loopClasses_ok (hat k hkt hk)
+    loopClasses_ok hkt (hat k hkt hk)
   obtain ⟨-, -, -, -, -, -, htop, hpar, hruns, -⟩ := loop_at h hlen hkt hk
   have hdims : lcs[k].dims = ((parent.bind ((lcs.extract 0 k)[·]?)).map (·.dims)).getD [] ++
       [lcs[k].trip + 1] := by

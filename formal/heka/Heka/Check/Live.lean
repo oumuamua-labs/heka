@@ -180,6 +180,9 @@ structure Env where
   needs_eq : needs = keyedBy (·.1) base.nodes table.nodes.length body.needs
   cells : Array (Option Certificate.Place)
   cells_eq : cells = keyedBy (·.index) base.nodes table.nodes.length body.cells
+  /-- Parent of each loop, counted from the table's first, read at each step out of a loop. -/
+  parents : Array (Option ℕ)
+  parents_eq : parents = table.loops.toArray.map fun L => L.parent.map (· - base.loops)
 
 def Env.of (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
     (body : Certificate.Body) (lcs : Array LoopClasses) : Env :=
@@ -203,7 +206,9 @@ def Env.of (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
     needs := keyedBy (·.1) base.nodes table.nodes.length body.needs
     needs_eq := rfl
     cells := keyedBy (·.index) base.nodes table.nodes.length body.cells
-    cells_eq := rfl }
+    cells_eq := rfl
+    parents := table.loops.toArray.map fun L => L.parent.map (· - base.loops)
+    parents_eq := rfl }
 
 /-- Node `k` read off `nodes` is the table's node `k`. -/
 @[simp] theorem Env.nodes_getElem? (env : Env) (k : ℕ) :
@@ -453,14 +458,14 @@ def LiveRead.of (scope : Option ℕ) (box : List Progression) (off : ℕ) :
 
 /-- Innermost scope holding both scope `a` and scope `b`, out along their loops' parents. -/
 def Env.meet (env : Env) (a b : Option ℕ) : Option (Option ℕ) :=
-  (outward env.table env.base env.table.loops.length a).find?
-    (outward env.table env.base env.table.loops.length b).contains
+  (outwardIn env.parents env.table.loops.length a).find?
+    (outwardIn env.parents env.table.loops.length b).contains
 
 /-- Box of the passes of scope `target` that read `r` reaches from its box,
 out to the scope holding both and in through the exit of each loop below it. -/
 def Env.readBox (env : Env) (r : LiveRead) (target : Option ℕ) : Option (List Progression) := do
   let fuel := env.table.loops.length
-  let down := outward env.table env.base fuel target
+  let down := outwardIn env.parents fuel target
   let meet ← env.meet r.scope target
   let entered ← (down.takeWhile (· != meet)).reverse.mapM id
   let kept := ((meet.bind fun l => env.lcs[l]?).map (·.dims.length)).getD 0
@@ -559,7 +564,7 @@ def Env.classReads (env : Env) (k c : ℕ) : Except Refusal (List LiveRead) := d
     let some Q := D.getLast? | pure []
     let starts : List LiveRead := match Q.contains 0, L.states[si]? with
       | true, some st =>
-        (LiveRead.of (parentOf env.table env.base l) D.dropLast
+        (LiveRead.of (env.parents[l]?).join D.dropLast
           (((env.lcs[l]?).map (·.start)).getD 0) st.start).toList
       | _, _ => []
     let some J := Q.inter ⟨1, 1, L.trip⟩ | pure starts

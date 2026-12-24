@@ -83,6 +83,42 @@ def iterations (cx : Context) (index : ℕ) (table : Graph.Table) (base : Base)
         run := run + 1
     pure ⟨f.its.push iters, f.exits.push exits⟩
 
+/-- Index among `table`'s loops of loop `k`'s parent, `none` at table top. -/
+def parentOf (table : Graph.Table) (base : Base) (k : ℕ) : Option ℕ :=
+  (table.loops[k]?).bind fun L => L.parent.map (· - base.loops)
+
+/-- Scopes from `scope` out to table top, `scope` first, with `fuel` steps out. -/
+def outward (table : Graph.Table) (base : Base) : ℕ → Option ℕ → List (Option ℕ)
+  | _, none => [none]
+  | 0, some k => [some k]
+  | fuel + 1, some k => some k :: outward table base fuel (parentOf table base k)
+
+/-- Parent read off the parents of `table`'s loops is the one `parentOf` finds. -/
+theorem parents_join {parents : Array (Option ℕ)} {table : Graph.Table} {base : Base}
+    (h : parents = table.loops.toArray.map fun L => L.parent.map (· - base.loops)) (k : ℕ) :
+    (parents[k]?).join = parentOf table base k := by
+  subst h
+  rw [Array.getElem?_map, List.getElem?_toArray]
+  unfold parentOf
+  cases table.loops[k]? <;> rfl
+
+/-- Walk out along the parents of `table`'s loops is the walk `outward` makes. -/
+theorem outwardIn_eq {parents : Array (Option ℕ)} {table : Graph.Table} {base : Base}
+    (h : parents = table.loops.toArray.map fun L => L.parent.map (· - base.loops)) (fuel : ℕ)
+    (s : Option ℕ) : outwardIn parents fuel s = outward table base fuel s := by
+  induction fuel generalizing s with
+  | zero => cases s <;> rfl
+  | succ fuel ih =>
+    cases s with
+    | none => rfl
+    | some k => simp only [outwardIn, outward, parents_join h, ih]
+
+/-- `meet` finds the scope searching the walks `outward` makes finds. -/
+theorem Env.meet_eq (env : Env) (a b : Option ℕ) :
+    env.meet a b = (outward env.table env.base env.table.loops.length a).find?
+      (outward env.table env.base env.table.loops.length b).contains := by
+  simp only [Env.meet, outwardIn_eq env.parents_eq]
+
 end Heka.Check
 
 namespace Heka.Sound

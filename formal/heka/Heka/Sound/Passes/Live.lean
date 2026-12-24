@@ -721,7 +721,8 @@ theorem classReads_cover (hcx : cx = Context.of cx.graph)
   unfold Env.classReads at hcr
   unfold Env.stepReads
   rw [Env.nodes_getElem?] at hcr
-  simp only [env.args_at hk, List.size_toArray, List.getElem?_toArray] at hcr
+  simp only [env.args_at hk, List.size_toArray, List.getElem?_toArray,
+    parents_join env.parents_eq] at hcr
   rw [show env.table.nodes[k]? = some table.nodes[k] from List.getElem?_eq_getElem hk] at hcr ⊢
   simp only [hsc, classBox_eq (env := env) rfl, elcs] at hcr ⊢
   rw [hD] at hcr

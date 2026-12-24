@@ -65,7 +65,8 @@ theorem meet_ahead {env : Env} {fixed : List FixedRead}
   have hsize := (passClasses_at hp hlen).1
   have hpb := passClasses_parents hp hlen
   have hfind : (outward env.table env.base env.table.loops.length S).find?
-      (outward env.table env.base env.table.loops.length target).contains = some meet := hmeet
+      (outward env.table env.base env.table.loops.length target).contains = some meet := by
+    rwa [Env.meet_eq] at hmeet
   have hmS := List.mem_of_find?_eq_some hfind
   have hmt : meet ∈ outward env.table env.base env.table.loops.length target := by
     simpa using List.find?_some hfind
@@ -203,7 +204,8 @@ theorem copiesClasses_read {env : Env} {t : Table} {fs : List FixedColumn} (hfs 
           by_contra hge
           rw [passList_past (by omega)] at hqx
           simp at hqx
-        obtain ⟨qm, z, hz, hpre, -⟩ := locate_out hp hlen _ R.scope hmeet hqx
+        obtain ⟨qm, z, hz, hpre, -⟩ :=
+          locate_out hp hlen _ R.scope (by rwa [Env.meet_eq] at hmeet) hqx
         have hzlen := passList_length hp hlen hz
         have hzx : z = x.take (((meet.bind fun l => env.lcs[l]?).map (·.dims.length)).getD 0) := by
           rw [← hzlen]

@@ -158,6 +158,45 @@ theorem keyedAt_eq {α : Type} {keyed : Array (Option α)} {key : α → ℕ} {b
     keyedAt (keyedBy key base size xs) key base xs m = xs.find? (key · == m) :=
   keyedAt_eq rfl m
 
+/-- Items of `xs` filed by `key` in `size` buckets, each mapped by `f` and kept in
+list order, built in one pass where a check would filter `xs` once for each key. -/
+def bucketsBy {α β : Type} (key : α → Option ℕ) (f : α → β) (size : ℕ) (xs : List α) :
+    Array (List β) :=
+  xs.foldr (init := Array.replicate size []) fun x a =>
+    match key x with
+    | some k => a.modify k (f x :: ·)
+    | none => a
+
+/-- `bucketsBy` has `size` buckets, the `k`th mapping the items of `xs` that `key` files there. -/
+theorem bucketsBy_getElem? {α β : Type} (key : α → Option ℕ) (f : α → β) (size : ℕ)
+    (xs : List α) (k : ℕ) :
+    (bucketsBy key f size xs)[k]? =
+      if k < size then some ((xs.filter (key · == some k)).map f) else none := by
+  induction xs with
+  | nil => simp [bucketsBy, Array.getElem?_replicate]
+  | cons x xs ih =>
+    simp only [bucketsBy] at ih ⊢
+    rw [List.foldr_cons]
+    split
+    · rename_i j hj
+      rw [Array.getElem?_modify, ih]
+      by_cases hjk : j = k
+      · subst hjk
+        by_cases hs : j < size <;> simp [hj, hs]
+      · have hne : (key x == some k) = false := by simp [hj, hjk]
+        simp [hjk, hne]
+    · rename_i hj
+      rw [ih]
+      have hne : (key x == some k) = false := by simp [hj]
+      simp [hne]
+
+/-- Bucket `k` of `bucketsBy`, below `size`, maps the items of `xs` that `key` files there. -/
+theorem bucketsBy_getD {α β : Type} (key : α → Option ℕ) (f : α → β) (size : ℕ) (xs : List α)
+    {k : ℕ} (hk : k < size) :
+    (bucketsBy key f size xs).getD k [] = (xs.filter (key · == some k)).map f := by
+  rw [Array.getD_eq_getD_getElem?, bucketsBy_getElem?]
+  simp [hk]
+
 section Types
 
 def towerBits : Graph.Tower → ℕ
@@ -273,10 +312,6 @@ def scope (table : Graph.Table) (n : ℕ) : Option ℕ :=
     L.nodes.1 ≤ n && n < L.nodes.1 + L.nodes.2
   holding.getLast?.map (·.2)
 
-/-- The index among `table`'s loops of loop `k`'s parent, `none` at table top. -/
-def parentOf (table : Graph.Table) (base : Base) (k : ℕ) : Option ℕ :=
-  (table.loops[k]?).bind fun L => L.parent.map (· - base.loops)
-
 /-- The inputs of G's table `table`, whose first node is `first`, in slot order: the order in which
 G's `bind` gives them a call's arguments. -/
 def inputsBySlot (table : Graph.Table) (first : ℕ) : List ℕ :=
@@ -314,11 +349,12 @@ def Iteration.index (it : Iteration) : ℕ := (it.inside.head?.map (·.2)).getD 
 /-- The iteration's place in its run: 0 for the first, the loop's `trip` for the exit. -/
 def Iteration.counter (it : Iteration) (L : Graph.Loop) : ℕ := it.index % (L.trip + 1)
 
-/-- The scopes from `scope` out to table top, `scope` first, with `fuel` steps out. -/
-def outward (table : Graph.Table) (base : Base) : ℕ → Option ℕ → List (Option ℕ)
+/-- Scopes from `scope` out to table top, `scope` first, with `fuel` steps out,
+each loop's parent read off `parents`, which holds the parent of every loop. -/
+def outwardIn (parents : Array (Option ℕ)) : ℕ → Option ℕ → List (Option ℕ)
   | _, none => [none]
   | 0, some k => [some k]
-  | fuel + 1, some k => some k :: outward table base fuel (parentOf table base k)
+  | fuel + 1, some k => some k :: outwardIn parents fuel (parents[k]?).join
 
 end Frames
 
