@@ -34,6 +34,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- The Keccak chiplet's lanes as its linking endpoint keys them, lane by lane. -/
 def laneSlots : List Slot :=
   (List.range 25).map fun lane => .column (HekateKeccak.getLaneCol (lane % 5) (lane / 5))
@@ -56,7 +58,7 @@ linking endpoint of a table that `natives` accepts, which `sameTable` holds to t
 at some count of blocks. No seat answers on that bus, because a seat answers only on its own
 table's buses. -/
 theorem native_response {g : Graph} {π : Program} {c : Certificate}
-    (hcheck : check g π c = .ok ()) (h : Heights) {p : Placed} (hp : p ∈ π.placed h)
+    (hcheck : check g π c cutBound = .ok ()) (h : Heights) {p : Placed} (hp : p ∈ π.placed h)
     (hb : p.busId = HekateKeccak.busId) (hs : p.spec.rankSide = some .response) :
     ∃ blocks, sameTable p.index p.table (HekateKeccak.table blocks) = .ok () ∧
       p.spec = HekateKeccak.linkingSpec := by
@@ -83,9 +85,10 @@ theorem native_response {g : Graph} {π : Program} {c : Certificate}
     obtain ⟨_, _, _, hseats⟩ := program_tiles hrun
     obtain ⟨i, hi, hlo, hhi⟩ := seat_cover hrun he'
     obtain ⟨calls, hc⟩ := hseats i hi
-    obtain ⟨-, -, -, -, -, -, -, -, nc, frames, lv, opens, -, -, -, -, -, -, -, -, -, -, -, -,
-      hbusOk, -⟩ := checkSeat_ok hc
-    obtain ⟨reqs, ans, hreqs, hans, hnext, hall⟩ := seat_endpoint hbusOk
+    obtain ⟨-, -, -, hrec, -, -, -, -, nc, lcs, cl, opens, -, -, hadm, hord, hlcs, -, -,
+      -, -, -, -, -, -, hbusOk, -⟩ := checkSeat_ok hc
+    obtain ⟨reqs, ans, hreqs, hans, hnext, hall⟩ :=
+      seat_endpoint hbusOk rfl hlcs (records_loops hrec) rfl hord hadm
     obtain ⟨k, rfl⟩ : ∃ k, e = (seated (Context.of g).graph c q)[i].offsets.endpoints + k :=
       ⟨e - (seated (Context.of g).graph c q)[i].offsets.endpoints, by omega⟩
     have hk : k < (reqs.flatMap (·.1) ++ ans).length := by omega
@@ -105,7 +108,8 @@ theorem native_response {g : Graph} {π : Program} {c : Certificate}
     · obtain ⟨-, -, hbw⟩ := answers_buses hans _ hw
       rw [← hbus₀, hb] at hbw
       have hapart := native_apart
-        (y := (seatEnv (Context.of g) (seated (Context.of g).graph c q)[i] frames).table.name) hm
+        (y := (seatEnv (Context.of g) (seated (Context.of g).graph c q)[i] lcs).table.name)
+        hm
       rcases hbw with hbw | hbw | hbw
       · exact hapart.1 hbw
       · exact hapart.2.1 hbw
@@ -134,16 +138,16 @@ theorem keccak_emits {p : Placed} {blocks : ℕ}
 block of a table of Π that `natives` accepts for it. On the call's row, the call's result slots
 read as the block's lanes on its first row. On the row after, they read as its lanes on its last
 row. -/
-theorem native_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g π c = .ok ())
+theorem native_link {g : Graph} {π : Program} {c : Certificate}
+    (hcheck : check g π c cutBound = .ok ())
     {h : Heights} {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π h pub T)
-    {q i : ℕ} (hi : i < (seated g c q).length) {frames : Frames}
-    (hiter : iterations (Context.of g) (seated g c q)[i].index (seated g c q)[i].table
-      (base g (seated g c q)[i].index) (seated g c q)[i].body = .ok frames)
+    {q i : ℕ} (hi : i < (seated g c q).length)
+    {lcs : Array LoopClasses} (hlcs : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs)
     {reqs : List (List Wanted × ℕ)}
-    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] frames).table.calls.zipIdx.mapM (fun x =>
-      requests (seatEnv (Context.of g) (seated g c q)[i] frames) (seated g c q)[i].body
+    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
+      requests (seatEnv (Context.of g) (seated g c q)[i] lcs) (seated g c q)[i].body
         (seated g c q)[i].offsets (seated g c q)[i].height x.1
-        ((seatEnv (Context.of g) (seated g c q)[i] frames).base.calls + x.2)) = .ok reqs)
+        ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + x.2)) = .ok reqs)
     {ci : ℕ} (hcr : ci < reqs.length) {resSl : List (List Slot)} {L : List ℕ} {a : ℕ}
     (hes : reqs[ci].1 = [⟨HekateKeccak.busId, .request, resSl.flatten,
       everyBlock (seated g c q)[i].height (L.flatMap fun r => [r + a, r + a + 1])⟩])
@@ -168,7 +172,8 @@ theorem native_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check
   simp only [hes, List.getElem_cons_zero, Nat.add_zero] at hw
   set pos := blockStart reqs (fun r : List Wanted × ℕ => r.1) ci with hposdef
   obtain ⟨hpos, hWpos⟩ := List.getElem?_eq_some_iff.mp hw
-  obtain ⟨hq, n, opens, reqs', ans, -, -, hreqs', -, hW⟩ := wanted_placed hcheck hlen hi hiter
+  obtain ⟨hq, n, opens, reqs', ans, -, -, hreqs', -, hW⟩ :=
+    wanted_placed hcheck hlen hi hlcs
   rw [hreqs, Except.ok.injEq] at hreqs'
   subst hreqs'
   have hposW : pos < (reqs.flatMap (·.1) ++ ans).length := by
@@ -320,8 +325,12 @@ theorem requests_model {env : Env} {b : Certificate.Body} {o : Certificate.Offse
   | some n => exact ⟨n, rfl⟩
   | none =>
     unfold requests at hr
-    simp only [hc, hn, hm] at hr
-    obtain ⟨native, hnat, -⟩ := bind_ok.mp hr
+    simp only at hr
+    obtain ⟨frames, -, hr⟩ := bind_ok.mp hr
+    obtain ⟨ends, hends, -⟩ := bind_ok.mp hr
+    unfold callEnds at hends
+    simp only [hc, hn, hm] at hends
+    obtain ⟨native, hnat, -⟩ := bind_ok.mp hends
     cases hnat
 
 theorem permute_length (a : List (BitVec 64)) : (Keccak.permute a).length = 25 := by

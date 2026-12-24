@@ -36,13 +36,15 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- `program` accepted: every call of each of its seats runs, with its times, among the calls it
 gives. -/
 theorem program_runs {cx : Context} {c : Certificate} {declared p : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t = .ok runs) {i : ℕ}
+    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t cutBound = .ok runs) {i : ℕ}
     (hi : i < (seated cx.graph c p).length) {calls : List (ℕ × ℕ)}
     (hc : checkSeat cx declared p t (Arena.of t.ast rootCap tableBudget symbolTerms)
-      (seated cx.graph c p)[i] (seatEnd cx c p t i) = .ok calls) :
+      (seated cx.graph c p)[i] (seatEnd cx c p t i) cutBound = .ok calls) :
     ∀ x ∈ calls, ((seated cx.graph c p)[i].index, x.1, x.2) ∈ runs := by
   intro x hx
   unfold program at h
@@ -82,10 +84,12 @@ theorem program_runs {cx : Context} {c : Certificate} {declared p : ℕ} {t : Ta
       simp [List.getElem_zip]
 
 /-- `check` accepted: `ranks` accepts the calls every table `program` accepts gives. -/
-theorem check_ranks {g : Graph} {π : Program} {c : Certificate} (h : check g π c = .ok ()) :
+theorem check_ranks {g : Graph} {π : Program} {c : Certificate}
+    (h : check g π c cutBound = .ok ()) :
     ∃ taken runs, natives g π c = .ok taken ∧ ranks (Context.of g) c runs = .ok () ∧
       ∀ q (hq : q < (π.main :: π.chiplets).length), q ∉ taken → ∀ runsq,
-        program (Context.of g) c π.numPublicInputs q (π.main :: π.chiplets)[q] = .ok runsq →
+        program (Context.of g) c π.numPublicInputs q (π.main :: π.chiplets)[q] cutBound =
+          .ok runsq →
         ∀ x ∈ runsq, x ∈ runs := by
   unfold check at h
   simp only at h
@@ -199,25 +203,16 @@ theorem natives_placed {g : Graph} {π : Program} {c : Certificate} {taken : Lis
       simp only [hn] at hrun
       simp [throw, throwThe, MonadExceptOf.throw] at hrun
 
-/-- G's call `k` of table `i`, by its global index. -/
-theorem context_calls {g : Graph} {i k : ℕ} {t : Graph.Table} (ht : g.tables[i]? = some t)
-    (hk : k < t.calls.length) :
-    (Context.of g).calls[(base g i).calls + k]? = some t.calls[k] := by
-  obtain ⟨hi, rfl⟩ := List.getElem?_eq_some_iff.mp ht
-  simp only [Context.of, base, List.getElem?_toArray]
-  rw [flatMap_getElem?_sum Graph.Table.calls g.tables i k hi hk, List.getElem?_eq_getElem hk]
-
 /-- On a program `check` accepts, a call of a seat that runs at least once reaches a table of G,
 no native, that C places in at least one block. -/
 theorem callee_placed {g : Graph} {π : Program} {c : Certificate}
-    (hcheck : check g π c = .ok ()) {q i : ℕ} (hi : i < (seated g c q).length) {frames : Frames}
-    (hiter : iterations (Context.of g) (seated g c q)[i].index (seated g c q)[i].table
-      (base g (seated g c q)[i].index) (seated g c q)[i].body = .ok frames)
+    (hcheck : check g π c cutBound = .ok ()) {q i : ℕ} (hi : i < (seated g c q).length)
+    {lcs : Array LoopClasses} (hlcs : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs)
     {reqs : List (List Wanted × ℕ)}
-    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] frames).table.calls.zipIdx.mapM (fun x =>
-      requests (seatEnv (Context.of g) (seated g c q)[i] frames) (seated g c q)[i].body
+    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
+      requests (seatEnv (Context.of g) (seated g c q)[i] lcs) (seated g c q)[i].body
         (seated g c q)[i].offsets (seated g c q)[i].height x.1
-        ((seatEnv (Context.of g) (seated g c q)[i] frames).base.calls + x.2)) = .ok reqs)
+        ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + x.2)) = .ok reqs)
     {ci : ℕ} (hci : ci < (seated g c q)[i].table.calls.length) (hcr : ci < reqs.length)
     (htimes : 0 < reqs[ci].2) {callee : Graph.Table}
     (hcallee : g.tables[((seated g c q)[i].table.calls[ci]).table]? = some callee)
@@ -230,20 +225,20 @@ theorem callee_placed {g : Graph} {π : Program} {c : Certificate}
   obtain ⟨hq0, runsq, hrun⟩ := seated_program hcheck hi
   obtain ⟨_, _, _, hprogseats⟩ := program_tiles hrun
   obtain ⟨calls, hc⟩ := hprogseats i hi
-  obtain ⟨-, -, -, -, -, -, -, -, n, frames', lv, opens, -, -, -, hiter', -, -, -, -, -, -,
-    -, -, hbus, -⟩ := checkSeat_ok hc
+  obtain ⟨-, -, -, hrec, -, -, -, -, n, lcs', cl, opens, hnv, -, hadm, hord, hlcs', -, -,
+    -, -, -, -, -, -, hbus, -⟩ := checkSeat_ok hc
   have hcg : (Context.of g).graph = g := rfl
-  simp only [hcg] at hiter' hbus
-  rw [hiter, Except.ok.injEq] at hiter'
-  subst hiter'
-  obtain ⟨reqs', ans, hreqs', -, hruns, -⟩ := buses_ok hbus
+  simp only [hcg] at hrec hord hbus
+  obtain rfl := hlcs.eq ⟨_, n, List.getElem?_eq_getElem hq0, hnv, hlcs', records_loops hrec⟩
+  obtain ⟨reqs', ans, hreqs', -, hruns, -⟩ :=
+    buses_ok hbus rfl hlcs' (records_loops hrec) rfl hord hadm
   rw [hreqs, Except.ok.injEq] at hreqs'
   subst hreqs'
-  have hzlen : ci < ((seatEnv (Context.of g) (seated g c q)[i] frames).table.calls.zipIdx.zip
+  have hzlen : ci < ((seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.zip
       reqs).length := by
     simp only [List.length_zip, List.length_zipIdx]
     exact lt_min hci hcr
-  have hcall : ((seatEnv (Context.of g) (seated g c q)[i] frames).base.calls + ci, reqs[ci].2) ∈
+  have hcall : ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + ci, reqs[ci].2) ∈
       calls := by
     rw [hruns]
     refine List.mem_map.mpr ⟨_, List.getElem_mem hzlen, ?_⟩
@@ -268,7 +263,7 @@ theorem callee_placed {g : Graph} {π : Program} {c : Certificate}
 
 /-- On a program `check` accepts, a seat whose table bears a table's name is that table's. -/
 theorem seat_of_callee {g : Graph} {π : Program} {c : Certificate}
-    (hcheck : check g π c = .ok ()) {qu iu : ℕ} (hiu : iu < (seated g c qu).length) {u : ℕ}
+    (hcheck : check g π c cutBound = .ok ()) {qu iu : ℕ} (hiu : iu < (seated g c qu).length) {u : ℕ}
     {callee : Graph.Table} (hcallee : g.tables[u]? = some callee)
     (hname : (seated g c qu)[iu].table.name = callee.name) :
     (seated g c qu)[iu].index = u ∧ (seated g c qu)[iu].table = callee := by
@@ -286,16 +281,16 @@ theorem seat_of_callee {g : Graph} {π : Program} {c : Certificate}
 answering by `args`, meets one block of its callee's seat: its arguments' slots on the call's row
 read as the inputs' on the row they are keyed on where it has arguments, and its results' slots
 on their row as the callee's results' on the row they are ready on where it has results. -/
-theorem call_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g π c = .ok ())
+theorem call_link {g : Graph} {π : Program} {c : Certificate}
+    (hcheck : check g π c cutBound = .ok ())
     {h : Heights} {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π h pub T)
-    {q i : ℕ} (hi : i < (seated g c q).length) {frames : Frames}
-    (hiter : iterations (Context.of g) (seated g c q)[i].index (seated g c q)[i].table
-      (base g (seated g c q)[i].index) (seated g c q)[i].body = .ok frames)
+    {q i : ℕ} (hi : i < (seated g c q).length)
+    {lcs : Array LoopClasses} (hlcs : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs)
     {reqs : List (List Wanted × ℕ)}
-    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] frames).table.calls.zipIdx.mapM (fun x =>
-      requests (seatEnv (Context.of g) (seated g c q)[i] frames) (seated g c q)[i].body
+    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
+      requests (seatEnv (Context.of g) (seated g c q)[i] lcs) (seated g c q)[i].body
         (seated g c q)[i].offsets (seated g c q)[i].height x.1
-        ((seatEnv (Context.of g) (seated g c q)[i] frames).base.calls + x.2)) = .ok reqs)
+        ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + x.2)) = .ok reqs)
     {ci : ℕ} (hci : ci < (seated g c q)[i].table.calls.length) (hcr : ci < reqs.length)
     {callee : Graph.Table}
     (hcallee : g.tables[((seated g c q)[i].table.calls[ci]).table]? = some callee)
@@ -317,24 +312,23 @@ theorem call_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
     (hAR : rowsA.length = rowsR.length) {blk jq : ℕ}
     (hblk : blk < (seated g c q)[i].height.blocks) (hjq : jq < rowsA.length) :
     ∃ (qu iu : ℕ) (hiu : iu < (seated g c qu).length) (hqu : qu < (tableList π h).length)
-      (hq : q < (tableList π h).length) (framesU : Frames) (opensU : List ℕ)
-      (takenSl givenSl : List (List Slot)) (G : ℕ),
+      (hq : q < (tableList π h).length) (lcsU : Array LoopClasses)
+      (opensU : List ℕ) (takenSl givenSl : List (List Slot)) (G : ℕ),
       (seated g c qu)[iu].index = ((seated g c q)[i].table.calls[ci]).table ∧
-      iterations (Context.of g) (seated g c qu)[iu].index (seated g c qu)[iu].table
-        (base g (seated g c qu)[iu].index) (seated g c qu)[iu].body = .ok framesU ∧
-      pairOpened (seatEnv (Context.of g) (seated g c qu)[iu] framesU) = .ok opensU ∧
-      (inputsBySlot (seatEnv (Context.of g) (seated g c qu)[iu] framesU).table
-          (seatEnv (Context.of g) (seated g c qu)[iu] framesU).base.nodes).mapM
-        (ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] framesU) (seated g c qu)[iu].body
+      SeatClasses (Context.of g) π cutBound qu (seated g c qu)[iu] lcsU ∧
+      pairOpened (seatEnv (Context.of g) (seated g c qu)[iu] lcsU) = .ok opensU ∧
+      (inputsBySlot (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).table
+          (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).base.nodes).mapM
+        (ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] lcsU) (seated g c qu)[iu].body
           (seated g c qu)[iu].offsets) = .ok takenSl ∧
       givenSl.length = (seated g c qu)[iu].table.results.length ∧
       (∀ k (hk : k < (seated g c qu)[iu].table.results.length) (hg : k < givenSl.length),
         (∀ m, (seated g c qu)[iu].table.results[k] = .node m →
-          ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] framesU) (seated g c qu)[iu].body
-            (seated g c qu)[iu].offsets m = .ok givenSl[k]) ∧
+          ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] lcsU)
+            (seated g c qu)[iu].body (seated g c qu)[iu].offsets m = .ok givenSl[k]) ∧
         (∀ cc, (seated g c qu)[iu].table.results[k] = .const cc → ∃ ty,
-          argSlots (seatEnv (Context.of g) (seated g c qu)[iu] framesU) (seated g c qu)[iu].body
-            (seated g c qu)[iu].offsets ty (.const cc) = .ok givenSl[k] ∧
+          argSlots (seatEnv (Context.of g) (seated g c qu)[iu] lcsU)
+            (seated g c qu)[iu].body (seated g c qu)[iu].offsets ty (.const cc) = .ok givenSl[k] ∧
           ∀ call ∈ (Context.of g).calls.toList, call.table = (seated g c qu)[iu].index →
             ∀ ty', ((Context.of g).nodes[call.results.1 + k]?).map (·.ty) = some ty' →
               ty' = ty)) ∧
@@ -342,13 +336,13 @@ theorem call_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
       (((seated g c q)[i].table.calls[ci]).args ≠ [] →
         takenSl.flatten.map (slotOn ((tableList π h)[qu].1.1.virtualTrace (T qu))
             (G * (seated g c qu)[iu].height.block +
-              keyedRow (seatEnv (Context.of g) (seated g c qu)[iu] framesU))) =
+              keyedRow (seatEnv (Context.of g) (seated g c qu)[iu] lcsU))) =
           argSl.flatten.map (slotOn ((tableList π h)[q].1.1.virtualTrace (T q))
             (blk * (seated g c q)[i].height.block + rowsA[jq]))) ∧
       (((seated g c q)[i].table.calls[ci]).results.2 ≠ 0 →
         givenSl.flatten.map (slotOn ((tableList π h)[qu].1.1.virtualTrace (T qu))
             (G * (seated g c qu)[iu].height.block +
-              readyRow (seatEnv (Context.of g) (seated g c qu)[iu] framesU))) =
+              readyRow (seatEnv (Context.of g) (seated g c qu)[iu] lcsU))) =
           resSl.flatten.map (slotOn ((tableList π h)[q].1.1.virtualTrace (T q))
             (blk * (seated g c q)[i].height.block + rowsR[jq]))) := by
   obtain ⟨-, -, -, hnames, -⟩ := check_ok hcheck
@@ -361,37 +355,39 @@ theorem call_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
   have hrR : (everyBlock (seated g c q)[i].height rowsR).isEmpty = false := by
     rw [List.isEmpty_eq_false_iff, ← List.length_pos_iff_ne_nil, everyBlock_length]
     exact Nat.mul_pos hbpos (by omega)
-  have hanswerOf : ∀ (qu iu : ℕ) (hiu : iu < (seated g c qu).length) (framesU : Frames),
-      iterations (Context.of g) (seated g c qu)[iu].index (seated g c qu)[iu].table
-        (base g (seated g c qu)[iu].index) (seated g c qu)[iu].body = .ok framesU →
+  have hanswerOf : ∀ (qu iu : ℕ) (hiu : iu < (seated g c qu).length)
+      (lcsU : Array LoopClasses),
+      SeatClasses (Context.of g) π cutBound qu (seated g c qu)[iu] lcsU →
       (seated g c qu)[iu].table = callee → (seated g c qu)[iu].index ≠ 0 →
       ∃ (opensU : List ℕ) (takenSl givenSl : List (List Slot)),
-        pairOpened (seatEnv (Context.of g) (seated g c qu)[iu] framesU) = .ok opensU ∧
-        (inputsBySlot (seatEnv (Context.of g) (seated g c qu)[iu] framesU).table
-            (seatEnv (Context.of g) (seated g c qu)[iu] framesU).base.nodes).mapM
-          (ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] framesU)
+        pairOpened (seatEnv (Context.of g) (seated g c qu)[iu] lcsU) = .ok opensU ∧
+        (inputsBySlot (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).table
+            (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).base.nodes).mapM
+          (ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] lcsU)
             (seated g c qu)[iu].body (seated g c qu)[iu].offsets) = .ok takenSl ∧
         givenSl.length = (seated g c qu)[iu].table.results.length ∧
         (∀ k (hk : k < (seated g c qu)[iu].table.results.length) (hg : k < givenSl.length),
           (∀ m, (seated g c qu)[iu].table.results[k] = .node m →
-            ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] framesU)
+            ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] lcsU)
               (seated g c qu)[iu].body (seated g c qu)[iu].offsets m = .ok givenSl[k]) ∧
           (∀ cc, (seated g c qu)[iu].table.results[k] = .const cc → ∃ ty,
-            argSlots (seatEnv (Context.of g) (seated g c qu)[iu] framesU)
+            argSlots (seatEnv (Context.of g) (seated g c qu)[iu] lcsU)
               (seated g c qu)[iu].body (seated g c qu)[iu].offsets ty (.const cc) =
                 .ok givenSl[k] ∧
             ∀ call ∈ (Context.of g).calls.toList, call.table = (seated g c qu)[iu].index →
               ∀ ty', ((Context.of g).nodes[call.results.1 + k]?).map (·.ty) = some ty' →
                 ty' = ty)) := by
-    intro qu iu hiu framesU hiterU htabU hidx0
-    obtain ⟨-, -, opensU, reqsU, ansU, -, hpoU, -, hansU, -⟩ := wanted_placed hcheck hlen hiu hiterU
-    have hpU : (seatEnv (Context.of g) (seated g c qu)[iu] framesU).table.protocol = .args := by
+    intro qu iu hiu lcsU hscU htabU hidx0
+    obtain ⟨-, -, opensU, reqsU, ansU, -, hpoU, -, hansU, -⟩ :=
+      wanted_placed hcheck hlen hiu hscU
+    have hpU : (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).table.protocol =
+        .args := by
       show (seated g c qu)[iu].table.protocol = .args
       rw [htabU]
       exact hp
     obtain ⟨takenSl, givenSl, htaken, hglen, hgiven, -⟩ := answers_args hansU hidx0 hpU
     exact ⟨opensU, takenSl, givenSl, hpoU, htaken, hglen, hgiven⟩
-  obtain ⟨hq, -⟩ := wanted_placed hcheck hlen hi hiter
+  obtain ⟨hq, -⟩ := wanted_placed hcheck hlen hi hlcs
   have hU : ∀ (qu iu : ℕ) (hiu : iu < (seated g c qu).length),
       (seated g c qu)[iu].table.name = callee.name →
       (seated g c qu)[iu].index = ((seated g c q)[i].table.calls[ci]).table ∧
@@ -401,12 +397,12 @@ theorem call_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
   · by_cases hR : ((seated g c q)[i].table.calls[ci]).results.2 = 0
     · have htpos : 0 < reqs[ci].2 := by rw [htimes]; exact Nat.mul_pos hbpos hpos
       obtain ⟨qu, iu, hiu, hidx, hne0, htabU, hbU⟩ :=
-        callee_placed hcheck hi hiter hreqs hci hcr htpos hcallee hn
+        callee_placed hcheck hi hlcs hreqs hci hcr htpos hcallee hn
       obtain ⟨Hu, hSu, -⟩ := Held.seat_exists hcheck hsat hiu (blk := 0) hbU
       obtain ⟨opensU, takenSl, givenSl, hpoU, htaken, hglen, hgiven⟩ :=
-        hanswerOf qu iu hiu _ hSu.iters htabU hne0
-      exact ⟨qu, iu, hiu, hSu.hq, hq, Hu.env.frames, opensU, takenSl, givenSl, 0, hidx,
-        hSu.iters, hpoU, htaken, hglen, hgiven, hbU, fun h => absurd hA h,
+        hanswerOf qu iu hiu _ hSu.classes htabU hne0
+      exact ⟨qu, iu, hiu, hSu.hq, hq, Hu.env.lcs, opensU, takenSl, givenSl, 0,
+        hidx, hSu.classes, hpoU, htaken, hglen, hgiven, hbU, fun h => absurd hA h,
         fun h => absurd hR h⟩
     · have hAe : ((seated g c q)[i].table.calls[ci]).args.isEmpty = true := List.isEmpty_iff.mpr hA
       have hrR' : everyBlock (seated g c q)[i].height rowsR ≠ [] := by
@@ -425,25 +421,26 @@ theorem call_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
       have ht : blk * rowsR.length + jq < (everyBlock (seated g c q)[i].height rowsR).length := by
         rw [everyBlock_length]
         nlinarith
-      obtain ⟨hq', j, hj, -, -, -, qu, iu, hiu, hqu, framesU, opensU', reqsU, ansU, htn, hiteru,
-        -, -, hansu, w', hw', hbw', hG, hkeq⟩ :=
-        request_answered hcheck hsat hi hiter hreqs hw (U := callee.name) (sfx := "::ret")
+      obtain ⟨hq', j, hj, -, -, -, qu, iu, hiu, hqu, lcsU, opensU', reqsU, ansU, htn,
+        hscu, -, -, hansu, w', hw', hbw', hG, hkeq⟩ :=
+        request_answered hcheck hsat hi hlcs hreqs hw (U := callee.name) (sfx := "::ret")
           (.inr (.inl rfl)) rfl ht
       obtain ⟨hidx, htabU⟩ := hU qu iu hiu htn
       have hne0 := (answers_buses hansu w' hw').1
-      have hpU : (seatEnv (Context.of g) (seated g c qu)[iu] framesU).table.protocol = .args := by
+      have hpU : (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).table.protocol =
+          .args := by
         show (seated g c qu)[iu].table.protocol = .args
         rw [htabU]
         exact hp
       obtain ⟨givenSl, hglen, hgiven, hsl, hrows⟩ := answer_ret_eq hansu hne0 hpU hw'
         (by rw [hbw']; show _ = String.ofList (seated g c qu)[iu].table.name ++ _; rw [htn])
       obtain ⟨opensU, takenSl, -, hpoU, htaken, -, -⟩ :=
-        hanswerOf qu iu hiu framesU hiteru htabU hne0
+        hanswerOf qu iu hiu lcsU hscu htabU hne0
       obtain ⟨hGlt, hrowG⟩ := everyBlock_one hrows hG
       dsimp only at hkeq
       rw [hrowG, hsl, everyBlock_at (seated g c q)[i].height rowsR hblk hjqR ht] at hkeq
-      exact ⟨qu, iu, hiu, hqu, hq, framesU, opensU, takenSl, givenSl, _, hidx, hiteru, hpoU,
-        htaken, hglen, hgiven, hGlt, fun h => absurd hA h, fun _ => hkeq.symm⟩
+      exact ⟨qu, iu, hiu, hqu, hq, lcsU, opensU, takenSl, givenSl, _, hidx, hscu, hpoU, htaken,
+        hglen, hgiven, hGlt, fun h => absurd hA h, fun _ => hkeq.symm⟩
   · by_cases hR : ((seated g c q)[i].table.calls[ci]).results.2 = 0
     · have hAe : ((seated g c q)[i].table.calls[ci]).args.isEmpty = false := by
         cases he : ((seated g c q)[i].table.calls[ci]).args.isEmpty
@@ -462,25 +459,26 @@ theorem call_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
       have ht : blk * rowsA.length + jq < (everyBlock (seated g c q)[i].height rowsA).length := by
         rw [everyBlock_length]
         nlinarith
-      obtain ⟨hq', j, hj, -, -, -, qu, iu, hiu, hqu, framesU, opensU', reqsU, ansU, htn, hiteru,
-        -, -, hansu, w', hw', hbw', hG, hkeq⟩ :=
-        request_answered hcheck hsat hi hiter hreqs hw (U := callee.name) (sfx := "::args")
+      obtain ⟨hq', j, hj, -, -, -, qu, iu, hiu, hqu, lcsU, opensU', reqsU, ansU, htn,
+        hscu, -, -, hansu, w', hw', hbw', hG, hkeq⟩ :=
+        request_answered hcheck hsat hi hlcs hreqs hw (U := callee.name) (sfx := "::args")
           (.inl rfl) rfl ht
       obtain ⟨hidx, htabU⟩ := hU qu iu hiu htn
       have hne0 := (answers_buses hansu w' hw').1
-      have hpU : (seatEnv (Context.of g) (seated g c qu)[iu] framesU).table.protocol = .args := by
+      have hpU : (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).table.protocol =
+          .args := by
         show (seated g c qu)[iu].table.protocol = .args
         rw [htabU]
         exact hp
       obtain ⟨takenSl, htaken, hsl, hrows⟩ := answer_args_eq hansu hne0 hpU hw'
         (by rw [hbw']; show _ = String.ofList (seated g c qu)[iu].table.name ++ _; rw [htn])
       obtain ⟨opensU, -, givenSl, hpoU, -, hglen, hgiven⟩ :=
-        hanswerOf qu iu hiu framesU hiteru htabU hne0
+        hanswerOf qu iu hiu lcsU hscu htabU hne0
       obtain ⟨hGlt, hrowG⟩ := everyBlock_one hrows hG
       dsimp only at hkeq
       rw [hrowG, hsl, everyBlock_at (seated g c q)[i].height rowsA hblk hjq ht] at hkeq
-      exact ⟨qu, iu, hiu, hqu, hq, framesU, opensU, takenSl, givenSl, _, hidx, hiteru, hpoU,
-        htaken, hglen, hgiven, hGlt, fun _ => hkeq.symm, fun h => absurd hR h⟩
+      exact ⟨qu, iu, hiu, hqu, hq, lcsU, opensU, takenSl, givenSl, _, hidx, hscu, hpoU, htaken,
+        hglen, hgiven, hGlt, fun _ => hkeq.symm, fun h => absurd hR h⟩
     · have hAe : ((seated g c q)[i].table.calls[ci]).args.isEmpty = false := by
         cases he : ((seated g c q)[i].table.calls[ci]).args.isEmpty
         · rfl
@@ -510,11 +508,11 @@ theorem call_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
           exact List.length_eq_zero_iff.mp hcin.symm
         · rw [h0, List.length_nil] at hrlen
           exact hrlen.symm
-      obtain ⟨qu, iu, hiu, hqu, hq'', framesU, opensU, takenSl, givenSl, G, htn, hiteru, hpoU,
-        htaken, hglen, hgiven, hGlt, heqA, heqR⟩ :=
-        args_link hcheck hsat hi hiter hreqs hcr hes' hu hAR hblk hjq
+      obtain ⟨qu, iu, hiu, hqu, hq'', lcsU, opensU, takenSl, givenSl, G, htn, hscu, hpoU, htaken,
+        hglen, hgiven, hGlt, heqA, heqR⟩ :=
+        args_link hcheck hsat hi hlcs hreqs hcr hes' hu hAR hblk hjq
       obtain ⟨hidx, -⟩ := hU qu iu hiu htn
-      exact ⟨qu, iu, hiu, hqu, hq, framesU, opensU, takenSl, givenSl, G, hidx, hiteru, hpoU,
-        htaken, hglen, hgiven, hGlt, fun _ => heqA, fun _ => heqR⟩
+      exact ⟨qu, iu, hiu, hqu, hq, lcsU, opensU, takenSl, givenSl, G, hidx, hscu, hpoU, htaken,
+        hglen, hgiven, hGlt, fun _ => heqA, fun _ => heqR⟩
 
 end Heka.Sound

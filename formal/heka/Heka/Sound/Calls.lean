@@ -39,6 +39,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- `requests` accepted on a call to a table function that answers by `:pair`: the call's record
 and frames, its results its callee's returning into nodes of their types on the row after the
 call's, as many as its arguments and its callee's inputs, each argument of its input's type and
@@ -75,30 +77,33 @@ theorem requests_pair {env : Env} {b : Certificate.Body} {o : Certificate.Offset
               env.frameRow (c.owner.map (· - env.base.loops)) q).flatMap
                 fun r => [r + record.row, r + record.row + 1])⟩]) := by
   unfold requests at hr
-  simp only [hc, hn] at hr
-  obtain ⟨native, hnat, hr⟩ := bind_ok.mp hr
+  simp only at hr
+  obtain ⟨frames, hfr, hr⟩ := bind_ok.mp hr
+  obtain ⟨ends, hends, hr⟩ := bind_ok.mp hr
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hr
+  obtain ⟨hes, htimes⟩ := hr
+  unfold callEnds at hends
+  simp only [hc, hn] at hends
+  obtain ⟨native, hnat, hends⟩ := bind_ok.mp hends
   simp only [pure, Except.pure, Except.ok.injEq] at hnat
   subst hnat
-  split at hr
+  split at hends
   · rename_i record hrec
-    obtain ⟨frames, hfr, hr⟩ := bind_ok.mp hr
-    simp only at hr
-    obtain ⟨⟨⟩, hlen, hr⟩ := bind_ok.mp hr
-    obtain ⟨⟨⟩, hloop, hr⟩ := bind_ok.mp hr
-    obtain ⟨resSl, hres, hr⟩ := bind_ok.mp hr
-    simp only [hp] at hr
-    obtain ⟨⟨⟩, hcount, hr⟩ := bind_ok.mp hr
-    obtain ⟨⟨⟩, htyped, hr⟩ := bind_ok.mp hr
-    obtain ⟨⟨⟩, hports, hr⟩ := bind_ok.mp hr
-    obtain ⟨⟨⟩, hrow, hr⟩ := bind_ok.mp hr
-    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hr
-    obtain ⟨hes, htimes⟩ := hr
+    simp only at hends
+    obtain ⟨⟨⟩, hlen, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, hloop, hends⟩ := bind_ok.mp hends
+    obtain ⟨resSl, hres, hends⟩ := bind_ok.mp hends
+    simp only [hp] at hends
+    obtain ⟨⟨⟩, hcount, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, htyped, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, hports, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, hrow, hends⟩ := bind_ok.mp hends
+    simp only [pure, Except.pure, Except.ok.injEq] at hends
     rw [require_ok, beq_iff_eq] at hlen
     rw [require_ok, Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at hcount
     rw [require_ok, List.all_eq_true] at htyped hrow
     refine ⟨record, frames, resSl, hrec, hfr, htimes.symm, hlen, fun x hx => ?_, hres,
-      hcount.1, hcount.2, htyped, fun k hk => ?_, fun m hm => by simpa using hrow m hm,
-      hes.symm⟩
+      hcount.1, hcount.2, htyped, fun k hk => ?_, fun m hm => by simpa using hrow m hm, ?_⟩
     · have hb := forIn_each (by yields) hloop x hx
       obtain ⟨node, hnode, hb⟩ := bind_ok.mp hb
       refine ⟨node, hnode, fun u hu => ?_⟩
@@ -111,7 +116,9 @@ theorem requests_pair {env : Env} {b : Certificate.Body} {o : Certificate.Offset
       rw [require_ok, List.any_eq_true] at hany
       obtain ⟨r, hr', hd⟩ := hany
       exact ⟨r, hr', by simpa using hd⟩
-  · simp [throw, throwThe, MonadExceptOf.throw] at hr
+    · rw [← hes, ← hends]
+      exact expand_frames h _ _ rfl false
+  · simp [throw, throwThe, MonadExceptOf.throw] at hends
 
 /-- `requests` accepted on a call to a native: its callee answers by `:pair`, the call's record and
 frames, its results as many words of the native's type as the native returns, returned on the row
@@ -146,32 +153,35 @@ theorem requests_native {env : Env} {b : Certificate.Body} {o : Certificate.Offs
               env.frameRow (c.owner.map (· - env.base.loops)) q).flatMap
                 fun r => [r + record.row, r + record.row + 1])⟩]) := by
   unfold requests at hr
-  simp only [hc, hn, hm] at hr
-  obtain ⟨native, hnat, hr⟩ := bind_ok.mp hr
+  simp only at hr
+  obtain ⟨frames, hfr, hr⟩ := bind_ok.mp hr
+  obtain ⟨ends, hends, hr⟩ := bind_ok.mp hr
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hr
+  obtain ⟨hes, htimes⟩ := hr
+  unfold callEnds at hends
+  simp only [hc, hn, hm] at hends
+  obtain ⟨native, hnat, hends⟩ := bind_ok.mp hends
   simp only [pure, Except.pure, Except.ok.injEq] at hnat
   subst hnat
-  split at hr
+  split at hends
   · rename_i record hrec
-    obtain ⟨frames, hfr, hr⟩ := bind_ok.mp hr
-    simp only at hr
-    obtain ⟨⟨⟩, hlen, hr⟩ := bind_ok.mp hr
-    obtain ⟨⟨⟩, hloop, hr⟩ := bind_ok.mp hr
-    obtain ⟨resSl, hres, hr⟩ := bind_ok.mp hr
-    split at hr
-    · simp [require, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hr
+    simp only at hends
+    obtain ⟨⟨⟩, hlen, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, hloop, hends⟩ := bind_ok.mp hends
+    obtain ⟨resSl, hres, hends⟩ := bind_ok.mp hends
+    split at hends
+    · simp [require, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hends
     · rename_i hp
-      obtain ⟨⟨⟩, hcount, hr⟩ := bind_ok.mp hr
-      obtain ⟨⟨⟩, htyped, hr⟩ := bind_ok.mp hr
-      obtain ⟨⟨⟩, hports, hr⟩ := bind_ok.mp hr
-      obtain ⟨⟨⟩, hrow, hr⟩ := bind_ok.mp hr
-      simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hr
-      obtain ⟨hes, htimes⟩ := hr
+      obtain ⟨⟨⟩, hcount, hends⟩ := bind_ok.mp hends
+      obtain ⟨⟨⟩, htyped, hends⟩ := bind_ok.mp hends
+      obtain ⟨⟨⟩, hports, hends⟩ := bind_ok.mp hends
+      obtain ⟨⟨⟩, hrow, hends⟩ := bind_ok.mp hends
+      simp only [pure, Except.pure, Except.ok.injEq] at hends
       rw [require_ok, beq_iff_eq] at hlen
       rw [require_ok, Bool.and_eq_true, beq_iff_eq, beq_iff_eq, List.length_replicate] at hcount
       rw [require_ok, List.all_eq_true] at htyped hrow
       refine ⟨hp, record, frames, resSl, hrec, hfr, htimes.symm, hlen, fun m hm => ?_, hres,
-        hcount.1, fun a ha => ?_, fun k hk => ?_, fun m hm => by simpa using hrow m hm,
-        hes.symm⟩
+        hcount.1, fun a ha => ?_, fun k hk => ?_, fun m hm => by simpa using hrow m hm, ?_⟩
       · have hb := forIn_each (by yields) hloop m hm
         obtain ⟨node, hnode, hb⟩ := bind_ok.mp hb
         obtain ⟨⟨⟩, hty, -⟩ := bind_ok.mp hb
@@ -189,7 +199,9 @@ theorem requests_native {env : Env} {b : Certificate.Body} {o : Certificate.Offs
         rw [require_ok, List.any_eq_true] at hany
         obtain ⟨r, hr', hd⟩ := hany
         exact ⟨r, hr', by simpa using hd⟩
-  · simp [throw, throwThe, MonadExceptOf.throw] at hr
+      · rw [← hes, ← hends]
+        exact expand_frames h _ _ rfl false
+  · simp [throw, throwThe, MonadExceptOf.throw] at hends
 
 theorem suffix_last {x : List Char} {s : String} (hs : s.toList ≠ []) :
     (String.ofList x ++ s).toList.getLast? = s.toList.getLast? := by
@@ -236,40 +248,50 @@ theorem answers_pair {env : Env} {b : Certificate.Body} {o : Certificate.Offsets
     (hr : answers env b o h opens = .ok ans) (h0 : env.index ≠ 0)
     (hp : env.table.protocol = .pair) :
     (opens = [] ∧ ans = []) ∨
-      ∃ (m : ℕ) (rest : List ℕ) (l : ℕ) (L : Graph.Loop) (exit closing : ℕ)
-        (slotsL : List (List Slot)), opens = m :: rest ∧
+      ∃ (m : ℕ) (rest : List ℕ) (l : ℕ) (L : Graph.Loop) (exit : ℕ) (fr : Option Iteration)
+        (closing : ℕ) (slotsL : List (List Slot)), opens = m :: rest ∧
         (env.scopes[m - env.base.nodes]?).getD none = some l ∧ env.table.loops[l]? = some L ∧
-        ((env.frames.exits[l]?).bind (·[0]?)).join = some exit ∧
+        env.exitOf l 0 = .ok (some exit) ∧ env.frameOf l (exit - L.trip) = .ok fr ∧
         env.ready none (m - env.base.nodes) = some closing ∧
         opens.mapM (ownSlots env b o) = .ok slotsL ∧
         ans = [⟨String.ofList env.table.name ++ "::pair", .response, slotsL.flatten,
-          everyBlock h [env.frameRow (some l) (exit - L.trip), closing]⟩] := by
+          everyBlock h [(fr.map (·.row)).getD 0, closing]⟩] := by
   unfold answers at hr
-  simp only [h0, hp, beq_iff_eq, ↓reduceIte] at hr
+  obtain ⟨ends, hends, hr⟩ := bind_ok.mp hr
+  simp only [pure, Except.pure, Except.ok.injEq] at hr
+  subst hr
+  unfold answerEnds at hends
+  simp only [h0, hp, beq_iff_eq, ↓reduceIte] at hends
   cases hop : opens with
   | nil =>
-    rw [hop] at hr
-    simp only [List.head?_nil, pure, Except.pure, Except.ok.injEq] at hr
-    exact .inl ⟨rfl, hr.symm⟩
+    rw [hop] at hends
+    simp only [List.head?_nil, pure, Except.pure, Except.ok.injEq] at hends
+    subst hends
+    exact .inl ⟨rfl, rfl⟩
   | cons m rest =>
-    rw [hop] at hr
-    simp only [List.head?_cons] at hr
+    rw [hop] at hends
+    simp only [List.head?_cons] at hends
     refine .inr ?_
-    split at hr
+    split at hends
     · rename_i l hl
-      split at hr
+      split at hends
       · rename_i L hL
-        split at hr
-        · rename_i exit hexit
-          split at hr
+        obtain ⟨ox, hox, hends⟩ := bind_ok.mp hends
+        cases ox with
+        | none => simp [throw, throwThe, MonadExceptOf.throw] at hends
+        | some exit =>
+          simp only at hends
+          obtain ⟨fr, hfr, hends⟩ := bind_ok.mp hends
+          split at hends
           · rename_i closing hclose
-            obtain ⟨slotsL, hsl, hr⟩ := bind_ok.mp hr
-            simp only [pure, Except.pure, Except.ok.injEq] at hr
-            exact ⟨m, rest, l, L, exit, closing, slotsL, rfl, hl, hL, hexit, hclose, hsl, hr.symm⟩
-          · simp [throw, throwThe, MonadExceptOf.throw] at hr
-        · simp [throw, throwThe, MonadExceptOf.throw] at hr
-      · simp [throw, throwThe, MonadExceptOf.throw] at hr
-    · simp [throw, throwThe, MonadExceptOf.throw] at hr
+            obtain ⟨slotsL, hsl, hends⟩ := bind_ok.mp hends
+            simp only [pure, Except.pure, Except.ok.injEq] at hends
+            subst hends
+            exact ⟨m, rest, l, L, exit, fr, closing, slotsL, rfl, hl, hL, hox, hfr, hclose, hsl,
+              rfl⟩
+          · simp [throw, throwThe, MonadExceptOf.throw] at hends
+      · simp [throw, throwThe, MonadExceptOf.throw] at hends
+    · simp [throw, throwThe, MonadExceptOf.throw] at hends
 
 /-- Every answer a table gives is a response on one of its own buses; the main table gives none. -/
 theorem answers_buses {env : Env} {b : Certificate.Body} {o : Certificate.Offsets}
@@ -282,8 +304,10 @@ theorem answers_buses {env : Env} {b : Certificate.Body} {o : Certificate.Offset
   intro w hw
   by_cases h0 : env.index = 0
   · unfold answers at hr
-    simp only [h0, beq_self_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hr
-    subst hr
+    obtain ⟨ends, hends, hr⟩ := bind_ok.mp hr
+    unfold answerEnds at hends
+    simp only [h0, beq_self_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hends hr
+    subst hends hr
     cases hw
   · cases hp : env.table.protocol with
     | args =>
@@ -294,7 +318,7 @@ theorem answers_buses {env : Env} {b : Certificate.Body} {o : Certificate.Offset
       rcases hw with hw | hw <;> (split at hw <;> simp_all)
     | pair =>
       rcases answers_pair hr h0 hp with ⟨-, rfl⟩ |
-        ⟨m, rest, l, L, exit, closing, slotsL, -, -, -, -, -, -, rfl⟩
+        ⟨m, rest, l, L, exit, fr, closing, slotsL, -, -, -, -, -, -, -, rfl⟩
       · cases hw
       · simp only [List.mem_singleton] at hw
         subst hw
@@ -315,7 +339,11 @@ theorem requests_buses {env : Env} {b : Certificate.Body} {o : Certificate.Offse
   cases hc : env.cx.graph.tables[c.table]? with
   | none =>
     unfold requests at hr
-    simp [hc, throw, throwThe, MonadExceptOf.throw] at hr
+    simp only at hr
+    obtain ⟨frames, -, hr⟩ := bind_ok.mp hr
+    obtain ⟨ends, hends, -⟩ := bind_ok.mp hr
+    unfold callEnds at hends
+    simp [hc, throw, throwThe, MonadExceptOf.throw] at hends
   | some callee =>
     refine ⟨callee, rfl, fun w hw => ?_⟩
     cases hn : callee.native with
@@ -336,18 +364,16 @@ theorem requests_buses {env : Env} {b : Certificate.Body} {o : Certificate.Offse
       cases hm : nativeOf name with
       | none =>
         unfold requests at hr
-        simp [hc, hn, hm, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hr
+        simp only at hr
+        obtain ⟨frames, -, hr⟩ := bind_ok.mp hr
+        obtain ⟨ends, hends, -⟩ := bind_ok.mp hr
+        unfold callEnds at hends
+        simp [hc, hn, hm, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hends
       | some n =>
         obtain ⟨-, record, frames, resSl, -, -, -, -, -, -, -, -, -, -, hes⟩ :=
           requests_native hr hc hn hm
         subst hes
         split at hw <;> simp_all
-
-theorem everyBlock_length (h : Certificate.Height) (rows : List ℕ) :
-    (everyBlock h rows).length = h.blocks * rows.length := by
-  unfold everyBlock
-  rw [List.length_flatMap]
-  simp [List.map_const', List.sum_replicate]
 
 /-- A seat's endpoints, its calls' requests then its answers, carry the requests on the `args` and
 `ret` buses of a table that answers by `args`, with inputs and results, in pairs: each call to it
@@ -473,7 +499,7 @@ theorem natives_taken {g : Graph} {π : Program} {c : Certificate} {taken : List
 names are distinct, the main table sits first in one block, every table natives take is the
 Keccak chiplet's and seats no table of G placed by C, every other table of Π passes `program`,
 and every table of G sits among Π's. -/
-theorem check_ok {g : Graph} {π : Program} {c : Certificate} (h : check g π c = .ok ()) :
+theorem check_ok {g : Graph} {π : Program} {c : Certificate} (h : check g π c cutBound = .ok ()) :
     fueled g = .ok () ∧ types g = .ok () ∧ c.seats.length = g.tables.length ∧
     (∀ i j (hi : i < g.tables.length) (hj : j < g.tables.length),
       g.tables[i].name = g.tables[j].name → i = j) ∧
@@ -482,7 +508,7 @@ theorem check_ok {g : Graph} {π : Program} {c : Certificate} (h : check g π c 
       (∀ s ∈ c.seats, ∀ q o hgt b, s = .placed q o hgt b → q ∉ taken ∧
         q < π.chiplets.length + 1) ∧
       ∀ p (hp : p < (π.main :: π.chiplets).length), p ∉ taken →
-        ∃ runs, program (Context.of g) c π.numPublicInputs p (π.main :: π.chiplets)[p] =
+        ∃ runs, program (Context.of g) c π.numPublicInputs p (π.main :: π.chiplets)[p] cutBound =
           .ok runs := by
   unfold check at h
   simp only at h
@@ -538,9 +564,15 @@ theorem check_ok {g : Graph} {π : Program} {c : Certificate} (h : check g π c 
 
 /-- A seat's endpoint where its table holds it: the endpoint at the seat's offsets plus `k` is
 the seat's `k`-th wanted one, held by `endpoint`. -/
-theorem seat_endpoint {env : Env} {t : Table} {o next : Certificate.Offsets} {n : ℕ}
+theorem seat_endpoint {env : Env} {fixed : List FixedRead}
+    {t : Table} {o next : Certificate.Offsets} {n : ℕ}
     {h : Certificate.Height} {b : Certificate.Body} {opens : List ℕ} {runs : List (ℕ × ℕ)}
-    (hb : buses env t o next n h b opens = .ok runs) :
+    (hb : buses env t o next n h b opens cutBound = .ok runs)
+    (hcx : env.cx = Context.of env.cx.graph)
+    (hcl : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (hix : env.classIndex = env.lcs.map ClassIndex.of)
+    (hord : ordered env.index env.table env.base = .ok ()) (hadm : admits t n = true) :
     ∃ reqs ans, env.table.calls.zipIdx.mapM (fun x =>
         requests env b o h x.1 (env.base.calls + x.2)) = .ok reqs ∧
       answers env b o h opens = .ok ans ∧
@@ -548,8 +580,9 @@ theorem seat_endpoint {env : Env} {t : Table} {o next : Certificate.Offsets} {n 
       ∀ k (hk : k < (reqs.flatMap (·.1) ++ ans).length), ∃ he : o.endpoints + k < t.buses.length,
         endpoint env.index t o next n (reqs.flatMap (·.1) ++ ans)[k]
           (t.buses[o.endpoints + k]).1 (t.buses[o.endpoints + k]).2 = .ok () := by
-  obtain ⟨reqs, ans, hreqs, hans, -, hlen, hheld, hend⟩ := buses_ok hb
-  refine ⟨reqs, ans, hreqs, hans, hlen, fun k hk => ?_⟩
+  obtain ⟨reqs, ans, hreqs, hans, -, hnext, hheld, hend⟩ :=
+    buses_ok hb hcx hcl hlen hix hord hadm
+  refine ⟨reqs, ans, hreqs, hans, hnext, fun k hk => ?_⟩
   · have hk' : k < ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints)).length := by
       rw [hheld]
       exact hk
@@ -563,8 +596,9 @@ theorem seat_endpoint {env : Env} {t : Table} {o next : Certificate.Offsets} {n 
 
 /-- A table `program` accepts carries the requests on the `args` and `ret` buses of a table that
 answers by `args`, with inputs and results, in pairs, at any height its shapes are read at. -/
-theorem table_paired {cx : Context} {c : Certificate} {declared q : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (hprog : program cx c declared q t = .ok runs) (n : ℕ)
+theorem table_paired {cx : Context} (hcx : cx = Context.of cx.graph) {c : Certificate}
+    {declared q : ℕ} {t : Table}
+    {runs : List (ℕ × ℕ × ℕ)} (hprog : program cx c declared q t cutBound = .ok runs) (n : ℕ)
     {U : List Char}
     (hu : ∀ idx T, cx.graph.tables[idx]? = some T → T.name = U →
       T.native = none ∧ T.protocol = .args ∧ calleeInputs cx.graph T idx ≠ [] ∧
@@ -591,9 +625,10 @@ theorem table_paired {cx : Context} {c : Certificate} {declared q : ℕ} {t : Ta
     intro e he
     obtain ⟨i, hi, hlo, hhi⟩ := seat_cover hprog he
     obtain ⟨calls, hc⟩ := hseats i hi
-    obtain ⟨-, -, -, -, -, -, -, -, nc, frames, lv, opens, -, -, -, -, -, -, -, -, -, -, -, -,
-      hbus, -⟩ := checkSeat_ok hc
-    obtain ⟨reqs, ans, hreqs, hans, hnext, hall⟩ := seat_endpoint hbus
+    obtain ⟨-, -, -, hrec, -, -, -, -, nc, _, cl, opens, -, -, hadm, hord, hlcs, -, -, -,
+      -, -, -, -, -, hbus, -⟩ := checkSeat_ok hc
+    obtain ⟨reqs, ans, hreqs, hans, hnext, hall⟩ :=
+      seat_endpoint hbus hcx hlcs (records_loops hrec) rfl hord hadm
     have hpaired := wanted_paired hreqs hans (U := U) (fun idx T hT hname => hu idx T hT hname)
     refine ⟨i, hi, e - ((seated cx.graph c q)[i]).offsets.endpoints, reqs, ans, by omega,
       hpaired, by omega, fun k' hk' => ?_⟩
@@ -633,8 +668,8 @@ theorem table_paired {cx : Context} {c : Certificate} {declared q : ℕ} {t : Ta
 
 /-- On a program `check` accepts, at any heights, the requests on the `args` and `ret` buses of a
 table that answers by `args`, with inputs and results, come in pairs. -/
-theorem placed_paired {g : Graph} {π : Program} {c : Certificate} (hcheck : check g π c = .ok ())
-    (h : Heights) {U : List Char}
+theorem placed_paired {g : Graph} {π : Program} {c : Certificate}
+    (hcheck : check g π c cutBound = .ok ()) (h : Heights) {U : List Char}
     (hu : ∀ idx T, g.tables[idx]? = some T → T.name = U →
       T.native = none ∧ T.protocol = .args ∧ calleeInputs g T idx ≠ [] ∧ T.results ≠ []) :
     Paired (fun p : Placed => p.busId = String.ofList U ++ "::args" ∧
@@ -667,7 +702,7 @@ theorem placed_paired {g : Graph} {π : Program} {c : Certificate} (hcheck : che
       subst hy
       exact (native_apart (y := U) hnk).2.1 (hk ▸ hb.1)
   · obtain ⟨runs, hrun⟩ := hprog q h1 ht
-    exact table_paired (cx := Context.of g) hrun _ (fun idx T hT hname => hu idx T hT hname)
+    exact table_paired rfl hrun _ (fun idx T hT hname => hu idx T hT hname)
 
 theorem filterMap_index_nodup {α : Type} (f : α × ℕ → Option Seated)
     (hf : ∀ x y, f x = some y → y.index = x.2) :
@@ -715,31 +750,31 @@ theorem seated_unique {g : Graph} {c : Certificate} {q : ℕ} {i i' : ℕ}
   exact (List.Nodup.getElem_inj_iff hnd (hi := hi2) (hj := hi2')).mp
     (by simp only [List.getElem_map]; exact h)
 
-/-- Where an endpoint of a program `check` accepts comes from, off the native's bus: the `k`-th
-endpoint a seat wants, the seat C places in the endpoint's table of Π, its endpoints held by
-`endpoint` at C's height on the frames `iterations` gives it. -/
+/-- Where an endpoint of a program `check` accepts comes from, off the native's
+bus: the `k`-th endpoint a seat wants, the seat C places in the endpoint's table
+of Π, its endpoints held by `endpoint` at C's height on the seat's pass classes. -/
 theorem endpoint_source {g : Graph} {π : Program} {c : Certificate}
-    (hcheck : check g π c = .ok ()) (h : Heights) {j : ℕ} (hj : j < (π.placed h).length)
+    (hcheck : check g π c cutBound = .ok ()) (h : Heights) {j : ℕ} (hj : j < (π.placed h).length)
     (hnn : (π.placed h)[j].busId ≠ HekateKeccak.busId) :
     ∃ q e, ∃ (hq : q < (tableList π h).length) (he : e < (tableList π h)[q].1.1.buses.length),
       j = blockStart (tableList π h) tableEndpoints q + e ∧
       (π.placed h)[j] = ⟨(tableList π h)[q].1.1, q, (tableList π h)[q].1.2,
         ((tableList π h)[q].1.1.buses[e]).1, ((tableList π h)[q].1.1.buses[e]).2⟩ ∧
-      ∃ (i : ℕ) (hi : i < (seated g c q).length) (k nc : ℕ) (frames : Frames) (opens : List ℕ)
-        (calls : List (ℕ × ℕ)) (reqs : List (List Wanted × ℕ)) (ans : List Wanted),
+      ∃ (i : ℕ) (hi : i < (seated g c q).length) (k nc : ℕ)
+        (lcs : Array LoopClasses) (opens : List ℕ) (calls : List (ℕ × ℕ))
+        (reqs : List (List Wanted × ℕ)) (ans : List Wanted),
         e = ((seated g c q)[i]).offsets.endpoints + k ∧
         numVars ((seated g c q)[i]).height.height = some nc ∧
-        iterations (Context.of g) ((seated g c q)[i]).index ((seated g c q)[i]).table
-          (base g ((seated g c q)[i]).index) ((seated g c q)[i]).body = .ok frames ∧
-        pairOpened (seatEnv (Context.of g) (seated g c q)[i] frames) = .ok opens ∧
-        buses (seatEnv (Context.of g) (seated g c q)[i] frames) (tableList π h)[q].1.1
+        SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs ∧
+        pairOpened (seatEnv (Context.of g) (seated g c q)[i] lcs) = .ok opens ∧
+        buses (seatEnv (Context.of g) (seated g c q)[i] lcs) (tableList π h)[q].1.1
           ((seated g c q)[i]).offsets (seatEnd (Context.of g) c q (tableList π h)[q].1.1 i) nc
-          ((seated g c q)[i]).height ((seated g c q)[i]).body opens = .ok calls ∧
-        (seatEnv (Context.of g) (seated g c q)[i] frames).table.calls.zipIdx.mapM (fun x =>
-          requests (seatEnv (Context.of g) (seated g c q)[i] frames) ((seated g c q)[i]).body
+          ((seated g c q)[i]).height ((seated g c q)[i]).body opens cutBound = .ok calls ∧
+        (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
+          requests (seatEnv (Context.of g) (seated g c q)[i] lcs) ((seated g c q)[i]).body
             ((seated g c q)[i]).offsets ((seated g c q)[i]).height x.1
-            ((seatEnv (Context.of g) (seated g c q)[i] frames).base.calls + x.2)) = .ok reqs ∧
-        answers (seatEnv (Context.of g) (seated g c q)[i] frames) ((seated g c q)[i]).body
+            ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + x.2)) = .ok reqs ∧
+        answers (seatEnv (Context.of g) (seated g c q)[i] lcs) ((seated g c q)[i]).body
           ((seated g c q)[i]).offsets ((seated g c q)[i]).height opens = .ok ans ∧
         ∃ hk : k < (reqs.flatMap (·.1) ++ ans).length,
           endpoint ((seated g c q)[i]).index (tableList π h)[q].1.1 ((seated g c q)[i]).offsets
@@ -766,23 +801,27 @@ theorem endpoint_source {g : Graph} {π : Program} {c : Certificate}
     simp only [HekateKeccak.table, List.mem_singleton] at hbe
     rw [hbe]
   obtain ⟨runs, hrun⟩ := hprog q h1 hnt
-  have hrun' : program (Context.of g) c π.numPublicInputs q (tableList π h)[q].1.1 = .ok runs := by
+  have hrun' :
+      program (Context.of g) c π.numPublicInputs q (tableList π h)[q].1.1 cutBound = .ok runs := by
     rw [htl]
     exact hrun
   obtain ⟨_, _, _, hseats⟩ := program_tiles hrun'
   obtain ⟨i, hi, hlo, hhi⟩ := seat_cover hrun' he
   obtain ⟨calls, hc⟩ := hseats i hi
-  obtain ⟨-, -, -, -, -, -, -, -, nc, frames, lv, opens, hnv, -, -, hiter, -, -, -, -, -, -,
-    hpo, -, hbus, -⟩ := checkSeat_ok hc
-  obtain ⟨reqs, ans, hreqs, hans, hlen, hall⟩ := seat_endpoint hbus
+  obtain ⟨-, -, -, hrec, -, -, -, -, nc, lcs, cl, opens, hnv, -, hadm, hord, hlcs, -, -,
+    -, -, -, -, hpo, -, hbus, -⟩ := checkSeat_ok hc
+  obtain ⟨reqs, ans, hreqs, hans, hlen, hall⟩ :=
+    seat_endpoint hbus rfl hlcs (records_loops hrec) rfl hord hadm
   have hcg : (Context.of g).graph = g := rfl
-  simp only [hcg] at hi hlo hhi hlen hall hreqs hans hbus hnv hiter hpo
+  simp only [hcg] at hi hlo hhi hlen hall hreqs hans hbus hnv hpo
   have hk : e - ((seated g c q)[i]).offsets.endpoints < (reqs.flatMap (·.1) ++ ans).length := by
     rw [← hlen]
     omega
   obtain ⟨he', hend⟩ := hall _ hk
-  refine ⟨i, hi, e - ((seated g c q)[i]).offsets.endpoints, nc, frames, opens, calls, reqs, ans,
-    by omega, hnv, hiter, hpo, hbus, hreqs, hans, hk, ?_⟩
+  refine ⟨i, hi, e - ((seated g c q)[i]).offsets.endpoints, nc, lcs, opens, calls, reqs,
+    ans, by omega, hnv,
+    ⟨_, nc, by rw [htl]; exact List.getElem?_eq_getElem h1, hnv, hlcs, records_loops hrec⟩, hpo,
+    hbus, hreqs, hans, hk, ?_⟩
   have hsum : ((seated g c q)[i]).offsets.endpoints +
       (e - ((seated g c q)[i]).offsets.endpoints) = e := by omega
   simp only [hsum] at hend
@@ -794,8 +833,10 @@ theorem answers_nodup {env : Env} {b : Certificate.Body} {o : Certificate.Offset
     (hr : answers env b o h opens = .ok ans) : (ans.map (·.bus)).Nodup := by
   by_cases h0 : env.index = 0
   · unfold answers at hr
-    simp only [h0, beq_self_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hr
-    subst hr
+    obtain ⟨ends, hends, hr⟩ := bind_ok.mp hr
+    unfold answerEnds at hends
+    simp only [h0, beq_self_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hends hr
+    subst hends hr
     simp
   · cases hp : env.table.protocol with
     | args =>
@@ -811,13 +852,13 @@ theorem answers_nodup {env : Env} {b : Certificate.Body} {o : Certificate.Offset
       simp [hne]
     | pair =>
       rcases answers_pair hr h0 hp with ⟨-, rfl⟩ |
-        ⟨m, rest, l, L, exit, closing, slotsL, -, -, -, -, -, -, rfl⟩ <;> simp
+        ⟨m, rest, l, L, exit, fr, closing, slotsL, -, -, -, -, -, -, -, rfl⟩ <;> simp
 
 /-- On a program `check` accepts, a response on a table's `args`, `ret` or `pair` bus is an
 answer of the table's seat: its place, the seat C gives the table there, and the answer among
 the seat's endpoints, held by `endpoint`. -/
 theorem answer_source {g : Graph} {π : Program} {c : Certificate}
-    (hcheck : check g π c = .ok ()) (h : Heights) {U : List Char} {sfx : String}
+    (hcheck : check g π c cutBound = .ok ()) (h : Heights) {U : List Char} {sfx : String}
     (hsfx : sfx = "::args" ∨ sfx = "::ret" ∨ sfx = "::pair")
     {j : ℕ} (hj : j < (π.placed h).length)
     (hb : (π.placed h)[j].busId = String.ofList U ++ sfx)
@@ -826,19 +867,19 @@ theorem answer_source {g : Graph} {π : Program} {c : Certificate}
       j = blockStart (tableList π h) tableEndpoints q + e ∧
       (π.placed h)[j] = ⟨(tableList π h)[q].1.1, q, (tableList π h)[q].1.2,
         ((tableList π h)[q].1.1.buses[e]).1, ((tableList π h)[q].1.1.buses[e]).2⟩ ∧
-      ∃ (i : ℕ) (hi : i < (seated g c q).length) (k nc : ℕ) (frames : Frames)
-        (opens : List ℕ) (reqs : List (List Wanted × ℕ)) (ans : List Wanted),
+      ∃ (i : ℕ) (hi : i < (seated g c q).length) (k nc : ℕ)
+        (lcs : Array LoopClasses) (opens : List ℕ) (reqs : List (List Wanted × ℕ))
+        (ans : List Wanted),
         e = ((seated g c q)[i]).offsets.endpoints + k ∧
         (seated g c q)[i].table.name = U ∧
         numVars ((seated g c q)[i]).height.height = some nc ∧
-        iterations (Context.of g) ((seated g c q)[i]).index ((seated g c q)[i]).table
-          (base g ((seated g c q)[i]).index) ((seated g c q)[i]).body = .ok frames ∧
-        pairOpened (seatEnv (Context.of g) (seated g c q)[i] frames) = .ok opens ∧
-        (seatEnv (Context.of g) (seated g c q)[i] frames).table.calls.zipIdx.mapM (fun x =>
-          requests (seatEnv (Context.of g) (seated g c q)[i] frames) ((seated g c q)[i]).body
+        SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs ∧
+        pairOpened (seatEnv (Context.of g) (seated g c q)[i] lcs) = .ok opens ∧
+        (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
+          requests (seatEnv (Context.of g) (seated g c q)[i] lcs) ((seated g c q)[i]).body
             ((seated g c q)[i]).offsets ((seated g c q)[i]).height x.1
-            ((seatEnv (Context.of g) (seated g c q)[i] frames).base.calls + x.2)) = .ok reqs ∧
-        answers (seatEnv (Context.of g) (seated g c q)[i] frames) ((seated g c q)[i]).body
+            ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + x.2)) = .ok reqs ∧
+        answers (seatEnv (Context.of g) (seated g c q)[i] lcs) ((seated g c q)[i]).body
           ((seated g c q)[i]).offsets ((seated g c q)[i]).height opens = .ok ans ∧
         (reqs.flatMap (·.1)).length ≤ k ∧
         ∃ hk : k - (reqs.flatMap (·.1)).length < ans.length,
@@ -857,8 +898,8 @@ theorem answer_source {g : Graph} {π : Program} {c : Certificate}
     · exact h1 hk.symm
     · exact h2 hk.symm
     · exact h3 hk.symm
-  obtain ⟨q, e, hq, he, rfl, hpj, i, hi, k, nc, frames, opens, calls, reqs, ans, hek, hnv, hiter,
-    hpo, hbus, hreqs, hans, hk, hend⟩ := endpoint_source hcheck h hj hnn
+  obtain ⟨q, e, hq, he, rfl, hpj, i, hi, k, nc, lcs, opens, calls, reqs, ans, hek, hnv,
+    hsc, hpo, hbus, hreqs, hans, hk, hend⟩ := endpoint_source hcheck h hj hnn
   obtain ⟨hxb, -, -, -, hxs, -⟩ := endpoint_ok hend
   have hbj := hb
   have hsj := hs
@@ -891,13 +932,13 @@ theorem answer_source {g : Graph} {π : Program} {c : Certificate}
       | exact absurd hb2.symm (bus_apart (x := _) (y := U)).1
       | exact absurd hb2.symm (bus_apart (x := _) (y := U)).2.1
       | exact absurd hb2.symm (bus_apart (x := _) (y := U)).2.2
-  exact ⟨q, e, hq, he, rfl, hpj, i, hi, k, nc, frames, opens, reqs, ans, hek, htn, hnv, hiter,
-    hpo, hreqs, hans, hge, hk', hbj, hend⟩
+  exact ⟨q, e, hq, he, rfl, hpj, i, hi, k, nc, lcs, opens, reqs, ans, hek, htn, hnv, hsc, hpo,
+    hreqs, hans, hge, hk', hbj, hend⟩
 
 /-- On a program `check` accepts, a response on a table's `args`, `ret` or `pair` bus stands at
 one place: the table's own answer. -/
 theorem answer_unique {g : Graph} {π : Program} {c : Certificate}
-    (hcheck : check g π c = .ok ()) (h : Heights) {U : List Char} {sfx : String}
+    (hcheck : check g π c cutBound = .ok ()) (h : Heights) {U : List Char} {sfx : String}
     (hsfx : sfx = "::args" ∨ sfx = "::ret" ∨ sfx = "::pair")
     {j j' : ℕ} (hj : j < (π.placed h).length) (hj' : j' < (π.placed h).length)
     (hb : (π.placed h)[j].busId = String.ofList U ++ sfx)
@@ -905,10 +946,10 @@ theorem answer_unique {g : Graph} {π : Program} {c : Certificate}
     (hs : (π.placed h)[j].spec.rankSide = some .response)
     (hs' : (π.placed h)[j'].spec.rankSide = some .response) : j = j' := by
   obtain ⟨-, -, -, hnames, -⟩ := check_ok hcheck
-  obtain ⟨q, e, hq, he, rfl, -, i, hi, k, nc, frames, opens, reqs, ans, hek, htn, hnv, hiter, hpo,
+  obtain ⟨q, e, hq, he, rfl, -, i, hi, k, nc, lcs, opens, reqs, ans, hek, htn, hnv, hsc, hpo,
     hreqs, hans, hge, hk, hbk, -⟩ := answer_source hcheck h hsfx hj hb hs
-  obtain ⟨q', e', hq', he', rfl, -, i', hi', k', nc', frames', opens', reqs', ans', hek', htn',
-    hnv', hiter', hpo', hreqs', hans', hge', hk', hbk', -⟩ :=
+  obtain ⟨q', e', hq', he', rfl, -, i', hi', k', nc', lcs', opens', reqs', ans', hek',
+    htn', hnv', hsc', hpo', hreqs', hans', hge', hk', hbk', -⟩ :=
     answer_source hcheck h hsfx hj' hb' hs'
   obtain ⟨htab, hseat⟩ := seated_spec (List.getElem_mem hi)
   obtain ⟨htab', hseat'⟩ := seated_spec (List.getElem_mem hi')
@@ -922,8 +963,7 @@ theorem answer_unique {g : Graph} {π : Program} {c : Certificate}
   obtain rfl := seated_unique hi hi' hidx
   rw [hnv', Option.some.injEq] at hnv
   subst hnv
-  rw [hiter', Except.ok.injEq] at hiter
-  subst hiter
+  obtain rfl := hsc.eq hsc'
   rw [hpo', Except.ok.injEq] at hpo
   subst hpo
   rw [hreqs', Except.ok.injEq] at hreqs

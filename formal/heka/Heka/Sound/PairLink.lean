@@ -42,6 +42,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 variable {ast : ConstraintAst GF256}
 
 /-- `records` accepted: every group of roots is of a kind that serves the demand it names. -/
@@ -50,6 +52,7 @@ theorem records_serves {cx : Context} {index : ℕ} {table : Graph.Table} {b : C
     serves r.kind r.demand = true := by
   unfold records at h
   simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
@@ -96,41 +99,18 @@ theorem port_template {env : Env} {o : Certificate.Offsets} {faces : Array Faces
 theorem needed_port {env : Env} {r : Certificate.Roots} (hk : r.kind = .port) {c k : ℕ}
     (hd : r.demand = .port c k) {call : Graph.Call} (hcall : env.cx.calls[c]? = some call)
     {record : Certificate.Call} (hrec : env.body.calls.find? (·.index == c) = some record)
-    (hown : ∀ l, call.owner = some l →
-      env.base.loops ≤ l ∧ l - env.base.loops < env.frames.its.size)
     {q : ℕ} {it : Iteration}
     (hit : env.frames.at (call.owner.map (· - env.base.loops)) q = some it)
     (hmk : Graph.marks env.cx.graph it.inside call.selector = some true)
     {rows : List ℕ} (hn : needed env env.body r = .ok rows) :
     it.row + record.row ∈ rows := by
-  unfold needed at hn
-  simp only [hk, hd, hcall, hrec, Option.map_some, Option.getD_some] at hn
-  obtain ⟨frames, hfr, hn⟩ := bind_ok.mp hn
-  obtain ⟨runs, hruns, hn⟩ := bind_ok.mp hn
-  simp only [pure, Except.pure, Except.ok.injEq] at hn
-  subst hn
-  have hitmem : it ∈ frames := by
-    cases ho : call.owner with
-    | none =>
-      simp only [ho, pure, Except.pure, Except.ok.injEq] at hfr
-      subst hfr
-      simp only [ho, Option.map_none] at hit
-      cases q with
-      | zero =>
-        simp only [Frames.at, Option.some.injEq] at hit
-        subst hit
-        exact List.mem_singleton_self _
-      | succ q => simp [Frames.at] at hit
-    | some l =>
-      obtain ⟨h1, h2⟩ := hown l ho
-      simp only [ho, h1, h2, decide_true, Bool.and_self, ↓reduceIte, pure, Except.pure,
-        Except.ok.injEq] at hfr
-      subst hfr
-      simp only [ho, Option.map_some] at hit
-      exact List.mem_of_getElem? (list_of_at hit)
-  obtain ⟨o, ho, hin⟩ := filterMapM_ok hruns it hitmem
+  obtain ⟨scope, at_, hin, hall⟩ := needed_mem hn
+  unfold neededIn at hin
+  simp only [hk, hd, hcall, hrec, Option.map_some, Option.getD_some] at hin
+  obtain ⟨rfl, rfl, -⟩ := within_ok hin
+  obtain ⟨o, ho, hmem⟩ := hall it (List.mem_of_getElem? (list_of_at hit))
   simp only [hmk, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at ho
-  exact List.mem_map.mpr ⟨it, hin _ ho.symm, rfl⟩
+  exact hmem _ ho.symm
 
 /-- On a row where the gate of a call's `port` roots is set, the placement of the call's result
 node holds the value its argument's word holds there. This needs the placement to hold some
@@ -188,21 +168,21 @@ theorem port_hold {env : Env} {o : Certificate.Offsets} {faces : Array Faces}
 /-- On traces Π satisfies, a seat's request emits on rows of its table's trace: every row of the
 request, an emit of its ordered selector, lies below the table's height. -/
 theorem request_rows_lt {g : Graph} {π : Program} {c : Certificate}
-    (hcheck : check g π c = .ok ()) {h : Heights} {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256}
-    (hsat : Sat π h pub T) {q i : ℕ} (hi : i < (seated g c q).length) {frames : Frames}
-    (hiter : iterations (Context.of g) (seated g c q)[i].index (seated g c q)[i].table
-      (base g (seated g c q)[i].index) (seated g c q)[i].body = .ok frames)
+    (hcheck : check g π c cutBound = .ok ()) {h : Heights} {pub : List GF256}
+    {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π h pub T) {q i : ℕ} (hi : i < (seated g c q).length)
+    {lcs : Array LoopClasses} (hlcs : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs)
     {reqs : List (List Wanted × ℕ)}
-    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] frames).table.calls.zipIdx.mapM (fun x =>
-      requests (seatEnv (Context.of g) (seated g c q)[i] frames) (seated g c q)[i].body
+    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
+      requests (seatEnv (Context.of g) (seated g c q)[i] lcs) (seated g c q)[i].body
         (seated g c q)[i].offsets (seated g c q)[i].height x.1
-        ((seatEnv (Context.of g) (seated g c q)[i] frames).base.calls + x.2)) = .ok reqs)
+        ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + x.2)) = .ok reqs)
     {pos : ℕ} {w : Wanted} (hw : (reqs.flatMap (·.1))[pos]? = some w)
     (hq : q < (tableList π h).length) :
     ∀ x ∈ w.rows, x < 2 ^ (tableList π h)[q].1.2 := by
   obtain ⟨hpos, rfl⟩ := List.getElem?_eq_some_iff.mp hw
   have hlen : h.chiplets.length = π.chiplets.length := hsat.1.1.2.1
-  obtain ⟨hq', n, opens, reqs', ans, -, -, hreqs', -, hW⟩ := wanted_placed hcheck hlen hi hiter
+  obtain ⟨hq', n, opens, reqs', ans, -, -, hreqs', -, hW⟩ :=
+    wanted_placed hcheck hlen hi hlcs
   rw [hreqs, Except.ok.injEq] at hreqs'
   subst hreqs'
   have hposW : pos < (reqs.flatMap (·.1) ++ ans).length := by
@@ -258,8 +238,9 @@ theorem wanted_even {env : Env} {b : Certificate.Body} {o : Certificate.Offsets}
 
 /-- A table `program` accepts: each request it carries on a bus that is no table's `args` or
 `ret` bus emits an even count of times, at any height its shapes are read at. -/
-theorem table_even {cx : Context} {c : Certificate} {declared q : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (hprog : program cx c declared q t = .ok runs) (n : ℕ)
+theorem table_even {cx : Context} (hcx : cx = Context.of cx.graph) {c : Certificate}
+    {declared q : ℕ} {t : Table}
+    {runs : List (ℕ × ℕ × ℕ)} (hprog : program cx c declared q t cutBound = .ok runs) (n : ℕ)
     {bus : String} (hbus : ∀ U : List Char, bus ≠ String.ofList U ++ "::args" ∧
       bus ≠ String.ofList U ++ "::ret") :
     ∀ x ∈ t.buses, x.1 = bus → x.2.rankSide = some .request →
@@ -269,9 +250,10 @@ theorem table_even {cx : Context} {c : Certificate} {declared q : ℕ} {t : Tabl
   obtain ⟨_, _, _, hseats⟩ := program_tiles hprog
   obtain ⟨i, hi, hlo, hhi⟩ := seat_cover hprog he
   obtain ⟨calls, hc⟩ := hseats i hi
-  obtain ⟨-, -, -, -, -, -, -, -, nc, frames, lv, opens, -, -, -, -, -, -, -, -, -, -, -, -,
-    hbusOk, -⟩ := checkSeat_ok hc
-  obtain ⟨reqs, ans, hreqs, hans, hnext, hall⟩ := seat_endpoint hbusOk
+  obtain ⟨-, -, -, hrec, -, -, -, -, nc, _, cl, opens, -, -, hadm, hord, hlcs, -, -, -,
+    -, -, -, -, -, hbusOk, -⟩ := checkSeat_ok hc
+  obtain ⟨reqs, ans, hreqs, hans, hnext, hall⟩ :=
+    seat_endpoint hbusOk hcx hlcs (records_loops hrec) rfl hord hadm
   obtain ⟨k, rfl⟩ : ∃ k, e = ((seated cx.graph c q)[i]).offsets.endpoints + k :=
     ⟨e - ((seated cx.graph c q)[i]).offsets.endpoints, by omega⟩
   have hk : k < (reqs.flatMap (·.1) ++ ans).length := by omega
@@ -287,7 +269,8 @@ theorem linkingSpec_response : HekateKeccak.linkingSpec.rankSide = some .respons
 
 /-- On a program `check` accepts, at any heights: each request of Π on a bus that is no table's
 `args` or `ret` bus emits an even count of times. -/
-theorem placed_even {g : Graph} {π : Program} {c : Certificate} (hcheck : check g π c = .ok ())
+theorem placed_even {g : Graph} {π : Program} {c : Certificate}
+    (hcheck : check g π c cutBound = .ok ())
     (h : Heights) {bus : String} (hbus : ∀ U : List Char, bus ≠ String.ofList U ++ "::args" ∧
       bus ≠ String.ofList U ++ "::ret") :
     ∀ p ∈ π.placed h, p.busId = bus → p.spec.rankSide = some .request → Even p.emits := by
@@ -311,7 +294,7 @@ theorem placed_even {g : Graph} {π : Program} {c : Certificate} (hcheck : check
     rw [linkingSpec_response] at hs
     cases hs
   · obtain ⟨runs, hrun⟩ := hprog q h1 ht
-    exact table_even hrun _ hbus _ hmem hb hs
+    exact table_even rfl hrun _ hbus _ hmem hb hs
 
 theorem rankBase_even {ps : List Placed} {b : String} {s : Side}
     (h : ∀ p ∈ ps, p.busId = b → p.spec.rankSide = some s → Even p.emits) (k : ℕ) :
@@ -352,16 +335,16 @@ theorem flatMap_two_getElem? (L : List ℕ) (f g : ℕ → ℕ) {j : ℕ} (hj : 
 answers by `:pair` meets one block of its callee's seat. On the call's row, the call's result
 slots read as the opened states' slots on their loop's opening row. On the row after, they read
 as the states' slots on the row where the states are ready at the table's top. -/
-theorem pair_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g π c = .ok ())
+theorem pair_link {g : Graph} {π : Program} {c : Certificate}
+    (hcheck : check g π c cutBound = .ok ())
     {h : Heights} {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π h pub T)
-    {q i : ℕ} (hi : i < (seated g c q).length) {frames : Frames}
-    (hiter : iterations (Context.of g) (seated g c q)[i].index (seated g c q)[i].table
-      (base g (seated g c q)[i].index) (seated g c q)[i].body = .ok frames)
+    {q i : ℕ} (hi : i < (seated g c q).length)
+    {lcs : Array LoopClasses} (hlcs : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs)
     {reqs : List (List Wanted × ℕ)}
-    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] frames).table.calls.zipIdx.mapM (fun x =>
-      requests (seatEnv (Context.of g) (seated g c q)[i] frames) (seated g c q)[i].body
+    (hreqs : (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
+      requests (seatEnv (Context.of g) (seated g c q)[i] lcs) (seated g c q)[i].body
         (seated g c q)[i].offsets (seated g c q)[i].height x.1
-        ((seatEnv (Context.of g) (seated g c q)[i] frames).base.calls + x.2)) = .ok reqs)
+        ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + x.2)) = .ok reqs)
     {ci : ℕ} (hcr : ci < reqs.length) {u : ℕ} {callee : Graph.Table}
     (hcallee : g.tables[u]? = some callee) (hp : callee.protocol = .pair)
     {resSl : List (List Slot)} {L : List ℕ} {a : ℕ}
@@ -369,35 +352,34 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
       everyBlock (seated g c q)[i].height (L.flatMap fun r => [r + a, r + a + 1])⟩])
     {blk jq : ℕ} (hblk : blk < (seated g c q)[i].height.blocks) (hjq : jq < L.length) :
     ∃ (qu iu : ℕ) (hiu : iu < (seated g c qu).length) (hqu : qu < (tableList π h).length)
-      (hq : q < (tableList π h).length) (framesU : Frames) (opensU : List ℕ)
-      (m : ℕ) (rest : List ℕ) (slotsL : List (List Slot)) (l : ℕ) (LL : Graph.Loop)
-      (exit closing G : ℕ),
+      (hq : q < (tableList π h).length) (lcsU : Array LoopClasses)
+      (opensU : List ℕ) (m : ℕ) (rest : List ℕ) (slotsL : List (List Slot)) (l : ℕ)
+      (LL : Graph.Loop) (exit closing G : ℕ),
       (seated g c qu)[iu].index = u ∧ (seated g c qu)[iu].table = callee ∧
-      iterations (Context.of g) (seated g c qu)[iu].index (seated g c qu)[iu].table
-        (base g (seated g c qu)[iu].index) (seated g c qu)[iu].body = .ok framesU ∧
-      pairOpened (seatEnv (Context.of g) (seated g c qu)[iu] framesU) = .ok opensU ∧
+      SeatClasses (Context.of g) π cutBound qu (seated g c qu)[iu] lcsU ∧
+      pairOpened (seatEnv (Context.of g) (seated g c qu)[iu] lcsU) = .ok opensU ∧
       opensU = m :: rest ∧
-      ((seatEnv (Context.of g) (seated g c qu)[iu] framesU).scopes[m -
-        (seatEnv (Context.of g) (seated g c qu)[iu] framesU).base.nodes]?).getD none = some l ∧
-      (seatEnv (Context.of g) (seated g c qu)[iu] framesU).table.loops[l]? = some LL ∧
-      ((framesU.exits[l]?).bind (·[0]?)).join = some exit ∧
-      (seatEnv (Context.of g) (seated g c qu)[iu] framesU).ready none
-        (m - (seatEnv (Context.of g) (seated g c qu)[iu] framesU).base.nodes) = some closing ∧
-      opensU.mapM (ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] framesU)
+      ((seatEnv (Context.of g) (seated g c qu)[iu] lcsU).scopes[m -
+        (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).base.nodes]?).getD none = some l ∧
+      (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).table.loops[l]? = some LL ∧
+      (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frames.exitAt l 0 = some exit ∧
+      (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).ready none
+        (m - (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).base.nodes) = some closing ∧
+      opensU.mapM (ownSlots (seatEnv (Context.of g) (seated g c qu)[iu] lcsU)
         (seated g c qu)[iu].body (seated g c qu)[iu].offsets) = .ok slotsL ∧
       G < (seated g c qu)[iu].height.blocks ∧
       resSl.flatten.map (slotOn ((tableList π h)[q].1.1.virtualTrace (T q))
           (blk * (seated g c q)[i].height.block + (L[jq] + a))) =
         slotsL.flatten.map (slotOn ((tableList π h)[qu].1.1.virtualTrace (T qu))
           (G * (seated g c qu)[iu].height.block +
-            (seatEnv (Context.of g) (seated g c qu)[iu] framesU).frameRow (some l)
+            (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frameRow (some l)
               (exit - LL.trip))) ∧
       resSl.flatten.map (slotOn ((tableList π h)[q].1.1.virtualTrace (T q))
           (blk * (seated g c q)[i].height.block + (L[jq] + a + 1))) =
         slotsL.flatten.map (slotOn ((tableList π h)[qu].1.1.virtualTrace (T qu))
           (G * (seated g c qu)[iu].height.block + closing)) := by
   have hlen : h.chiplets.length = π.chiplets.length := hsat.1.1.2.1
-  obtain ⟨hq, -⟩ := wanted_placed hcheck hlen hi hiter
+  obtain ⟨hq, -⟩ := wanted_placed hcheck hlen hi hlcs
   have hPlen := flatMap_two_length L (· + a) (· + a + 1)
   obtain ⟨hP0, hP1⟩ := flatMap_two_getElem? L (· + a) (· + a + 1) hjq
   have hw := blockStart_getElem? (fun r : List Wanted × ℕ => r.1) reqs hcr (i := 0)
@@ -411,17 +393,16 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
       (everyBlock (seated g c q)[i].height (L.flatMap fun r => [r + a, r + a + 1])).length := by
     rw [everyBlock_length, hPlen]
     nlinarith
-  obtain ⟨hq₀, j, hj, hjdef, -, -, qu, iu, hiu, hqu, framesU, opensU, reqsU, ansU, htn, hiteru,
-    hpou, -, hansu, w', hw', hbw', hG, hkeq⟩ :=
-    request_answered hcheck hsat hi hiter hreqs hw (U := callee.name) (sfx := "::pair")
+  obtain ⟨hq₀, j, hj, hjdef, -, -, qu, iu, hiu, hqu, lcsU, opensU, reqsU, ansU, htn,
+    hscu, hpou, -, hansu, w', hw', hbw', hG, hkeq⟩ :=
+    request_answered hcheck hsat hi hlcs hreqs hw (U := callee.name) (sfx := "::pair")
       (.inr (.inr rfl)) rfl ht₀
-  obtain ⟨hq₁, j', hj', hjdef', -, -, qu', iu', hiu', hqu', framesU', opensU', reqsU', ansU', htn',
-    hiteru', hpou', -, hansu', w'', hw'', hbw'', hG', hkeq'⟩ :=
-    request_answered hcheck hsat hi hiter hreqs hw (U := callee.name) (sfx := "::pair")
+  obtain ⟨hq₁, j', hj', hjdef', -, -, qu', iu', hiu', hqu', lcsU', opensU', reqsU', ansU',
+    htn', hscu', hpou', -, hansu', w'', hw'', hbw'', hG', hkeq'⟩ :=
+    request_answered hcheck hsat hi hlcs hreqs hw (U := callee.name) (sfx := "::pair")
       (.inr (.inr rfl)) rfl ht₁
   obtain ⟨rfl, rfl⟩ := seat_of_name hcheck hiu hiu' (htn.trans htn'.symm)
-  rw [hiteru, Except.ok.injEq] at hiteru'
-  subst hiteru'
+  obtain rfl := hscu.eq hscu'
   rw [hpou, Except.ok.injEq] at hpou'
   subst hpou'
   rw [hansu, Except.ok.injEq] at hansu'
@@ -429,14 +410,26 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
   obtain rfl : j = j' := hjdef.trans hjdef'.symm
   obtain ⟨hidx, htabU⟩ := seat_of_callee hcheck hiu hcallee htn
   have hne0 := (answers_buses hansu w' hw').1
-  have hpU : (seatEnv (Context.of g) (seated g c qu)[iu] framesU).table.protocol = .pair := by
+  have hpU : (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).table.protocol = .pair := by
     show (seated g c qu)[iu].table.protocol = .pair
     rw [htabU]
     exact hp
   rcases answers_pair hansu hne0 hpU with ⟨-, rfl⟩ |
-    ⟨m, rest, l, LL, exit, closing, slotsL, hops, hl, hLL, hexit, hclose, hsl, rfl⟩
+    ⟨m, rest, l, LL, exit, fr, closing, slotsL, hops, hl, hLL, hexitOf, hfr, hclose, hsl, hansEq⟩
   · cases hw'
-  · rw [List.mem_singleton] at hw' hw''
+  · obtain ⟨_, _, _, _, hclU, hloopsU⟩ := id hscu
+    have hexit : (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frames.exitAt l 0 = some exit :=
+      (exitOf_at (env := seatEnv (Context.of g) (seated g c qu)[iu] lcsU) hclU
+        hloopsU hexitOf).symm
+    have hopen : (fr.map (·.row)).getD 0 =
+        (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frameRow (some l)
+          (exit - LL.trip) := by
+      rw [frameOf_at (env := seatEnv (Context.of g) (seated g c qu)[iu] lcsU)
+        hclU hloopsU hfr]
+      rfl
+    rw [hopen] at hansEq
+    subst hansEq
+    rw [List.mem_singleton] at hw' hw''
     subst hw' hw''
     have hbus : ∀ U : List Char,
         String.ofList callee.name ++ "::pair" ≠ String.ofList U ++ "::args" ∧
@@ -454,22 +447,22 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
         (String.ofList callee.name ++ "::pair") .request +
           (blk * (L.flatMap fun r => [r + a, r + a + 1]).length + (2 * jq + e)) <
         (everyBlock (seated g c qu)[iu].height
-          [(seatEnv (Context.of g) (seated g c qu)[iu] framesU).frameRow (some l)
+          [(seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frameRow (some l)
             (exit - LL.trip), closing]).length),
         (everyBlock (seated g c qu)[iu].height
-          [(seatEnv (Context.of g) (seated g c qu)[iu] framesU).frameRow (some l)
+          [(seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frameRow (some l)
             (exit - LL.trip), closing])[rankBase (π.placed h) j
               (String.ofList callee.name ++ "::pair") .request +
               (blk * (L.flatMap fun r => [r + a, r + a + 1]).length + (2 * jq + e))]'hlt =
           (r + blk * L.length + jq) * (seated g c qu)[iu].height.block +
-            [(seatEnv (Context.of g) (seated g c qu)[iu] framesU).frameRow (some l)
+            [(seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frameRow (some l)
               (exit - LL.trip), closing][e]'(by simpa using he) := by
       intro e he hlt
       have := everyBlock_getElem? (seated g c qu)[iu].height
-        [(seatEnv (Context.of g) (seated g c qu)[iu] framesU).frameRow (some l)
+        [(seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frameRow (some l)
           (exit - LL.trip), closing] hGlt (j := e) (by simpa using he)
       rw [show (r + blk * L.length + jq) * List.length
-          [(seatEnv (Context.of g) (seated g c qu)[iu] framesU).frameRow (some l)
+          [(seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frameRow (some l)
             (exit - LL.trip), closing] + e =
           rankBase (π.placed h) j (String.ofList callee.name ++ "::pair") .request +
             (blk * (L.flatMap fun r => [r + a, r + a + 1]).length + (2 * jq + e)) by
@@ -500,8 +493,8 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate} (hcheck : check g
     simp only [Nat.add_zero, List.getElem_cons_zero, List.getElem_cons_succ] at hu0 hc0 hu1 hc1
     rw [hu0, hc0] at hkeq
     rw [hu1, hc1] at hkeq'
-    exact ⟨qu, iu, hiu, hqu, hq, framesU, opensU, m, rest, slotsL, l, LL, exit, closing,
-      r + blk * L.length + jq, hidx, htabU, hiteru, hpou, hops, hl, hLL, hexit, hclose, hsl,
-      hGlt, hkeq, hkeq'⟩
+    exact ⟨qu, iu, hiu, hqu, hq, lcsU, opensU, m, rest, slotsL, l, LL, exit, closing,
+      r + blk * L.length + jq, hidx, htabU, hscu, hpou, hops, hl, hLL, hexit, hclose,
+      hsl, hGlt, hkeq, hkeq'⟩
 
 end Heka.Sound
