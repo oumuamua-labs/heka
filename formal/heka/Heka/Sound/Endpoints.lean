@@ -5,6 +5,8 @@
 module
 
 public import Heka.Sound.Bus
+public import Heka.Sound.Demands
+public import Heka.Sound.Seat
 public import Heka.Sound.Program
 
 /-!
@@ -31,14 +33,13 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 theorem zip_find_none {l₁ l₂ : List ℕ} (hlen : l₁.length = l₂.length)
     (h : (l₁.zip l₂).find? (fun x => x.1 != x.2) = none) : l₁ = l₂ := by
   apply List.ext_getElem hlen
   intro i h1 h2
-  have hmem : (l₁[i], l₂[i]) ∈ l₁.zip l₂ := by
-    apply List.mem_of_getElem? (i := i)
-    rw [List.getElem?_zip_eq_some]
-    exact ⟨List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2⟩
+  have hmem := zip_mem (List.getElem?_eq_getElem h1) (List.getElem?_eq_getElem h2)
   have := List.find?_eq_none.mp h _ hmem
   simpa using this
 
@@ -55,29 +56,14 @@ theorem endpoint_ok {index : ℕ} {t : Table} {o next : Certificate.Offsets} {n 
         emitRows n (some shape) = w.rows := by
   unfold endpoint at h
   simp only at h
-  obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, h2, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, h3, h⟩ := bind_ok.mp h
-  rw [require_ok, beq_iff_eq] at h1
-  rw [require_ok, Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at h2
-  rw [require_ok, Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at h3
+  obtain ⟨shape, hsh, h⟩ := bind_ok.mp h
+  obtain ⟨h1, h2, h3, h4, h5, c, hc, h6, h7, hp, hbd, ho⟩ := endpointShape_ok hsh
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   split at h
-  · rename_i c hc
-    obtain ⟨⟨⟩, h4, h⟩ := bind_ok.mp h
-    rw [require_ok, Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h4
-    split at h
-    · rename_i shape hp
-      obtain ⟨⟨⟩, h5, h⟩ := bind_ok.mp h
-      obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-      rw [require_ok, Bool.and_eq_true, decide_eq_true_eq] at h5
-      split at h
-      · simp [throw, throwThe, MonadExceptOf.throw] at h
-      · rename_i hfind
-        rw [require_ok, beq_iff_eq] at h
-        exact ⟨h1, h2.1, h2.2, h3.1, h3.2, c, shape, hc, h4.1, h4.2, hp, h5.1, h5.2,
-          zip_find_none h hfind⟩
-    · simp [throw, throwThe, MonadExceptOf.throw] at h
   · simp [throw, throwThe, MonadExceptOf.throw] at h
+  · rename_i hfind
+    rw [require_ok, beq_iff_eq] at h
+    exact ⟨h1, h2, h3, h4, h5, c, shape, hc, h6, h7, hp, hbd, ho, zip_find_none h hfind⟩
 
 /-- A bounded shape emits on the same rows at every height. -/
 theorem emitRows_bounded {shape : FixedShape}
@@ -109,11 +95,18 @@ theorem forIn_collect {α β γ δ ε : Type} {f : α → Except ε (List β × 
     refine ⟨r :: rs, ?_, by rw [h1]; simp, by rw [h2]; simp⟩
     simp [List.mapM_cons, hr, hrs, bind, Except.bind, pure, Except.pure]
 
-/-- `buses` accepted: the endpoints Π holds from the seat's offsets are, in order, its calls'
-requests and then its answers, each held by `endpoint`; the calls' times are their requests'. -/
-theorem buses_ok {env : Env} {t : Table} {o next : Certificate.Offsets} {n : ℕ}
+/-- `buses` accepted on the pass classes: the endpoints Π holds from
+the seat's offsets are, in order, its calls' requests and then its
+answers, each held by `endpoint`; the calls' times are their requests'. -/
+theorem buses_ok {env : Env} {fixed : List FixedRead}
+    {t : Table} {o next : Certificate.Offsets} {n : ℕ}
     {h : Certificate.Height} {b : Certificate.Body} {opens : List ℕ} {runs : List (ℕ × ℕ)}
-    (hb : buses env t o next n h b opens = .ok runs) :
+    (hb : buses env t o next n h b opens cutBound = .ok runs)
+    (hcx : env.cx = Context.of env.cx.graph)
+    (hcl : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (hix : env.classIndex = env.lcs.map ClassIndex.of)
+    (hord : ordered env.index env.table env.base = .ok ()) (hadm : admits t n = true) :
     ∃ reqs ans, env.table.calls.zipIdx.mapM (fun x =>
         requests env b o h x.1 (env.base.calls + x.2)) = .ok reqs ∧
       answers env b o h opens = .ok ans ∧
@@ -126,41 +119,45 @@ theorem buses_ok {env : Env} {t : Table} {o next : Certificate.Offsets} {n : ℕ
         endpoint env.index t o next n (reqs.flatMap (·.1) ++ ans)[i]
           ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints))[i].1
           ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints))[i].2 = .ok () := by
+  have hown : ∀ c ∈ env.table.calls, ∀ l, c.owner = some l → env.base.loops ≤ l := by
+    intro c hc l hl
+    obtain ⟨k, hk⟩ := List.mem_iff_getElem?.mp hc
+    exact ((ordered_call hord hk).1 l hl).1
   unfold buses at hb
   simp only at hb
   obtain ⟨s, hs, hb⟩ := bind_ok.mp hb
-  obtain ⟨reqs, hreqs, h1, h2⟩ := forIn_collect
-    (f := fun (x : Graph.Call × ℕ) => requests env b o h x.1 (env.base.calls + x.2))
+  obtain ⟨dreqs, hdreqs, h1, h2⟩ := forIn_collect
+    (f := fun (x : Graph.Call × ℕ) => callDemands env b o h x.1 (env.base.calls + x.2))
     (g := fun (x : Graph.Call × ℕ) (times : ℕ) => (env.base.calls + x.2, times))
     (fun x s => rfl) _ [] [] s hs
-  obtain ⟨ans, hans, hb⟩ := bind_ok.mp hb
+  obtain ⟨dans, hdans, hb⟩ := bind_ok.mp hb
   obtain ⟨⟨⟩, hreq, hb⟩ := bind_ok.mp hb
   obtain ⟨⟨⟩, hend, hb⟩ := bind_ok.mp hb
   simp only [pure, Except.pure, Except.ok.injEq] at hb
   rw [require_ok, Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at hreq
   rw [h1, List.nil_append] at hreq hend
-  refine ⟨reqs, ans, hreqs, hans, by rw [← hb, h2, List.nil_append], hreq.1, hreq.2,
+  obtain ⟨reqs, hreqs, hrel⟩ := mapM_requests hcx hcl hlen hix hown _
+    (fun x hx => List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.mp hx)) hdreqs
+  obtain ⟨ans, hans, hcov⟩ := answers_of_demands hdans
+  have hall : List.Forall₂ Covers (dreqs.flatMap (·.1) ++ dans) (reqs.flatMap (·.1) ++ ans) :=
+    List.rel_append (List.rel_flatMap hrel fun _ _ hr => hr.1) hcov
+  have hl := hall.length_eq
+  refine ⟨reqs, ans, hreqs, hans, ?_, by rw [← hl]; exact hreq.1, by rw [← hl]; exact hreq.2,
     fun i hi hi' => ?_⟩
-  have hmem : ((reqs.flatMap (·.1) ++ ans)[i],
-      ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints))[i]) ∈
-      (reqs.flatMap (·.1) ++ ans).zip ((t.buses.drop o.endpoints).take
-        (next.endpoints - o.endpoints)) := by
-    apply List.mem_of_getElem? (i := i)
-    rw [List.getElem?_zip_eq_some]
-    exact ⟨List.getElem?_eq_getElem hi, List.getElem?_eq_getElem hi'⟩
-  have := forIn_each (by yields) hend _ hmem
-  obtain ⟨⟨⟩, hok, -⟩ := bind_ok.mp this
-  exact hok
+  · rw [← hb, h2, List.nil_append]
+    exact map_zip_snd (fun (x : Graph.Call × ℕ) times => (env.base.calls + x.2, times)) _
+      (hrel.imp fun _ _ hr => hr.2)
+  · have hi0 : i < (dreqs.flatMap (·.1) ++ dans).length := by
+      rw [hl]
+      exact hi
+    have hmem := zip_mem (List.getElem?_eq_getElem hi0) (List.getElem?_eq_getElem hi')
+    have := forIn_each (by yields) hend _ hmem
+    obtain ⟨⟨⟩, hok, -⟩ := bind_ok.mp this
+    exact endpoint_of_demand hok hadm (hall.get hi0 hi)
 
 /-- Where block `q` of a list of blocks starts once they are concatenated. -/
 def blockStart {α β : Type} (L : List α) (f : α → List β) (q : ℕ) : ℕ :=
   ((L.take q).map fun x => (f x).length).sum
-
-theorem blockStart_succ {α β : Type} (L : List α) (f : α → List β) {q : ℕ} (hq : q < L.length) :
-    blockStart L f (q + 1) = blockStart L f q + (f L[q]).length := by
-  unfold blockStart
-  rw [List.take_add_one, List.getElem?_eq_getElem hq, Option.toList_some, List.map_append,
-    List.sum_append, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Nat.add_zero]
 
 theorem blockStart_getElem? {α β : Type} (f : α → List β) :
     ∀ (L : List α) {q i : ℕ} (hq : q < L.length) (hi : i < (f L[q]).length),
@@ -195,27 +192,6 @@ theorem flatMap_index {α β : Type} (f : α → List β) :
       simp only [blockStart, List.take_succ_cons, List.map_cons, List.sum_cons]
       unfold blockStart at he
       omega
-
-theorem blockStart_inj {α β : Type} (L : List α) (f : α → List β) :
-    ∀ {q q' i i' : ℕ} (hq : q < L.length) (hq' : q' < L.length), i < (f L[q]).length →
-      i' < (f L[q']).length → blockStart L f q + i = blockStart L f q' + i' → q = q' ∧ i = i' := by
-  intro q q' i i' hq hq' hi hi' h
-  rcases Nat.lt_trichotomy q q' with hlt | rfl | hgt
-  · exfalso
-    have h1 := blockStart_succ L f hq
-    have hmono : blockStart L f (q + 1) ≤ blockStart L f q' := by
-      unfold blockStart
-      exact (((List.take_sublist_take_left (show q + 1 ≤ q' by omega)).map _)).sum_le_sum
-        (fun _ _ => Nat.zero_le _)
-    omega
-  · exact ⟨rfl, by omega⟩
-  · exfalso
-    have h1 := blockStart_succ L f hq'
-    have hmono : blockStart L f (q' + 1) ≤ blockStart L f q := by
-      unfold blockStart
-      exact (((List.take_sublist_take_left (show q' + 1 ≤ q by omega)).map _)).sum_le_sum
-        (fun _ _ => Nat.zero_le _)
-    omega
 
 /-- The tables of Π with their heights and places, as `Program.placed` walks them. -/
 def tableList (π : Program) (h : Heights) : List ((Table × ℕ) × ℕ) :=
@@ -347,11 +323,11 @@ def seatEnd (cx : Context) (c : Certificate) (p : ℕ) (t : Table) (i : ℕ) : C
 /-- `program` accepted: the seats of table `p` start at nothing and each is accepted up to its
 end. -/
 theorem program_tiles {cx : Context} {c : Certificate} {declared p : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t = .ok runs) :
+    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t cutBound = .ok runs) :
     ∃ first, (seated cx.graph c p).head? = some first ∧ first.offsets = ⟨0, 0, 0, 0, 0⟩ ∧
       ∀ i (hi : i < (seated cx.graph c p).length), ∃ calls,
         checkSeat cx declared p t (Arena.of t.ast rootCap tableBudget symbolTerms)
-          (seated cx.graph c p)[i] (seatEnd cx c p t i) = .ok calls := by
+          (seated cx.graph c p)[i] (seatEnd cx c p t i) cutBound = .ok calls := by
   unfold program at h
   simp only at h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
@@ -404,7 +380,7 @@ theorem seatEnd_last {cx : Context} {c : Certificate} {p : ℕ} {t : Table} {i :
 /-- The seats of a table `program` accepts tile its endpoints: each lies in one seat's, from its
 offsets to its end. -/
 theorem seat_cover {cx : Context} {c : Certificate} {declared p : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t = .ok runs) {e : ℕ}
+    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t cutBound = .ok runs) {e : ℕ}
     (he : e < t.buses.length) :
     ∃ i, ∃ (hi : i < (seated cx.graph c p).length),
       ((seated cx.graph c p)[i]).offsets.endpoints ≤ e ∧ e < (seatEnd cx c p t i).endpoints := by
@@ -521,6 +497,43 @@ def calleeInputs (g : Graph) (callee : Graph.Table) (u : ℕ) : List Graph.Scala
   (inputsBySlot callee (base g u).nodes).filterMap fun m =>
     (callee.nodes[m - (base g u).nodes]?).map (·.ty)
 
+/-- `requests` keeps end `e` where `cond` fails and some block holds a row of `R`,
+its rows in the frames starting on rows `S`, and emits it on `R` in every block. -/
+theorem expand_frames (h : Certificate.Height) (S : List ℕ) (e : RunEnd) {R : List ℕ}
+    (hR : S.flatMap (fun x => e.rows.map (x + ·)) = R) (cond : Bool) :
+    ((if cond = true then [] else [e]).map fun e =>
+        (⟨e.bus, e.side, e.slots, everyBlock h (S.flatMap fun x => e.rows.map (x + ·))⟩ :
+          Wanted)).filter (!·.rows.isEmpty) =
+      if (cond || (everyBlock h R).isEmpty) = true then []
+      else [⟨e.bus, e.side, e.slots, everyBlock h R⟩] := by
+  cases cond with
+  | true => simp
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte, List.map_cons, List.map_nil, hR,
+      Bool.false_or, List.filter_cons, List.filter_nil]
+    split <;> simp_all
+
+/-- Endpoint `answers` gives on row `x` of a block, kept where
+`cond` fails and the table has blocks, in every block. -/
+theorem expand_blocks (h : Certificate.Height) (e : RunEnd) (x : ℕ) (he : e.rows = [x])
+    (cond : Bool) :
+    (if (cond || h.blocks == 0) = true then [] else [e]).map
+        (fun e => (⟨e.bus, e.side, e.slots, everyBlock h e.rows⟩ : Wanted)) =
+      if (if cond = true then [] else everyBlock h [x]).isEmpty = true then []
+      else [⟨e.bus, e.side, e.slots, if cond = true then [] else everyBlock h [x]⟩] := by
+  have hl := everyBlock_length h [x]
+  cases cond with
+  | true => simp
+  | false =>
+    by_cases hb : h.blocks = 0
+    · have : everyBlock h [x] = [] := List.eq_nil_of_length_eq_zero (by rw [hl, hb]; rfl)
+      simp [hb, this]
+    · have : (everyBlock h [x]).isEmpty = false := by
+        cases hev : everyBlock h [x] with
+        | nil => rw [hev] at hl; simp at hl; omega
+        | cons a l => rfl
+      simp [hb, this, he]
+
 /-- `requests` accepted on a call to a table function that answers by `args`: the call's record
 and frames, its results its callee's returning into nodes of their types on one row, its
 arguments of its callee's input types, and its requests an `args` one on the call's row and a
@@ -563,36 +576,43 @@ theorem requests_args {env : Env} {b : Certificate.Body} {o : Certificate.Offset
               env.frameRow (c.owner.map (· - env.base.loops)) q).map
                 (· + env.row (c.results.1 - env.base.nodes)))⟩]) := by
   unfold requests at hr
-  simp only [hc, hn] at hr
-  obtain ⟨native, hnat, hr⟩ := bind_ok.mp hr
+  simp only at hr
+  obtain ⟨frames, hfr, hr⟩ := bind_ok.mp hr
+  obtain ⟨ends, hends, hr⟩ := bind_ok.mp hr
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hr
+  obtain ⟨hes, htimes⟩ := hr
+  unfold callEnds at hends
+  simp only [hc, hn] at hends
+  obtain ⟨native, hnat, hends⟩ := bind_ok.mp hends
   simp only [pure, Except.pure, Except.ok.injEq] at hnat
   subst hnat
-  split at hr
+  split at hends
   · rename_i record hrec
-    obtain ⟨frames, hfr, hr⟩ := bind_ok.mp hr
-    simp only at hr
-    obtain ⟨⟨⟩, hlen, hr⟩ := bind_ok.mp hr
-    obtain ⟨⟨⟩, hloop, hr⟩ := bind_ok.mp hr
-    obtain ⟨resSl, hres, hr⟩ := bind_ok.mp hr
-    simp only [hp] at hr
-    obtain ⟨⟨⟩, -, hr⟩ := bind_ok.mp hr
-    obtain ⟨⟨⟩, hargs, hr⟩ := bind_ok.mp hr
-    obtain ⟨argSl, harg, hr⟩ := bind_ok.mp hr
-    obtain ⟨⟨⟩, hrow, hr⟩ := bind_ok.mp hr
-    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hr
-    obtain ⟨hes, htimes⟩ := hr
+    simp only at hends
+    obtain ⟨⟨⟩, hlen, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, hloop, hends⟩ := bind_ok.mp hends
+    obtain ⟨resSl, hres, hends⟩ := bind_ok.mp hends
+    simp only [hp] at hends
+    obtain ⟨⟨⟩, -, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, hargs, hends⟩ := bind_ok.mp hends
+    obtain ⟨argSl, harg, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, hrow, hends⟩ := bind_ok.mp hends
+    simp only [pure, Except.pure, Except.ok.injEq] at hends
     rw [require_ok, beq_iff_eq] at hlen hargs
     rw [require_ok, List.all_eq_true] at hrow
     refine ⟨record, frames, resSl, argSl, hrec, hfr, htimes.symm, hlen, fun x hx => ?_, hres,
-      hargs, harg, fun m hm => by simpa using hrow m hm, hes.symm⟩
-    have hb := forIn_each (by yields) hloop x hx
-    obtain ⟨node, hnode, hb⟩ := bind_ok.mp hb
-    refine ⟨node, hnode, fun u hu => ?_⟩
-    rw [hu] at hb
-    obtain ⟨⟨⟩, hty, -⟩ := bind_ok.mp hb
-    rw [require_ok, beq_iff_eq] at hty
-    exact hty
-  · simp [throw, throwThe, MonadExceptOf.throw] at hr
+      hargs, harg, fun m hm => by simpa using hrow m hm, ?_⟩
+    · have hb := forIn_each (by yields) hloop x hx
+      obtain ⟨node, hnode, hb⟩ := bind_ok.mp hb
+      refine ⟨node, hnode, fun u hu => ?_⟩
+      rw [hu] at hb
+      obtain ⟨⟨⟩, hty, -⟩ := bind_ok.mp hb
+      rw [require_ok, beq_iff_eq] at hty
+      exact hty
+    · rw [← hes, ← hends, List.map_append, List.filter_append,
+        expand_frames _ _ _ (List.map_eq_flatMap (f := (· + _))).symm,
+        expand_frames _ _ _ (List.map_eq_flatMap (f := (· + _))).symm]
+  · simp [throw, throwThe, MonadExceptOf.throw] at hends
 
 /-- `answers` accepted for a table function called by `args`: its
 answers an `args` one on its inputs' columns on the last row any of them sits on and a `ret` one
@@ -628,10 +648,15 @@ theorem answers_args {env : Env} {b : Certificate.Body} {o : Certificate.Offsets
               | .node m => (env.ready none (m - env.base.nodes)).getD 0
               | .const _ => 0).foldl max 0]⟩]) := by
   unfold answers at hr
-  simp only [h0, hp, beq_iff_eq, ↓reduceIte] at hr
-  obtain ⟨takenSl, htaken, hr⟩ := bind_ok.mp hr
-  obtain ⟨givenSl, hgiven, hr⟩ := bind_ok.mp hr
+  obtain ⟨ends, hends, hr⟩ := bind_ok.mp hr
   simp only [pure, Except.pure, Except.ok.injEq] at hr
+  unfold answerEnds at hends
+  simp only [h0, hp, beq_iff_eq, ↓reduceIte] at hends
+  obtain ⟨takenSl, htaken, hends⟩ := bind_ok.mp hends
+  obtain ⟨givenSl, hgiven, hends⟩ := bind_ok.mp hends
+  simp only [pure, Except.pure, Except.ok.injEq] at hends
+  subst hends
+  rw [List.map_append, expand_blocks _ _ _ rfl, expand_blocks _ _ _ rfl] at hr
   obtain ⟨hglen, hgall⟩ := mapM_ok_getElem hgiven
   rw [List.length_zipIdx] at hglen
   refine ⟨takenSl, givenSl, htaken, hglen, fun k hk hg => ?_, hr.symm⟩
