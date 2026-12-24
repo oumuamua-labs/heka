@@ -5,31 +5,33 @@
 module
 
 public import Heka.Sound.Frames
-public import Heka.Sound.Live
+public import Heka.Sound.Unrolled
+public import Heka.Sound.Passes.Live
 public import Heka.Sound.Schedule
 
 /-!
 # Where a live node is read
 
-The callee of a `:pair` call must hold each argument in the input G's run reads it from. C may
-keep that input in its own cells and tie it by a seed root to the state the input starts, and the
-root holds only on the opening row of the state's loop. We therefore show that such an input is
-read on the opening row and nowhere else. The liveness sweep gives this, because it marks a node
-live only when something reads it.
+The callee of a `:pair` call must hold each argument in the input G's run reads it from.
+C may keep that input in its own cells and tie it by a seed root to the state the input
+starts, and the root holds only on the opening row of the state's loop. We therefore
+show that such an input is read on the opening row and nowhere else. The class sweep
+gives this, because it marks a class of a node live only where something reads the node.
 
-The sweep keeps one invariant through both of its loops (`liveness_sourced`). Every node it marks
-is the target of a seed read, or of a read that a node it marked makes (`Sourced`). Each mark adds
-only the node the read asks for (`mark_new`, `mark_work`). The sweep knows three kinds of read. A
-seed reads an operand of an effect or a call, a node the checker refuses, a result, or an input of
-a table function that answers by `args` (`seeds_arg`). A node's step reads its operands. A loop
-state reads its start on its run's opening row, and in each later iteration the value its loop's
-path passes (`stepReads_arg`).
+The sweep keeps one invariant through both of its loops (`classLiveness_sourced`). Every class
+it marks is one that a seed read, or a read of a class it marked, reaches (`ClassSourced`),
+and each mark adds only the classes the read reaches (`marks_new`, `marks_work`). The sweep
+knows three kinds of read. A seed reads an operand of an effect or a call, a node the checker
+refuses, a result, or an input of a table function that answers by `args` (`seedReads_node`).
+A node's step reads its operands. A loop state reads its start on its run's opening
+row, and in each later iteration the value its loop's path passes (`classReads_node`).
 
-`readers` counts the operands of all these reads, and a node it counts once has exactly one reader
-(`readers_one`). A loop at the table's top runs once, and its frame 0 is its first iteration
-(`top_loop_frames`, `top_loop_exit`, `at_index`). Together these give `pair_input_read`: a live
-input of a `:pair` table function that only its state's start reads is live in frame 0 alone. It
-is read there on the opening row, where the state is live, which is the row the seed root holds on.
+`readers` counts the operands of all these reads, and a node it counts once has
+exactly one reader (`readers_one`). The table's top has one class, its one frame,
+and a state reads its start on its run's first pass (`stepReads_start`). Together
+these show that a live input of a `:pair` table function that only its state's
+start reads is live in frame 0 alone (`classLiveness_pair_input`), read there on
+the opening row alone, where the state is live and the seed root holds.
 -/
 
 @[expose] public section
@@ -38,47 +40,27 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
-theorem isLive_modify {live : Array (Array Bool)} {k p k' q' : ℕ} :
-    isLive (live.modify k (·.setIfInBounds p true)) k' q' =
-      if k' = k ∧ q' = p ∧ (∃ row, live[k]? = some row ∧ p < row.size) then true
-      else isLive live k' q' := by
-  unfold isLive
-  rw [Array.getElem?_modify]
-  by_cases hk : k = k'
-  · subst hk
-    simp only [↓reduceIte, true_and]
-    cases hrow : live[k]? with
-    | none => simp
-    | some row =>
-      simp only [Option.map_some, Option.bind_some, Option.some.injEq, exists_eq_left']
-      rw [Array.getElem?_setIfInBounds]
-      by_cases hq : p = q'
-      · subst hq
-        by_cases hp : p < row.size <;> simp [hp]
-      · simp [hq, Ne.symm hq]
-  · simp [hk, Ne.symm hk]
+variable {cutBound : ℕ}
 
 theorem mark_mono {s : Sweep} {k p k' q' : ℕ} (h : isLive s.live k' q' = true) :
     isLive (s.mark k p).live k' q' = true := by
   unfold Sweep.mark
   split
-  · simp only
-    rw [isLive_modify]
-    split
-    · rfl
-    · exact h
+  · rename_i hc
+    rw [Bool.and_eq_true] at hc
+    show isLive (s.live.set k p) k' q' = true
+    rw [isLive_set hc.1, h, Bool.true_or]
   · exact h
 
 theorem mark_new {s : Sweep} {k p k' q' : ℕ} (h : isLive (s.mark k p).live k' q' = true) :
     isLive s.live k' q' = true ∨ (k' = k ∧ q' = p) := by
   unfold Sweep.mark at h
   split at h
-  · simp only at h
-    rw [isLive_modify] at h
-    split at h
-    · rename_i hc
-      exact .inr ⟨hc.1, hc.2.1⟩
-    · exact .inl h
+  · rename_i hc
+    rw [Bool.and_eq_true] at hc
+    change isLive (s.live.set k p) k' q' = true at h
+    rw [isLive_set hc.1, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at h
+    exact h
   · exact .inl h
 
 theorem mark_work {s : Sweep} {k p : ℕ} :
@@ -87,66 +69,15 @@ theorem mark_work {s : Sweep} {k p : ℕ} :
   intro x hx
   unfold Sweep.mark at hx ⊢
   split at hx
-  · rename_i hkp
+  · rename_i hc
     rcases List.mem_cons.mp hx with rfl | hx
     · refine .inr ⟨rfl, ?_⟩
-      simp only
-      rw [isLive_modify]
-      split
-      · rfl
-      · rename_i hc
-        exfalso
-        apply hc
-        cases hrow : s.live[k]? with
-        | none =>
-          rw [hrow] at hkp
-          cases hkp
-        | some row =>
-          rw [hrow, Option.bind_some] at hkp
-          exact ⟨rfl, rfl, row, rfl, (Array.getElem?_eq_some_iff.mp hkp).1⟩
+      simp only [hc, ↓reduceIte]
+      rw [Bool.and_eq_true] at hc
+      rw [isLive_set hc.1]
+      simp
     · exact .inl hx
   · exact .inl hx
-
-/-- The liveness sweep's invariant. Each node it marks is the target of a seed read, or of a read
-that a node it marked makes, and each entry of its work list is marked. -/
-def Sourced (env : Env) (seeds : List Read) (s : Sweep) : Prop :=
-  (∀ k q, isLive s.live k q = true → (∃ r ∈ seeds, env.target r = .ok (some (k, q))) ∨
-    ∃ k' p' rs, isLive s.live k' p' = true ∧ env.stepReads k' p' = .ok rs ∧
-      ∃ r ∈ rs, env.target r = .ok (some (k, q))) ∧
-  ∀ x ∈ s.work, isLive s.live x.1 x.2 = true
-
-theorem read_cases {env : Env} {s s' : Sweep} {r : Read} (h : s.read env r = .ok s') :
-    (env.target r = .ok none ∧ s' = s) ∨
-      ∃ k q, env.target r = .ok (some (k, q)) ∧ s' = s.mark k q := by
-  unfold Sweep.read at h
-  obtain ⟨t, ht, h⟩ := bind_ok.mp h
-  cases t with
-  | none =>
-    simp only [pure, Except.pure, Except.ok.injEq] at h
-    exact .inl ⟨ht, h.symm⟩
-  | some kq =>
-    obtain ⟨k, q⟩ := kq
-    simp only [pure, Except.pure, Except.ok.injEq] at h
-    exact .inr ⟨k, q, ht, h.symm⟩
-
-theorem sourced_read {env : Env} {seeds : List Read} {s s' : Sweep} {r : Read}
-    (hs : Sourced env seeds s)
-    (hr : r ∈ seeds ∨ ∃ k' p' rs, isLive s.live k' p' = true ∧ env.stepReads k' p' = .ok rs ∧
-      r ∈ rs)
-    (h : s.read env r = .ok s') : Sourced env seeds s' := by
-  rcases read_cases h with ⟨-, rfl⟩ | ⟨k, q, ht, rfl⟩
-  · exact hs
-  · refine ⟨fun k1 q1 hl => ?_, fun x hx => ?_⟩
-    · rcases mark_new hl with hl | ⟨rfl, rfl⟩
-      · rcases hs.1 k1 q1 hl with hseed | ⟨k', p', rs, hl', hrs, r', hr', ht'⟩
-        · exact .inl hseed
-        · exact .inr ⟨k', p', rs, mark_mono hl', hrs, r', hr', ht'⟩
-      · rcases hr with hr | ⟨k', p', rs, hl', hrs, hr⟩
-        · exact .inl ⟨r, hr, ht⟩
-        · exact .inr ⟨k', p', rs, mark_mono hl', hrs, r, hr, ht⟩
-    · rcases mark_work x hx with hx | ⟨rfl, hl⟩
-      · exact mark_mono (hs.2 x hx)
-      · exact hl
 
 /-- A loop whose every step keeps an invariant, stopping or not, keeps it. -/
 theorem forIn_inv {α σ ε : Type} {f : α → σ → Except ε (ForInStep σ)} (P : σ → Prop) :
@@ -168,388 +99,13 @@ theorem forIn_inv {α σ ε : Type} {f : α → σ → Except ε (ForInStep σ)}
     | yield b =>
       exact forIn_inv P l b res hP (fun a' ha' => hf a' (List.mem_cons_of_mem _ ha')) hr2
 
-/-- Every node `liveness` finds live is the target of a seed read or of a read a node it finds
-live makes. -/
-theorem liveness_sourced {env : Env} {lv : Liveness} (h : liveness env = .ok lv) {k q : ℕ}
-    (hl : isLive lv.live k q = true) :
-    ∃ seeds, env.seeds = .ok seeds ∧ ((∃ r ∈ seeds, env.target r = .ok (some (k, q))) ∨
-      ∃ k' p' rs, isLive lv.live k' p' = true ∧ env.stepReads k' p' = .ok rs ∧
-        ∃ r ∈ rs, env.target r = .ok (some (k, q))) := by
-  unfold liveness at h
-  simp only at h
-  obtain ⟨seeds, hseeds, h⟩ := bind_ok.mp h
-  obtain ⟨s1, h1, h⟩ := bind_ok.mp h
-  obtain ⟨s2, h2, h⟩ := bind_ok.mp h
-  have hinit : Sourced env seeds
-      ⟨env.scopes.map fun sc => Array.replicate (env.frames.size sc) false, []⟩ := by
-    refine ⟨fun k1 q1 hl1 => ?_, fun x hx => by cases hx⟩
-    exfalso
-    unfold isLive at hl1
-    simp only [Array.getElem?_map] at hl1
-    cases hsc : env.scopes[k1]? with
-    | none => simp [hsc] at hl1
-    | some sc =>
-      simp only [hsc, Option.map_some, Option.bind_some, Array.getElem?_replicate] at hl1
-      split at hl1 <;> simp at hl1
-  have hs1 : Sourced env seeds s1 :=
-    forIn_inv (Sourced env seeds) seeds _ s1 hinit (fun r hr s x hs hx => by
-      obtain ⟨s', hs', hx⟩ := bind_ok.mp hx
-      simp only [pure, Except.pure, Except.ok.injEq] at hx
-      subst hx
-      exact sourced_read hs (.inl hr) hs') h1
-  have hs2 : Sourced env seeds s2 := by
-    rw [Std.Legacy.Range.forIn_eq_forIn_range'] at h2
-    refine forIn_inv (Sourced env seeds) _ s1 s2 hs1 (fun _ _ s x hs hx => ?_) h2
-    split at hx
-    · simp only [pure, Except.pure, Except.ok.injEq] at hx
-      subst hx
-      exact hs
-    · rename_i kk pp rest hwork
-      obtain ⟨rs, hrs, hx⟩ := bind_ok.mp hx
-      obtain ⟨s', hs', hx⟩ := bind_ok.mp hx
-      simp only [pure, Except.pure, Except.ok.injEq] at hx
-      subst hx
-      have hlive : isLive s.live kk pp = true := hs.2 (kk, pp) (by rw [hwork]; simp)
-      have hpop : Sourced env seeds ⟨s.live, rest⟩ ∧ isLive s.live kk pp = true :=
-        ⟨⟨hs.1, fun y hy => hs.2 y (by rw [hwork]; exact List.mem_cons_of_mem _ hy)⟩, hlive⟩
-      refine (forIn_inv (fun t : Sweep => Sourced env seeds t ∧ isLive t.live kk pp = true) rs
-        _ s' hpop (fun r hr t y ht hy => ?_) hs').1
-      obtain ⟨t', ht', hy⟩ := bind_ok.mp hy
-      simp only [pure, Except.pure, Except.ok.injEq] at hy
-      subst hy
-      refine ⟨sourced_read ht.1 (.inr ⟨kk, pp, rs, ht.2, hrs, hr⟩) ht', ?_⟩
-      rcases read_cases ht' with ⟨-, rfl⟩ | ⟨k2, q2, -, rfl⟩
-      · exact ht.2
-      · exact mark_mono ht.2
-  have hlv : lv.live = s2.live := by
-    obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-    obtain ⟨followed, -, h⟩ := bind_ok.mp h
-    obtain ⟨reads1, -, h⟩ := bind_ok.mp h
-    split at h <;> split at h <;> first
-      | (simp only [pure, Except.pure, Except.ok.injEq] at h
-         subst h
-         rfl)
-      | (obtain ⟨reads2, -, h⟩ := bind_ok.mp h
-         simp only [pure, Except.pure, Except.ok.injEq] at h
-         subst h
-         rfl)
-  rw [hlv] at hl ⊢
-  exact ⟨seeds, hseeds, hs2.1 k q hl⟩
-
-/-- Where a seed read comes from: an operand of an effect or of a call, a node the checker
-refuses, a result, or an input of a table function that answers by `args`. -/
-theorem seeds_arg {env : Env} {seeds : List Read} (h : env.seeds = .ok seeds) {r : Read}
-    (hr : r ∈ seeds) :
-    (∃ e ∈ env.table.effects, r.arg ∈ e.args) ∨ (∃ c ∈ env.table.calls, r.arg ∈ c.args) ∨
-      (∃ k node, env.table.nodes[k]? = some node ∧ refuses node = true ∧
-        r.arg = .node (env.base.nodes + k)) ∨
-      r.arg ∈ env.table.results ∨
-      (env.table.protocol = .args ∧ ∃ m ∈ inputsBySlot env.table env.base.nodes,
-        r.arg = .node m) := by
-  have hzip : ∀ {α : Type} {l : List α} {x : α × ℕ}, x ∈ l.zipIdx → x.1 ∈ l := fun hx =>
-    List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.mp hx)
-  let Prov : Read → Prop := fun r =>
-    (∃ e ∈ env.table.effects, r.arg ∈ e.args) ∨ (∃ c ∈ env.table.calls, r.arg ∈ c.args) ∨
-      (∃ k node, env.table.nodes[k]? = some node ∧ refuses node = true ∧
-        r.arg = .node (env.base.nodes + k)) ∨
-      r.arg ∈ env.table.results ∨
-      (env.table.protocol = .args ∧ ∃ m ∈ inputsBySlot env.table env.base.nodes,
-        r.arg = .node m)
-  have happ : ∀ (s xs : List Read), (∀ r ∈ s, Prov r) → (∀ r ∈ xs, Prov r) →
-      ∀ r ∈ s ++ xs, Prov r := fun s xs hs hxs r hr => by
-    rcases List.mem_append.mp hr with hr | hr
-    · exact hs r hr
-    · exact hxs r hr
-  unfold Env.seeds at h
-  simp only at h
-  obtain ⟨s1, h1, h⟩ := bind_ok.mp h
-  obtain ⟨s2, h2, h⟩ := bind_ok.mp h
-  obtain ⟨s3, h3, h⟩ := bind_ok.mp h
-  have hP1 : ∀ r ∈ s1, Prov r := by
-    refine forIn_inv (fun s : List Read => ∀ r ∈ s, Prov r) _ [] s1 (fun r hr => by cases hr)
-      (fun x hx s y hs hy => ?_) h1
-    obtain ⟨frs, -, hy⟩ := bind_ok.mp hy
-    obtain ⟨s', hs', hy⟩ := bind_ok.mp hy
-    simp only [pure, Except.pure, Except.ok.injEq] at hy
-    subst hy
-    refine forIn_inv (fun s : List Read => ∀ r ∈ s, Prov r) frs s s' hs
-      (fun q _ t z ht hz => ?_) hs'
-    obtain ⟨t', ht', hz⟩ := bind_ok.mp hz
-    simp only [pure, Except.pure, Except.ok.injEq] at hz
-    subst hz
-    refine forIn_inv (fun s : List Read => ∀ r ∈ s, Prov r) x.1.args t t' ht
-      (fun a ha u w hu hw => ?_) ht'
-    split at hw
-    · simp only [pure, Except.pure, Except.ok.injEq] at hw
-      subst hw
-      exact hu
-    · split at hw
-      · simp only [pure, Except.pure, Except.ok.injEq] at hw
-        subst hw
-        refine happ _ _ hu fun r hr => ?_
-        rw [List.mem_singleton] at hr
-        subst hr
-        exact .inl ⟨x.1, hzip hx, ha⟩
-      · obtain ⟨⟨⟩, hw, -⟩ := bind_ok.mp hw
-        cases hw
-  have hP2 : ∀ r ∈ s2, Prov r := by
-    refine forIn_inv (fun s : List Read => ∀ r ∈ s, Prov r) _ s1 s2 hP1
-      (fun x hx s y hs hy => ?_) h2
-    obtain ⟨frs, -, hy⟩ := bind_ok.mp hy
-    obtain ⟨s', hs', hy⟩ := bind_ok.mp hy
-    simp only [pure, Except.pure, Except.ok.injEq] at hy
-    subst hy
-    refine forIn_inv (fun s : List Read => ∀ r ∈ s, Prov r) frs s s' hs
-      (fun q _ t z ht hz => ?_) hs'
-    simp only [pure, Except.pure, Except.ok.injEq] at hz
-    subst hz
-    refine happ _ _ ht fun r hr => ?_
-    obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hr
-    exact .inr (.inl ⟨x.1, hzip hx, ha⟩)
-  have hP3 : ∀ r ∈ s3, Prov r := by
-    refine forIn_inv (fun s : List Read => ∀ r ∈ s, Prov r) _ s2 s3 hP2
-      (fun x hx s y hs hy => ?_) h3
-    split at hy
-    · rename_i href
-      obtain ⟨s', hs', hy⟩ := bind_ok.mp hy
-      simp only [pure, Except.pure, Except.ok.injEq] at hy
-      subst hy
-      refine forIn_inv (fun s : List Read => ∀ r ∈ s, Prov r) _ s s' hs
-        (fun q _ t z ht hz => ?_) hs'
-      split at hz
-      · simp only [pure, Except.pure, Except.ok.injEq] at hz
-        subst hz
-        refine happ _ _ ht fun r hr => ?_
-        rw [List.mem_singleton] at hr
-        subst hr
-        exact .inr (.inr (.inl ⟨x.2, x.1, List.mem_zipIdx_iff_getElem?.mp hx, href, rfl⟩))
-      · simp only [pure, Except.pure, Except.ok.injEq] at hz
-        subst hz
-        exact ht
-    · simp only [pure, Except.pure, Except.ok.injEq] at hy
-      subst hy
-      exact hs
-  split at h
-  · split at h
-    · rename_i hargs
-      simp only [↓reduceIte, pure, Except.pure, Except.ok.injEq] at h
-      subst h
-      simp only [List.mem_append, List.mem_map] at hr
-      rcases hr with (hr | ⟨a, ha, rfl⟩) | ⟨m, hm, rfl⟩
-      · exact hP3 r hr
-      · exact .inr (.inr (.inr (.inl ha)))
-      · exact .inr (.inr (.inr (.inr ⟨hargs, m, hm, rfl⟩)))
-    · simp only [Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at h
-      subst h
-      simp only [List.mem_append, List.mem_map] at hr
-      rcases hr with hr | ⟨a, ha, rfl⟩
-      · exact hP3 r hr
-      · exact .inr (.inr (.inr (.inl ha)))
-  · simp only [pure, Except.pure, Except.ok.injEq] at h
-    subst h
-    exact hP3 r hr
-
-/-- A read that a node's step makes is of one of its operands. A state also reads its start on its
-run's opening row, from its loop's parent scope, and a value one of its loop's paths passes. -/
-theorem stepReads_arg {env : Env} {k p : ℕ} {rs : List Read} (h : env.stepReads k p = .ok rs)
-    {r : Read} (hr : r ∈ rs) :
-    ∃ node, env.table.nodes[k]? = some node ∧
-      (r.arg ∈ node.args ∨ (node.op = .state ∧ ∃ l L si,
-        (env.scopes[k]?).getD none = some l ∧ env.table.loops[l]? = some L ∧
-        ∃ hsi : si < L.states.length, L.states[si].node = env.base.nodes + k ∧
-        ((∃ it, env.frames.at (some l) p = some it ∧ it.counter L = 0 ∧
-            r = ⟨parentOf env.table env.base l, it.parent.getD 0, it.row, L.states[si].start⟩) ∨
-          ∃ path ∈ L.paths, r.arg ∈ path.next))) := by
-  unfold Env.stepReads at h
-  simp only at h
-  cases hn : env.table.nodes[k]? with
-  | none =>
-    simp only [hn, pure, Except.pure, Except.ok.injEq] at h
-    subst h
-    cases hr
-  | some node =>
-    refine ⟨node, rfl, ?_⟩
-    simp only [hn] at h
-    cases hit : env.frames.at ((env.scopes[k]?).getD none) p with
-    | none =>
-      simp only [hit, pure, Except.pure, Except.ok.injEq] at h
-      subst h
-      cases hr
-    | some it =>
-      simp only [hit] at h
-      have hargs : ∀ xs : List Graph.Arg, (∀ a ∈ xs, a ∈ node.args) →
-          (pure (xs.map fun a =>
-            (⟨(env.scopes[k]?).getD none, p, it.row + env.row k, a⟩ : Read)) :
-            Except Refusal (List Read)) = .ok rs → r.arg ∈ node.args := by
-        intro xs hxs hx
-        simp only [pure, Except.pure, Except.ok.injEq] at hx
-        subst hx
-        obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hr
-        exact hxs a ha
-      cases hop : node.op
-      case prim name => exact .inl (hargs node.args (fun a ha => ha) (by simpa [hop] using h))
-      case select => exact .inl (hargs node.args (fun a ha => ha) (by simpa [hop] using h))
-      case gather => exact .inl (hargs node.args (fun a ha => ha) (by simpa [hop] using h))
-      case commit => exact .inl (hargs node.args (fun a ha => ha) (by simpa [hop] using h))
-      case stream =>
-        simp only [hop] at h
-        obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-        split at h
-        · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-          simp only [pure, Except.pure, Except.ok.injEq] at h
-          subst h
-          cases hr
-        · split at h
-          · rename_i a ha
-            simp only [pure, Except.pure, Except.ok.injEq] at h
-            subst h
-            rw [List.mem_singleton] at hr
-            subst hr
-            exact .inl (List.mem_of_getElem? ha)
-          · cases h
-      case state =>
-        refine .inr ⟨rfl, ?_⟩
-        simp only [hop] at h
-        cases hsc : (env.scopes[k]?).getD none with
-        | none =>
-          simp only [hsc] at h
-          cases h
-        | some l =>
-          simp only [hsc] at h
-          cases hL : env.table.loops[l]? with
-          | none =>
-            simp only [hL] at h
-            cases h
-          | some L =>
-            simp only [hL] at h
-            cases hfi : L.states.findIdx? (·.node == env.base.nodes + k) with
-            | none =>
-              simp only [hfi] at h
-              cases h
-            | some si =>
-              simp only [hfi] at h
-              obtain ⟨hsi, hsin, -⟩ := List.findIdx?_eq_some_iff_getElem.mp hfi
-              simp only [beq_iff_eq] at hsin
-              refine ⟨l, L, si, rfl, hL, hsi, hsin, ?_⟩
-              split at h
-              · rename_i hc
-                simp only [List.getElem?_eq_getElem hsi, pure, Except.pure,
-                  Except.ok.injEq] at h
-                subst h
-                rw [List.mem_singleton] at hr
-                subst hr
-                exact .inl ⟨it, by rw [← hsc]; exact hit, by simpa using hc, rfl⟩
-              · split at h
-                · rename_i prev hprev
-                  split at h
-                  · rename_i qq hqq
-                    split at h
-                    · rename_i a ha
-                      simp only [pure, Except.pure, Except.ok.injEq] at h
-                      subst h
-                      rw [List.mem_singleton] at hr
-                      subst hr
-                      cases hpq : L.paths[qq]? with
-                      | none =>
-                        rw [hpq] at ha
-                        cases ha
-                      | some path =>
-                        rw [hpq, Option.bind_some] at ha
-                        exact .inr ⟨path, List.mem_of_getElem? hpq, List.mem_of_getElem? ha⟩
-                    · cases h
-                  · cases h
-                · simp only [pure, Except.pure, Except.ok.injEq] at h
-                  subst h
-                  cases hr
-      case column c =>
-        simp only [hop] at h
-        split at h
-        · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-          simp only [pure, Except.pure, Except.ok.injEq] at h
-          subst h
-          cases hr
-        · cases h
-      all_goals
-        simp only [hop, pure, Except.pure, Except.ok.injEq, throw, throwThe,
-          MonadExceptOf.throw] at h
-        first
-          | (subst h
-             cases hr)
-          | cases h
-
-/-- Frame `p` of a loop is its iteration `p` as G's run counts them. -/
-theorem at_index {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
-    {b : Certificate.Body} {frames : Frames} (hi : iterations cx index table base b = .ok frames)
-    (hlen : b.loops.length = table.loops.length) {e p : ℕ} {it : Iteration}
-    (hit : frames.at (some e) p = some it) : it.index = p := by
-  obtain ⟨hits, -, hall⟩ := iterations_frames hi hlen
-  have he : e < table.loops.length := by
-    rw [← hits]
-    simp only [Frames.at] at hit
-    cases hfe : frames.its[e]? with
-    | none => rw [hfe] at hit; cases hit
-    | some _ => exact (Array.getElem?_eq_some_iff.mp hfe).1
-  obtain ⟨parents, is, es, -, -, hun, his, -⟩ := hall e he
-  have hat : frames.at (some e) p = is[p]? := by
-    simp only [Frames.at]
-    rw [Array.getElem?_eq_getElem (by omega), Option.bind_some,
-      ← getElem!_pos frames.its e (by omega), his, List.getElem?_toArray]
-  rw [hat] at hit
-  obtain ⟨hhead, -⟩ := unroll_next hun p it hit
-  simp only [Iteration.index, hhead, Option.map_some, Option.getD_some, Nat.zero_mul,
-    Nat.zero_add]
-
-/-- A loop at the table's top runs at most once. Each of its frames is an iteration of that run,
-at most its trip and with no parent frame, and the run's exit is the trip. -/
-theorem top_loop_frames {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
-    {b : Certificate.Body} {frames : Frames} (hi : iterations cx index table base b = .ok frames)
-    (hlen : b.loops.length = table.loops.length) {e : ℕ} {L : Graph.Loop}
-    (hL : table.loops[e]? = some L) (hpar : L.parent = none) {p : ℕ} {it : Iteration}
-    (hit : frames.at (some e) p = some it) :
-    p ≤ L.trip ∧ it.parent = none ∧ ((frames.exits[e]?).bind (·[0]?)).join = some L.trip := by
-  obtain ⟨hits, hexs, hall⟩ := iterations_frames hi hlen
-  obtain ⟨he, rfl⟩ := List.getElem?_eq_some_iff.mp hL
-  obtain ⟨parents, is, es, hnone, -, hun, his, hes⟩ := hall e he
-  rw [hnone hpar] at hun
-  have hat : frames.at (some e) p = is[p]? := by
-    simp only [Frames.at]
-    rw [Array.getElem?_eq_getElem (by omega), Option.bind_some,
-      ← getElem!_pos frames.its e (by omega), his, List.getElem?_toArray]
-  have hex : (frames.exits[e]?).bind (·[0]?) = es[0]? := by
-    rw [Array.getElem?_eq_getElem (by omega), Option.bind_some,
-      ← getElem!_pos frames.exits e (by omega), hes, List.getElem?_toArray]
-  rw [hat] at hit
-  rw [hex]
-  simp only [unrollList] at hun
-  cases hm : Graph.marks cx.graph Iteration.top.inside table.loops[e].rows with
-  | none =>
-    rw [hm] at hun
-    cases hun
-  | some m =>
-    cases m with
-    | false =>
-      simp only [hm, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hun
-      obtain ⟨rfl, -⟩ := hun
-      cases hit
-    | true =>
-      simp only [hm, Option.map_some, Option.some.injEq, Prod.mk.injEq, List.append_nil] at hun
-      obtain ⟨rfl, rfl⟩ := hun
-      have hp : p < (runFrames table.loops[e] (b.loops[e]'(hlen ▸ he)) 0 none
-          Iteration.top).length :=
-        (List.getElem?_eq_some_iff.mp hit).1
-      rw [runFrames_length] at hp
-      refine ⟨by omega, ?_, by simp⟩
-      simp only [runFrames, List.getElem?_map, List.getElem?_range hp, Option.map_some,
-        Option.some.injEq] at hit
-      rw [← hit]
-
 /-- A loop at table top whose run has an exit runs once: the exit is its trip, and the run's first
 iteration is a frame. -/
 theorem top_loop_exit {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
     {b : Certificate.Body} {frames : Frames} (hi : iterations cx index table base b = .ok frames)
     (hlen : b.loops.length = table.loops.length) {e : ℕ} {L : Graph.Loop}
     (hL : table.loops[e]? = some L) (hpar : L.parent = none) {exit : ℕ}
-    (hexit : ((frames.exits[e]?).bind (·[0]?)).join = some exit) :
+    (hexit : frames.exitAt e 0 = some exit) :
     exit = L.trip ∧ ∃ it, frames.at (some e) 0 = some it := by
   obtain ⟨hits, hexs, hall⟩ := iterations_frames hi hlen
   obtain ⟨he, rfl⟩ := List.getElem?_eq_some_iff.mp hL
@@ -562,6 +118,7 @@ theorem top_loop_exit {cx : Context} {index : ℕ} {table : Graph.Table} {base :
   have hex : (frames.exits[e]?).bind (·[0]?) = es[0]? := by
     rw [Array.getElem?_eq_getElem (by omega), Option.bind_some,
       ← getElem!_pos frames.exits e (by omega), hes, List.getElem?_toArray]
+  unfold Frames.exitAt at hexit
   rw [hex] at hexit
   rw [hat]
   simp only [unrollList] at hun
@@ -717,83 +274,530 @@ theorem readers_one {table : Graph.Table} {a : ℕ} (h1 : readers table a = 1) {
       simp only [List.getElem_map] at h2
       omega
 
-/-- Take an input at the top of a table function that answers by `:pair`, read only by the start of
-a state of a loop at the top. Where the input is live, it is live in frame 0 alone, and it is read
-there on the row of the loop's first iteration, where the state is live. -/
-theorem pair_input_read {env : Env} {lv : Liveness} (hlv : liveness env = .ok lv)
-    (hp : env.table.protocol = .pair)
-    (hiter : iterations env.cx env.index env.table env.base env.body = .ok env.frames)
-    (hlen : env.body.loops.length = env.table.loops.length)
-    {l : ℕ} {L : Graph.Loop} (hL : env.table.loops[l]? = some L) (hpar : L.parent = none)
-    {si : ℕ} (hsi : si < L.states.length) {ka : ℕ}
-    (hstart : L.states[si].start = .node (env.base.nodes + ka))
-    (h1 : readers env.table (env.base.nodes + ka) = 1)
-    (hka : ka < env.table.nodes.length) {slot : ℕ} (hop : env.table.nodes[ka].op = .input slot)
-    (hsc : (env.scopes[ka]?).getD none = none) {q : ℕ} (hlive : isLive lv.live ka q = true) :
-    q = 0 ∧ ∃ it, env.frames.at (some l) 0 = some it ∧ it.counter L = 0 ∧
-      (ka, 0, it.row) ∈ lv.reads.toList ∧
-      isLive lv.live (L.states[si].node - env.base.nodes) 0 = true := by
-  obtain ⟨hR1, hR2, hR3, hR4, hR5, hR6⟩ := readers_one h1 hL hsi hstart
-  obtain ⟨_, -, hruns, -, hreadsOf⟩ := liveness_closed hlv
-  have hq : q = 0 := by
-    have hr := hruns ka q hlive
-    unfold Env.runs at hr
-    rw [hsc] at hr
-    cases hat0 : env.frames.at none q with
+/-- Class sweep's invariant. Each class it marks is one a seed read, or a read
+of a class it marked, reaches, and each entry of its work list is marked. -/
+def ClassSourced (env : Env) (seeds : List LiveRead) (s : Sweep) : Prop :=
+  (∀ k c, isLive s.live k c = true → ∃ r, (r ∈ seeds ∨ ∃ k' c' rs,
+      isLive s.live k' c' = true ∧ env.classReads k' c' = .ok rs ∧ r ∈ rs) ∧
+    ∃ cs, env.liveTargets r = .ok (k, cs) ∧ c ∈ cs) ∧
+  ∀ x ∈ s.work, isLive s.live x.1 x.2 = true
+
+/-- Read the sweep follows leaves it as it was where it followed the read's node and
+box before, and otherwise marks the node in each class `liveTargets` gives. -/
+theorem reach_marks {env : Env} {s s' : Sweep} {r : LiveRead} (h : s.reach env r = .ok s') :
+    s' = s ∨ ∃ k cs, env.liveTargets r = .ok (k, cs) ∧
+      s'.live = (cs.foldl (fun s c => s.mark k c) s).live ∧
+      s'.work = (cs.foldl (fun s c => s.mark k c) s).work := by
+  unfold Sweep.reach at h
+  obtain ⟨⟨k, box⟩, hkey, h⟩ := bind_ok.mp h
+  simp only at h
+  split at h
+  · simp only [pure, Except.pure, Except.ok.injEq] at h
+    exact .inl h.symm
+  · obtain ⟨cs, hcs, h⟩ := bind_ok.mp h
+    simp only [pure, Except.pure, Except.ok.injEq] at h
+    subst h
+    refine .inr ⟨k, cs, ?_, rfl, rfl⟩
+    rw [liveTargets_keys, hkey]
+    simp only [bind, Except.bind, hcs, pure, Except.pure]
+
+/-- Marking node `k` in classes `cs` keeps every mark. -/
+theorem marks_mono {k : ℕ} : ∀ {cs : List ℕ} {s : Sweep} {k' c' : ℕ},
+    isLive s.live k' c' = true → isLive (cs.foldl (fun s c => s.mark k c) s).live k' c' = true
+  | [], _, _, _, h => h
+  | _ :: _, _, _, _, h => by
+    rw [List.foldl_cons]
+    exact marks_mono (mark_mono h)
+
+/-- Marking node `k` in classes `cs` adds marks for `k` in `cs` alone. -/
+theorem marks_new {k : ℕ} : ∀ {cs : List ℕ} {s : Sweep} {k' c' : ℕ},
+    isLive (cs.foldl (fun s c => s.mark k c) s).live k' c' = true →
+      isLive s.live k' c' = true ∨ (k' = k ∧ c' ∈ cs)
+  | [], _, _, _, h => .inl h
+  | _ :: _, _, _, _, h => by
+    rw [List.foldl_cons] at h
+    rcases marks_new h with h | ⟨rfl, hc⟩
+    · rcases mark_new h with h | ⟨rfl, rfl⟩
+      · exact .inl h
+      · exact .inr ⟨rfl, List.mem_cons_self⟩
+    · exact .inr ⟨rfl, List.mem_cons_of_mem _ hc⟩
+
+/-- Each entry of the work list after marking was there before or is marked. -/
+theorem marks_work {k : ℕ} : ∀ {cs : List ℕ} {s : Sweep},
+    ∀ x ∈ (cs.foldl (fun s c => s.mark k c) s).work, x ∈ s.work ∨
+      isLive (cs.foldl (fun s c => s.mark k c) s).live x.1 x.2 = true
+  | [], _, _, hx => .inl hx
+  | _ :: _, _, x, hx => by
+    rw [List.foldl_cons] at hx ⊢
+    rcases marks_work x hx with hx | hl
+    · rcases mark_work x hx with hx | ⟨rfl, hl⟩
+      · exact .inl hx
+      · exact .inr (marks_mono hl)
+    · exact .inr hl
+
+/-- Reaching from a seed read, or from a read of
+a marked class, keeps the class sweep's invariant. -/
+theorem classSourced_reach {env : Env} {seeds : List LiveRead} {s s' : Sweep} {r : LiveRead}
+    (hs : ClassSourced env seeds s)
+    (hr : r ∈ seeds ∨ ∃ k' c' rs, isLive s.live k' c' = true ∧ env.classReads k' c' = .ok rs ∧
+      r ∈ rs)
+    (h : s.reach env r = .ok s') : ClassSourced env seeds s' := by
+  rcases reach_marks h with rfl | ⟨k, cs, ht, hlive, hwork⟩
+  · exact hs
+  refine ⟨fun k1 c1 hl => ?_, fun x hx => ?_⟩
+  · rw [hlive] at hl
+    rcases marks_new hl with hl | ⟨rfl, hc⟩
+    · obtain ⟨r', hr', cs', ht', hc'⟩ := hs.1 k1 c1 hl
+      refine ⟨r', ?_, cs', ht', hc'⟩
+      rcases hr' with hr' | ⟨k', c', rs, hl', hrs, hr'⟩
+      · exact .inl hr'
+      · exact .inr ⟨k', c', rs, by rw [hlive]; exact marks_mono hl', hrs, hr'⟩
+    · refine ⟨r, ?_, cs, ht, hc⟩
+      rcases hr with hr | ⟨k', c', rs, hl', hrs, hr⟩
+      · exact .inl hr
+      · exact .inr ⟨k', c', rs, by rw [hlive]; exact marks_mono hl', hrs, hr⟩
+  · rw [hwork] at hx
+    rw [hlive]
+    rcases marks_work x hx with hx | hl
+    · exact marks_mono (hs.2 x hx)
+    · exact hl
+
+/-- Every class `classLiveness` finds node `k` live in is one
+a seed read, or a read of a class it finds live, reaches. -/
+theorem classLiveness_sourced {env : Env} {cl : ClassLiveness} (h : classLiveness env = .ok cl)
+    {k c : ℕ} (hl : isLive cl.live k c = true) :
+    ∃ seeds, env.seedReads = .ok seeds ∧ ∃ r, (r ∈ seeds ∨ ∃ k' c' rs,
+      isLive cl.live k' c' = true ∧ env.classReads k' c' = .ok rs ∧ r ∈ rs) ∧
+      ∃ cs, env.liveTargets r = .ok (k, cs) ∧ c ∈ cs := by
+  unfold classLiveness at h
+  simp only at h
+  obtain ⟨seeds, hseeds, h⟩ := bind_ok.mp h
+  obtain ⟨s1, h1, h⟩ := bind_ok.mp h
+  obtain ⟨s2, h2, h⟩ := bind_ok.mp h
+  have hinit : ∀ counts, ClassSourced env seeds ⟨LiveBits.of counts, [], ∅⟩ := by
+    intro counts
+    refine ⟨fun k1 c1 hl1 => ?_, fun x hx => by cases hx⟩
+    rw [isLive_of] at hl1
+    cases hl1
+  have hs1 : ClassSourced env seeds s1 :=
+    forIn_inv (ClassSourced env seeds) seeds _ s1 (hinit _) (fun r hr s x hs hx => by
+      obtain ⟨s', hs', hx⟩ := bind_ok.mp hx
+      simp only [pure, Except.pure, Except.ok.injEq] at hx
+      subst hx
+      exact classSourced_reach hs (.inl hr) hs') h1
+  have hs2 : ClassSourced env seeds s2 := by
+    rw [Std.Legacy.Range.forIn_eq_forIn_range'] at h2
+    refine forIn_inv (ClassSourced env seeds) _ s1 s2 hs1 (fun _ _ s x hs hx => ?_) h2
+    split at hx
+    · simp only [pure, Except.pure, Except.ok.injEq] at hx
+      subst hx
+      exact hs
+    · rename_i kk cc rest hwork
+      obtain ⟨rs, hrs, hx⟩ := bind_ok.mp hx
+      obtain ⟨s', hs', hx⟩ := bind_ok.mp hx
+      simp only [pure, Except.pure, Except.ok.injEq] at hx
+      subst hx
+      have hlive : isLive s.live kk cc = true := hs.2 (kk, cc) (by rw [hwork]; simp)
+      have hpop : ClassSourced env seeds { s with work := rest } ∧ isLive s.live kk cc = true :=
+        ⟨⟨hs.1, fun y hy => hs.2 y (by rw [hwork]; exact List.mem_cons_of_mem _ hy)⟩, hlive⟩
+      refine (forIn_inv (fun t : Sweep => ClassSourced env seeds t ∧ isLive t.live kk cc = true)
+        rs _ s' hpop (fun r hr t y ht hy => ?_) hs').1
+      obtain ⟨t', ht', hy⟩ := bind_ok.mp hy
+      simp only [pure, Except.pure, Except.ok.injEq] at hy
+      subst hy
+      refine ⟨classSourced_reach ht.1 (.inr ⟨kk, cc, rs, ht.2, hrs, hr⟩) ht', ?_⟩
+      rcases reach_marks ht' with rfl | ⟨k2, cs2, -, hl2, -⟩
+      · exact ht.2
+      · show isLive t'.live kk cc = true
+        rw [hl2]
+        exact marks_mono ht.2
+  have hlv : cl.live = s2.live := by
+    obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+    obtain ⟨followed, -, h⟩ := bind_ok.mp h
+    obtain ⟨reads1, -, h⟩ := bind_ok.mp h
+    split at h <;> split at h <;> first
+      | (simp only [pure, Except.pure, Except.ok.injEq] at h
+         subst h
+         rfl)
+      | (obtain ⟨reads2, -, h⟩ := bind_ok.mp h
+         simp only [pure, Except.pure, Except.ok.injEq] at h
+         subst h
+         rfl)
+  rw [hlv] at hl
+  obtain ⟨r, hr, cs, ht, hc⟩ := hs2.1 k c hl
+  refine ⟨seeds, hseeds, r, ?_, cs, ht, hc⟩
+  rcases hr with hr | ⟨k', c', rs, hl', hrs, hr⟩
+  · exact .inl hr
+  · exact .inr ⟨k', c', rs, by rw [hlv]; exact hl', hrs, hr⟩
+
+/-- Read `LiveRead.of` makes is of the node its operand names. -/
+theorem LiveRead.of_some {s : Option ℕ} {B : List Progression} {o : ℕ} {a : Graph.Arg}
+    {r : LiveRead} (h : LiveRead.of s B o a = some r) : a = .node r.node := by
+  cases a with
+  | node m =>
+    cases h
+    rfl
+  | const v => cases h
+
+/-- Node a class seed read names is an operand of an effect or a call, a node the checker
+refuses, a result, or an input of a table function that answers by `args`. -/
+theorem seedReads_node {env : Env} {seeds : List LiveRead} (h : env.seedReads = .ok seeds)
+    {r : LiveRead} (hr : r ∈ seeds) :
+    (∃ e ∈ env.table.effects, Graph.Arg.node r.node ∈ e.args) ∨
+      (∃ c ∈ env.table.calls, Graph.Arg.node r.node ∈ c.args) ∨
+      (∃ k node, env.table.nodes[k]? = some node ∧ refuses node = true ∧
+        r.node = env.base.nodes + k) ∨
+      Graph.Arg.node r.node ∈ env.table.results ∨
+      (env.table.protocol = .args ∧ r.node ∈ inputsBySlot env.table env.base.nodes) := by
+  have hzip : ∀ {α : Type} {l : List α} {x : α × ℕ}, x ∈ l.zipIdx → x.1 ∈ l := fun hx =>
+    List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.mp hx)
+  unfold Env.seedReads at h
+  simp only at h
+  obtain ⟨effs, heffs, h⟩ := bind_ok.mp h
+  obtain ⟨calls, hcalls, h⟩ := bind_ok.mp h
+  simp only [pure, Except.pure, Except.ok.injEq] at h
+  subst h
+  rcases List.mem_append.mp hr with hr | hr
+  · rcases List.mem_append.mp hr with hr | hr
+    · rcases List.mem_append.mp hr with hr | hr
+      · obtain ⟨⟨e, i⟩, hx, zs, hz, hrz⟩ := flatMapM_mem heffs r hr
+        simp only at hz
+        obtain ⟨Ds, -, hz⟩ := bind_ok.mp hz
+        obtain ⟨D, -, ws, hws, hrw⟩ := flatMapM_mem hz r hrz
+        obtain ⟨a, ha, hfa⟩ := filterMapM_mem _ hws r hrw
+        refine .inl ⟨e, hzip hx, ?_⟩
+        cases a with
+        | const v => simp [pure, Except.pure] at hfa
+        | node m =>
+          simp only at hfa
+          split at hfa
+          · simp only [pure, Except.pure, Except.ok.injEq, Option.some.injEq] at hfa
+            subst hfa
+            exact ha
+          · cases hfa
+      · obtain ⟨⟨c, i⟩, hx, zs, hz, hrz⟩ := flatMapM_mem hcalls r hr
+        simp only at hz
+        obtain ⟨Ds, -, hz⟩ := bind_ok.mp hz
+        simp only [pure, Except.pure, Except.ok.injEq] at hz
+        subst hz
+        obtain ⟨D, -, hrD⟩ := List.mem_flatMap.mp hrz
+        obtain ⟨a, ha, hof⟩ := List.mem_filterMap.mp hrD
+        obtain rfl := LiveRead.of_some hof
+        exact .inr (.inl ⟨c, hzip hx, ha⟩)
+    · obtain ⟨⟨node, k⟩, hx, hrk⟩ := List.mem_flatMap.mp hr
+      have hk : env.table.nodes[k]? = some node := List.mem_zipIdx_iff_getElem?.mp hx
+      simp only at hrk
+      split at hrk
+      · rename_i href
+        obtain ⟨D, -, rfl⟩ := List.mem_map.mp hrk
+        exact .inr (.inr (.inl ⟨k, node, hk, href, rfl⟩))
+      · cases hrk
+  · split at hr
+    · rcases List.mem_append.mp hr with hr | hr
+      · obtain ⟨a, ha, hof⟩ := List.mem_filterMap.mp hr
+        obtain rfl := LiveRead.of_some hof
+        exact .inr (.inr (.inr (.inl ha)))
+      · split at hr
+        · rename_i hpr
+          obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hr
+          refine .inr (.inr (.inr (.inr ⟨?_, hm⟩)))
+          revert hpr
+          cases env.table.protocol <;> simp
+        · cases hr
+    · cases hr
+
+/-- Every read node `k` makes on class `c` names one of its operands,
+or, where `k` is a state, its start on a class whose last counter holds
+its run's opening pass, or a value one of its loop's paths passes. -/
+theorem classReads_node {env : Env} (hix : env.classIndex = env.lcs.map ClassIndex.of) {k c : ℕ}
+    {rs : List LiveRead} (h : env.classReads k c = .ok rs) {r : LiveRead} (hr : r ∈ rs) :
+    ∃ node, env.table.nodes[k]? = some node ∧
+      (Graph.Arg.node r.node ∈ node.args ∨ (node.op = .state ∧ ∃ l L si,
+        (env.scopes[k]?).getD none = some l ∧ env.table.loops[l]? = some L ∧
+        L.states.findIdx? (·.node == env.base.nodes + k) = some si ∧
+        ∃ hsi : si < L.states.length, L.states[si].node = env.base.nodes + k ∧
+        ((∃ D Q, (frameBoxes env.lcs (some l))[c]? = some D ∧ D.getLast? = some Q ∧
+            Q.contains 0 = true ∧ L.states[si].start = .node r.node) ∨
+          ∃ path ∈ L.paths, Graph.Arg.node r.node ∈ path.next))) := by
+  unfold Env.classReads at h
+  simp only [classBox_eq hix, Env.nodes_getElem?] at h
+  cases hn : env.table.nodes[k]? with
+  | none =>
+    simp only [hn, pure, Except.pure, Except.ok.injEq] at h
+    subst h
+    cases hr
+  | some node =>
+    refine ⟨node, rfl, ?_⟩
+    simp only [hn] at h
+    cases hD : (frameBoxes env.lcs ((env.scopes[k]?).getD none))[c]? with
     | none =>
-      rw [hat0] at hr
+      simp only [hD, pure, Except.pure, Except.ok.injEq] at h
+      subst h
       cases hr
-    | some it => exact (at_top hat0).1
-  subst hq
+    | some D =>
+      simp only [hD] at h
+      have hargs : (pure (node.args.filterMap
+          (LiveRead.of ((env.scopes[k]?).getD none) D (env.row k))) :
+          Except Refusal (List LiveRead)) = .ok rs → Graph.Arg.node r.node ∈ node.args := by
+        intro hx
+        simp only [pure, Except.pure, Except.ok.injEq] at hx
+        subst hx
+        obtain ⟨a, ha, hof⟩ := List.mem_filterMap.mp hr
+        obtain rfl := LiveRead.of_some hof
+        exact ha
+      cases hop : node.op
+      case prim name => exact .inl (hargs (by simpa [hop] using h))
+      case select => exact .inl (hargs (by simpa [hop] using h))
+      case gather => exact .inl (hargs (by simpa [hop] using h))
+      case commit => exact .inl (hargs (by simpa [hop] using h))
+      case stream =>
+        simp only [hop] at h
+        obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+        split at h
+        · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+          simp only [pure, Except.pure, Except.ok.injEq] at h
+          subst h
+          cases hr
+        · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+          simp only [pure, Except.pure, Except.ok.injEq] at h
+          subst h
+          obtain ⟨y, -, hy⟩ := List.mem_filterMap.mp hr
+          obtain ⟨a, ha, hof⟩ := Option.bind_eq_some_iff.mp hy
+          obtain rfl := LiveRead.of_some hof
+          obtain ⟨hk, hnode⟩ := List.getElem?_eq_some_iff.mp hn
+          rw [env.args_at hk, hnode, List.getElem?_toArray] at ha
+          exact .inl (List.mem_of_getElem? ha)
+      case state =>
+        refine .inr ⟨rfl, ?_⟩
+        simp only [hop] at h
+        cases hsc : (env.scopes[k]?).getD none with
+        | none =>
+          simp only [hsc] at h
+          cases h
+        | some l =>
+          simp only [hsc] at h hD
+          cases hL : env.table.loops[l]? with
+          | none =>
+            simp only [hL] at h
+            cases h
+          | some L =>
+            simp only [hL] at h
+            cases hfi : L.states.findIdx? (·.node == env.base.nodes + k) with
+            | none =>
+              simp only [hfi] at h
+              cases h
+            | some si =>
+              simp only [hfi] at h
+              obtain ⟨hsi, hsin, -⟩ := List.findIdx?_eq_some_iff_getElem.mp hfi
+              simp only [beq_iff_eq] at hsin
+              refine ⟨l, L, si, rfl, hL, hfi, hsi, hsin, ?_⟩
+              cases hQ : D.getLast? with
+              | none =>
+                simp only [hQ, pure, Except.pure, Except.ok.injEq] at h
+                subst h
+                cases hr
+              | some Q =>
+                simp only [hQ, List.getElem?_eq_getElem hsi] at h
+                split at h
+                · obtain ⟨paths, hpaths, h⟩ := bind_ok.mp h
+                  simp only [pure, Except.pure, Except.ok.injEq] at h
+                  subst h
+                  rcases List.mem_append.mp hr with hr | hr
+                  · cases hc0 : Q.contains 0 <;>
+                      simp only [hc0, Option.mem_toList, List.not_mem_nil] at hr
+                    exact .inl ⟨D, Q, hD, hQ, hc0, LiveRead.of_some hr⟩
+                  · obtain ⟨⟨C, cC⟩, -, hC⟩ := filterMapM_mem _ hpaths r hr
+                    simp only at hC
+                    split at hC
+                    · split at hC
+                      · rename_i q hq
+                        split at hC
+                        · rename_i a ha
+                          simp only [pure, Except.pure, Except.ok.injEq] at hC
+                          obtain rfl := LiveRead.of_some hC
+                          cases hpq : L.paths[q]? with
+                          | none =>
+                            rw [hpq] at ha
+                            cases ha
+                          | some path =>
+                            rw [hpq, Option.bind_some] at ha
+                            exact .inr ⟨path, List.mem_of_getElem? hpq, List.mem_of_getElem? ha⟩
+                        · cases hC
+                      · cases hC
+                    · simp [pure, Except.pure] at hC
+                · simp only [pure, Except.pure, Except.ok.injEq] at h
+                  subst h
+                  cases hc0 : Q.contains 0 <;>
+                    simp only [hc0, Option.mem_toList, List.not_mem_nil] at hr
+                  exact .inl ⟨D, Q, hD, hQ, hc0, LiveRead.of_some hr⟩
+      case column col =>
+        simp only [hop] at h
+        split at h
+        · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+          simp only [pure, Except.pure, Except.ok.injEq] at h
+          subst h
+          cases hr
+        · cases h
+      all_goals
+        simp only [hop, pure, Except.pure, Except.ok.injEq, throw, throwThe,
+          MonadExceptOf.throw] at h
+        first
+          | (subst h
+             cases hr)
+          | cases h
+
+/-- Node `liveTargets` names is the one the read names, counted from the table's first. -/
+theorem liveTargets_node {env : Env} {r : LiveRead} {k : ℕ} {cs : List ℕ}
+    (h : env.liveTargets r = .ok (k, cs)) :
+    r.node = env.base.nodes + k ∧ k < env.table.nodes.length := by
+  unfold Env.liveTargets at h
+  obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
+  rw [require_ok] at h1
+  simp only [inRange, Bool.and_eq_true, decide_eq_true_eq] at h1
+  simp only at h
+  split at h
+  · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+    obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, -⟩ := h
+    exact ⟨by omega, by omega⟩
+  · cases h
+
+/-- Input at the top of a table function that answers by `:pair`, read only by the start
+of a state of a loop at the top, is live by classes in frame 0 alone where it is live at
+all, and read there on the row of the loop's first iteration, where the state is live. -/
+theorem classLiveness_pair_input {cx : Context} {index : ℕ} {table : Graph.Table}
+    {b : Certificate.Body} {fixed : List FixedRead} {lcs : Array LoopClasses}
+    (hcx : cx = Context.of cx.graph)
+    (hp : passClasses cx index table (base cx.graph index) b fixed cutBound = .ok lcs)
+    (hlen : b.loops.length = table.loops.length)
+    (hord : ordered index table (base cx.graph index) = .ok ())
+    (hblock : ∀ L ∈ b.loops, 0 < L.block) {env : Env}
+    (henv : env = Env.of cx index table (base cx.graph index) b lcs)
+    {cl : ClassLiveness} (hcl : classLiveness env = .ok cl)
+    (hpr : env.table.protocol = .pair) {l : ℕ} {L : Graph.Loop}
+    (hL : env.table.loops[l]? = some L) (hpar : L.parent = none) {si : ℕ}
+    (hsi : si < L.states.length) {ka : ℕ}
+    (hstart : L.states[si].start = .node (env.base.nodes + ka))
+    (h1 : readers env.table (env.base.nodes + ka) = 1) (hka : ka < env.table.nodes.length)
+    {slot : ℕ} (hop : env.table.nodes[ka].op = .input slot)
+    (hsc : (env.scopes[ka]?).getD none = none) {q : ℕ} (hlive : cl.Live env ka q) :
+    q = 0 ∧ ∃ it, env.frames.at (some l) 0 = some it ∧ it.counter L = 0 ∧
+      cl.Reads env ka 0 it.row ∧ cl.Live env (L.states[si].node - env.base.nodes) 0 := by
+  obtain ⟨-, -, -, -, hreadsOf⟩ := classLiveness_closed hcx hp hlen hord hblock henv hcl
+  subst henv
+  set env := Env.of cx index table (base cx.graph index) b lcs with henv
+  have etab : env.table = table := rfl
+  have elcs : env.lcs = lcs := rfl
+  have hop' : env.table.nodes[ka].op = .input slot := hop
+  obtain ⟨hR1, hR2, hR3, hR4, hR5, hR6⟩ := readers_one h1 hL hsi hstart
+  have htop : ∀ {q : ℕ}, cl.Live env ka q → q = 0 ∧ isLive cl.live ka 0 = true := by
+    intro q hq
+    obtain ⟨c, D, y, hD, hy, -, hkc⟩ := hq
+    rw [hsc] at hD hy
+    have hq1 : q < 1 := by
+      have := (List.getElem?_eq_some_iff.mp hy).1
+      simpa [passList] using this
+    have hc1 : c < 1 := by
+      have := (List.getElem?_eq_some_iff.mp hD).1
+      simpa [frameBoxes] using this
+    obtain rfl : q = 0 := by omega
+    obtain rfl : c = 0 := by omega
+    exact ⟨rfl, hkc⟩
+  obtain ⟨rfl, hka0⟩ := htop hlive
   refine ⟨rfl, ?_⟩
-  obtain ⟨seeds, hseeds, hcase⟩ := liveness_sourced hlv hlive
-  have harg : ∀ r : Read, env.target r = .ok (some (ka, 0)) →
-      r.arg = .node (env.base.nodes + ka) := by
-    intro r ht
-    obtain ⟨m, hm, hkm, hle, -⟩ := target_spec ht
-    rw [hm]
-    congr 1
-    omega
-  rcases hcase with ⟨r, hr, ht⟩ | ⟨k', p', rs, hl', hrs, r, hr, ht⟩
+  obtain ⟨cseeds, hcseeds, r, hr, cs, ht, -⟩ := classLiveness_sourced hcl hka0
+  have hra : r.node = env.base.nodes + ka := (liveTargets_node ht).1
+  rcases hr with hr | ⟨k', c', rs, hl', hrs, hr⟩
   · exfalso
-    have hra := harg r ht
-    rcases seeds_arg hseeds hr with ⟨e, he, hea⟩ | ⟨c, hc, hca⟩ | ⟨k, node, hnode, href, hrk⟩ |
-      hres | ⟨hargs, -⟩
+    rcases seedReads_node hcseeds hr with ⟨e, he, hea⟩ | ⟨c, hc, hca⟩ |
+      ⟨k, node, hnode, href, hrk⟩ | hres | ⟨hargs, -⟩
     · exact hR2 e he (hra ▸ hea)
     · exact hR3 c hc (hra ▸ hca)
-    · rw [hra, Graph.Arg.node.injEq] at hrk
+    · rw [hra] at hrk
       have hkk : k = ka := by omega
       subst hkk
       rw [List.getElem?_eq_getElem hka, Option.some.injEq] at hnode
       subst hnode
-      simp [refuses, hop] at href
+      simp [refuses, hop'] at href
     · exact hR4 (hra ▸ hres)
-    · rw [hp] at hargs
+    · rw [hpr] at hargs
       cases hargs
-  · obtain ⟨node, hnode, hcases⟩ := stepReads_arg hrs hr
-    have hra := harg r ht
-    rcases hcases with hin | ⟨-, l', L', si', -, hL', hsi', hnk',
-      (⟨it, hit, hc, rfl⟩ | ⟨path, hpath, hpn⟩)⟩
+  · obtain ⟨node, hnode, hcases⟩ := classReads_node rfl hrs hr
+    rcases hcases with hin | ⟨hst, l', L', si', hsc', hL', hfi, hsi', hnk',
+      (⟨D', Q, hD', hQ, hQ0, hsta⟩ | ⟨path, hpath, hpn⟩)⟩
     · exact absurd (hra ▸ hin) (hR1 node (List.mem_of_getElem? hnode))
-    · simp only at hra
-      obtain ⟨rfl, rfl⟩ := hR6 l' L' si' hL' hsi' hra
+    · rw [hra] at hsta
+      obtain ⟨hll, hss⟩ := hR6 l' L' si' hL' hsi' hsta
+      subst l' si'
       rw [hL, Option.some.injEq] at hL'
-      subst hL'
-      obtain ⟨hp', -, -⟩ := top_loop_frames hiter hlen hL hpar hit
-      have hidx := at_index hiter hlen hit
-      have hp0 : p' = 0 := by
-        unfold Iteration.counter at hc
-        rw [hidx, Nat.mod_eq_of_lt (by omega)] at hc
-        exact hc
-      subst hp0
-      refine ⟨it, hit, hc, ?_, by rw [hnk', Nat.add_sub_cancel_left]; exact hl'⟩
-      obtain ⟨rs', hrs', hall⟩ := hreadsOf k' 0 hl'
-      rw [hrs, Except.ok.injEq] at hrs'
-      subst hrs'
-      obtain ⟨t, ht2, hrec⟩ := hall _ hr
-      rw [ht, Except.ok.injEq] at ht2
-      subst ht2
-      exact (hrec ka 0 rfl).2
+      subst L'
+      have hk' : L.states[si].node - env.base.nodes = k' := by omega
+      rw [hk']
+      have hsize : lcs.size = table.loops.length := (passClasses_at hp hlen).1
+      have hlt : l < table.loops.length := (List.getElem?_eq_some_iff.mp hL).1
+      have hl : l < lcs.size := by omega
+      have hLl : table.loops[l] = L := (List.getElem?_eq_some_iff.mp hL).2
+      obtain ⟨-, -, -, -, hpar', -, htopd, -⟩ := loop_at hp hlen hlt hl
+      have hnone : lcs[l].parent = none := by
+        rw [hpar', hLl, hpar]
+        rfl
+      have hdims : lcs[l].dims = [lcs[l].trip + 1] := (htopd hnone).1
+      obtain ⟨C, hC, hm, hCD⟩ := frameBoxes_mem hl D' (List.mem_of_getElem? hD')
+      have hfirst := first_mem (classes_cut hp hlen hl C hC)
+      have hlen1 : D'.length = 1 := by
+        have h1 := pass_length hp hlen hl ⟨C, hC, hm, hfirst⟩
+        rw [hdims, length_of_points hfirst] at h1
+        rw [← hCD]
+        simpa using h1
+      obtain ⟨Q', rfl⟩ := List.length_eq_one_iff.mp hlen1
+      simp only [List.getLast?_singleton, Option.some.injEq] at hQ
+      subst hQ
+      have h0 : [0] ∈ points [Q'] :=
+        mem_points_cons.mpr ⟨0, contains_iff_mem.mp hQ0, [], by simp [points], rfl⟩
+      obtain ⟨hmemL, hsorted, -⟩ := passList_spec hp hlen l hl
+      have hin0 : [0] ∈ passList lcs table.loops.length (some l) :=
+        (hmemL [0]).mpr ⟨C, hC, hm, by rw [hCD]; exact h0⟩
+      obtain ⟨i, hi, higet⟩ := List.getElem_of_mem hin0
+      have hi0 : i = 0 := by
+        by_contra hne
+        have hrel := List.pairwise_iff_getElem.mp hsorted 0 i (by omega) hi (by omega)
+        rw [higet] at hrel
+        have hp0 := pass_length hp hlen hl ((hmemL _).mp
+          (List.getElem_mem (show 0 < (passList lcs table.loops.length (some l)).length by omega)))
+        rw [hdims] at hp0
+        obtain ⟨j, hj⟩ := List.length_eq_one_iff.mp (by simpa using hp0)
+        rw [hj] at hrel
+        simp [lexLt] at hrel
+      subst hi0
+      have hget0 : (passList lcs table.loops.length (some l))[0]? = some [0] := by
+        rw [List.getElem?_eq_getElem hi, higet]
+      have hlive0 : cl.Live env k' 0 := by
+        unfold Heka.Check.ClassLiveness.Live
+        exact ⟨c', [Q'], [0], by rw [hsc']; exact hD', by rw [hsc']; exact hget0, h0, hl'⟩
+      have hat : env.frames.at (some l) 0 =
+          some (passFrame lcs table.loops.length (some l) [0]) := by
+        rw [at_eq (env := env), elcs, etab, hget0]
+        rfl
+      have hctr : (passFrame lcs table.loops.length (some l) [0]).counter L = 0 := by
+        have := pass_counter hp hlen hl hlt (List.mem_of_getElem? hD') h0
+        rw [hLl] at this
+        simpa using this
+      refine ⟨_, hat, hctr, ?_, hlive0⟩
+      obtain ⟨hk'', hnk⟩ := List.getElem?_eq_some_iff.mp hnode
+      have hsteps := stepReads_start hk'' (by rw [hnk]; exact hst) hsc' hL hsi' hfi hat hctr
+      obtain ⟨rs0, hrs0, hall⟩ := hreadsOf k' 0 hlive0
+      rw [hsteps, Except.ok.injEq] at hrs0
+      subst hrs0
+      obtain ⟨t, ht0, hrec⟩ := hall _ List.mem_cons_self
+      obtain ⟨k0, p0, rfl⟩ := target_some (h := ht0) hstart
+      obtain ⟨m, hm', hk0, -⟩ := target_spec ht0
+      simp only at hm'
+      rw [hstart, Graph.Arg.node.injEq] at hm'
+      obtain rfl : k0 = ka := by omega
+      obtain ⟨hl0, hrd⟩ := hrec _ p0 rfl
+      obtain ⟨rfl, -⟩ := htop hl0
+      exact hrd
     · exact absurd (hra ▸ hpn) (hR5 L' (List.mem_of_getElem? hL') path hpath)
 
 end Heka.Sound

@@ -654,7 +654,7 @@ theorem placed_hold {env : Env} {t : Table} {o : Certificate.Offsets} {P : ℕ �
   obtain ⟨_, hloop, hzeros⟩ := bind_ok.mp hfh
   have hbody := forIn_each (by yields) hloop p hp
   simp only [bind, Except.bind, pure, Except.pure, require, throw, throwThe,
-    MonadExceptOf.throw, hnode, sourceIn_expanded] at hbody
+    MonadExceptOf.throw, Env.nodes_getElem?, hnode, sourceIn_expanded] at hbody
   split at hbody
   · cases hbody
   rename_i hcolumn
