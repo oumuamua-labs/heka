@@ -37,6 +37,12 @@ choice, and for any G it takes the values its hints choose. Both are proved, as
 where `Heka.verdict` accepts them, they decode to a G, Π and C it holds of. `heka-check` exits 0 on
 that verdict alone.
 
+The checker reads the passes of each loop a class at a time, a class holding the passes on which
+everything a check reads takes one value. It cuts each loop's passes, each seat's blocks and each
+box of G's emits into at most as many pieces as a bound it takes, and refuses an instance whose cut
+may need more. Both forms hold for every bound. A bound too low for a correct program refuses it,
+and no bound lets a wrong one through. `heka-check` sets the bound to the bytes of its three files.
+
 ## The pieces
 
 - G, the staged graph. `statement/Statement/Graph/Run.lean` defines its run: the values, loops,
@@ -81,11 +87,16 @@ that verdict alone.
 
 `hkc build` runs `heka-check` on every instance before it writes the instance's id, and skips one
 whose `heka.lock` entry this machine's checker accepted before, recorded under
-`~/.cache/hkc/accepted`. `hkc build --check` reruns the checker on every entry. hkc runs only the
-build `hkc/checker.txt` pins by SHA-256, downloaded from the release bucket or taken from the file
-`HEKA_CHECK` names, and keeps it in `~/.cache/hkc`, where it runs it. `heka.lock` records per id the
-hashes of G, of C, of the statement fingerprints and of the pin file, and `checker.txt` pins the
-hekate model its builds were made from.
+`~/.cache/hkc/accepted`. `hkc build --check` reruns the checker on every entry. By default hkc runs
+only the build `hkc/checker.txt` pins by SHA-256, downloaded from the release bucket or taken from
+the file `HEKA_CHECK` names, and keeps it in `~/.cache/hkc`, where it runs it. `heka.lock` records
+per id the hashes of G, of C, of the statement fingerprints and of the pin file, and `checker.txt`
+pins the hekate model its builds were made from.
+
+An hkc built with its `unpinned-checker` feature runs the build `HEKA_CHECK_UNPINNED` names instead,
+which brings a change to the checker to hkc before the pin moves. Its lock entries record that
+build's SHA-256, marked unpinned, in place of the pin file's, and an hkc without the feature
+rechecks each of them with the pinned build.
 
 ## Layout
 
@@ -115,10 +126,12 @@ hekate model its builds were made from.
 6. `tools/export.sh` and `tools/kernels.sh`: Lean's kernel replays every declaration from nothing,
    and nanoda, an independent kernel, checks it again.
 7. `tools/controls.sh`: each check refuses a violation planted for it.
-8. `heka-check` accepts every instance `heka.lock` lists. On them `heka-mutants` refuses
-   each one-place change to Π, C or G that breaks what the checker requires, and its cap and
-   budgets tightened below what the instance needs, with the refusal the change expects, accepts
-   each change that breaks nothing within the bounds, and fails on a change no instance has.
+8. `heka-check` accepts every instance `heka.lock` lists. On them `heka-mutants` refuses each
+   one-place change to Π, C or G that breaks what the checker requires, and its cap, budgets and
+   bound on its cuts tightened below what the instance needs, with the refusal the change
+   expects, accepts each change that breaks nothing within the bounds, and fails on a change no
+   instance has. It runs first on tables built by hand, which give a site to the checks no
+   instance reaches, such as those of a loop inside a loop.
 9. `tools/reproducible.sh`: two clean builds of `heka-check` are equal byte for byte and match the
    pin, built against the hekate model the pin names.
 10. `tools/versions.py`: heka's hekate dependencies are the releases the models transcribe, from

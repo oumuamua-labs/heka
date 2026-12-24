@@ -36,7 +36,8 @@ Each item says what the proofs take on trust, why they must, and what checks it 
 The axiom gate admits `propext`, `Classical.choice` and `Quot.sound`, each only as the toolchain's
 `Init` declares it, and finds the axioms by its own walk over every constant the declarations
 reach. It refuses every constant of heka's packages and hekate's models that compiles to other code
-than the kernel checks, Lean's generated constructor index aside.
+than the kernel checks, but Lean's generated constructor index and a function a `@[csimp]` theorem
+of heka's replaces in the binary with one it proves equal.
 
 The fingerprint gate keeps `statement/` as it was reviewed. It hashes each definition as it
 elaborates, and the statements of the end theorems and of `Heka.Sound.verdict_sound` with

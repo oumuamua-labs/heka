@@ -29,6 +29,9 @@ escape scan where a metaprogram attaches it. The one such constant it admits is 
 Lean generates for an inductive type of two or more constructors, whose value gives each
 constructor its index and whose implementation reads that index off the object's tag. Lean
 generates no such implementation for one constructor, whose object may carry no tag.
+
+A function a `@[csimp]` theorem replaces also compiles to other code, its replacement, and
+the gate leaves it, since the theorem proves the two equal and the kernel checks that proof.
 -/
 
 open Lean System
