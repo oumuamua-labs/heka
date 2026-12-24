@@ -12,6 +12,7 @@
 //! run the same way, and its dependency tables match the suite
 //! manifest's but for paths. Every line of a `text report` block
 //! appears in order in the report of the circuit proved last.
+//! The repository's README.md runs as one more of these pages.
 
 use std::fmt::Display;
 use std::fs;
@@ -27,6 +28,7 @@ use hkc::eval::{Interpreter, Limits, RunError};
 use hkc::source::SourceMap;
 
 const DOCS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs");
+const README: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
 const STD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../heka-std/hk");
 const SUITE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/Cargo.toml");
 
@@ -481,6 +483,7 @@ fn pages() -> Vec<PathBuf> {
         .collect();
 
     pages.sort();
+    pages.push(PathBuf::from(README));
 
     pages
 }
