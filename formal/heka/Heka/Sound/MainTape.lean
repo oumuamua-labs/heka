@@ -36,6 +36,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- The tapes `layout` lays: each value at its first slot, a `gf256`'s second slot empty. -/
 inductive Padded : List (Option Graph.Value) → Prop
   | nil : Padded []
@@ -84,9 +86,9 @@ it. Where C commits the input, the input's faces hold the value on its row. Wher
 nowhere, the faces of the stream element that reads it hold the value. -/
 def Held.InputWant (H : Held) (k : ℕ) (v : Graph.Value) : Prop :=
   v.scalar = ((H.env.table.nodes[k]?).map (·.ty)).getD (.int 0) ∧ Fits v ∧
-    (faceOf H.env H.env.body k ≠ none → H.row k 0 < 2 ^ H.nv →
+    (faceOf H.env k ≠ none → H.row k 0 < 2 ^ H.nv →
       Hold (H.view (H.row k 0)) (H.faces.getD k default) v) ∧
-    (faceOf H.env H.env.body k = none → ∀ s j, streamReads H.env s j (H.env.base.nodes + k) →
+    (faceOf H.env k = none → ∀ s j, streamReads H.env s j (H.env.base.nodes + k) →
       H.row s j < 2 ^ H.nv → Hold (H.view (H.row s j)) (H.faces.getD s default) v)
 
 /-- A value that element `j` of tape `x` of a held seat may take. It has the stream's type and fits
@@ -228,10 +230,11 @@ theorem build_get {want : ℕ → Option Graph.Value} {fill : Graph.Value} (hfil
 /-- The faces of a node C commits hold, on each row of the trace, some value of the node's type
 that fits it. -/
 theorem Held.committed_value {H : Held} (hf : H.Facts) {k : ℕ} {p : Certificate.Place}
-    (hfo : faceOf H.env H.env.body k = some p) (hk : k < H.env.table.nodes.length) {R : ℕ}
+    (hfo : faceOf H.env k = some p) (hk : k < H.env.table.nodes.length) {R : ℕ}
     (hR : R < 2 ^ H.nv) :
     ∃ v : Graph.Value, v.scalar = H.env.table.nodes[k].ty ∧ Fits v ∧
       Hold (H.view R) (H.faces.getD k default) v := by
+  rw [faceOf_eq] at hfo
   have hp : p ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
   have hpidx : p.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
   rw [faces_committed hf.pass hf.facesOk hk hp hpidx hfo]
@@ -249,12 +252,12 @@ theorem Held.typed_value {H : Held} (hf : H.Facts) {k : ℕ} (hk : k < H.env.tab
 /-- An input or a stream C commits nowhere has no faces: they hold every value. -/
 theorem Held.faces_free {H : Held} (hf : H.Facts) {k : ℕ} (hk : k < H.env.table.nodes.length)
     (hop : (∃ s, H.env.table.nodes[k].op = .input s) ∨ H.env.table.nodes[k].op = .stream)
-    (hfo : faceOf H.env H.env.body k = none) (R : ℕ) (v : Graph.Value) :
+    (hfo : faceOf H.env k = none) (R : ℕ) (v : Graph.Value) :
     Hold (H.view R) (H.faces.getD k default) v := by
   rw [faces_kept hf.pass hk (by rcases hop with h | h; exact .inl h; exact .inr (.inr (.inl h)))]
   have hown : ownFaces H.env H.o (H.env.base.nodes + k) H.env.table.nodes[k].ty = none := by
     unfold ownFaces
-    unfold faceOf at hfo
+    rw [faceOf_eq] at hfo
     rw [hfo]
     rfl
   rw [hown]
@@ -279,7 +282,7 @@ theorem eq_of_mem_le_one {α : Type} {l : List α} (h : l.length ≤ 1) {a b : �
 /-- `tape` accepted: an input C commits nowhere is an element of one stream row at most. -/
 theorem tape_once {env : Env} (h : tape env = .ok ()) {m : ℕ}
     (hm : m ∈ inputsBySlot env.table env.base.nodes)
-    (hfree : faceOf env env.body (m - env.base.nodes) = none) {s s' j j' : ℕ}
+    (hfree : faceOf env (m - env.base.nodes) = none) {s s' j j' : ℕ}
     (hs : (env.table.nodes[s]?).map (·.op) = some .stream)
     (ht : env.table.tapes.find? (·.1 == env.base.nodes + s) = none)
     (hj : (env.table.nodes[s]?).bind (·.args[j]?) = some (.node m))
@@ -289,6 +292,9 @@ theorem tape_once {env : Env} (h : tape env = .ok ()) {m : ℕ}
     s = s' ∧ j = j' := by
   unfold tape at h
   simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   rw [require_ok, List.all_eq_true] at h
@@ -330,6 +336,154 @@ theorem flatMap_nodup_index {α β : Type} {f : α → List β} {l : List α}
   · exact List.pairwise_iff_getElem.mp h.2 i j hi hj hlt hbi hbj
   · exact List.pairwise_iff_getElem.mp h.2 j i hj hi hgt hbj hbi
 
+/-- Slot a reader of type `ty` at `s` takes is `s`, or `s + 1` for a `gf256`. -/
+theorem mem_tapeSlots {ty : Graph.Scalar} {s v : ℕ} (h : v ∈ tapeSlots ty s) :
+    v = s ∨ (ty = .field .gf256 ∧ v = s + 1) := by
+  unfold tapeSlots at h
+  split at h <;> simp_all
+
+/-- Slot element `j` of tape `t` reads, where it lies on the tape, is on `slotProgression t`. -/
+theorem slot_mem {t : Graph.Tape} {j : ℕ} (hj : j < t.count)
+    (h0 : 0 ≤ (t.base : ℤ) + t.stride * j) :
+    ((t.base : ℤ) + t.stride * j).toNat ∈ List.range' (slotProgression t).first
+      (slotProgression t).count (slotProgression t).step := by
+  rw [List.mem_range']
+  unfold slotProgression
+  split
+  · rename_i hs
+    obtain ⟨s, hst⟩ := Int.eq_ofNat_of_zero_le hs
+    refine ⟨j, hj, ?_⟩
+    have hcast : (t.base : ℤ) + t.stride * j = ((t.base + s * j : ℕ) : ℤ) := by
+      rw [hst]
+      push_cast
+      ring
+    rw [hcast, Int.toNat_natCast, hst, Int.toNat_natCast]
+  · rename_i hs
+    obtain ⟨s, hsd⟩ : ∃ s, t.stride.natAbs = s := ⟨_, rfl⟩
+    have hst : t.stride = -(s : ℤ) := by omega
+    have hpos : 0 < s := by omega
+    have hmul : t.stride * (j : ℤ) = -((s * j : ℕ) : ℤ) := by
+      rw [hst]
+      push_cast
+      ring
+    rw [hmul] at h0 ⊢
+    have hsj : s * j ≤ t.base := by omega
+    dsimp only
+    rw [hsd]
+    have hjd : j ≤ t.base / s := (Nat.le_div_iff_mul_le hpos).mpr (by rw [Nat.mul_comm]; exact hsj)
+    have hjn : j < min t.count (t.base / s + 1) := by omega
+    have hA : s * (min t.count (t.base / s + 1) - 1) ≤ t.base :=
+      le_trans (Nat.mul_le_mul_left s (by omega)) (Nat.mul_div_le t.base s)
+    have hsplit : s * (min t.count (t.base / s + 1) - 1) =
+        s * j + s * (min t.count (t.base / s + 1) - 1 - j) := by
+      rw [← Nat.mul_add]
+      congr 1
+      omega
+    refine ⟨min t.count (t.base / s + 1) - 1 - j, by omega, ?_⟩
+    have hsub : (t.base : ℤ) + -((s * j : ℕ) : ℤ) = ((t.base - s * j : ℕ) : ℤ) := by
+      rw [Nat.cast_sub hsj]
+      ring
+    rw [hsub, Int.toNat_natCast]
+    omega
+
+/-- Every slot a stream's elements read is on a progression `streamSlots` gives the stream. -/
+theorem elementSlots_mem {ty : Graph.Scalar} {x : ℕ × Graph.Tape} {v : ℕ}
+    (hv : v ∈ (List.range x.2.count).flatMap (elementSlots ty x)) :
+    ∃ P ∈ streamSlots ty x, v ∈ List.range' P.first P.count P.step := by
+  obtain ⟨j, hj, hvj⟩ := List.mem_flatMap.mp hv
+  rw [List.mem_range] at hj
+  unfold elementSlots at hvj
+  split at hvj
+  · rename_i h0
+    have hm := slot_mem hj h0
+    rcases mem_tapeSlots hvj with rfl | ⟨rfl, rfl⟩
+    · refine ⟨slotProgression x.2, ?_, hm⟩
+      unfold streamSlots
+      split <;> simp
+    · refine ⟨⟨(slotProgression x.2).first + 1, (slotProgression x.2).step,
+        (slotProgression x.2).count⟩, by simp [streamSlots], ?_⟩
+      rw [List.mem_range'] at hm ⊢
+      obtain ⟨i, hi, he⟩ := hm
+      exact ⟨i, hi, by dsimp only; omega⟩
+  · cases hvj
+
+/-- Where `sharedIndex` finds no shared index, no two of the progressions share one. -/
+theorem sharedIndex_none : ∀ {Ps : List Progression}, sharedIndex Ps = none →
+    Ps.Pairwise fun P Q => P.inter Q = none
+  | [], _ => List.Pairwise.nil
+  | P :: Ps, h => by
+    simp only [sharedIndex, Option.orElse_eq_none, List.findSome?_eq_none_iff,
+      Option.map_eq_none_iff] at h
+    exact List.pairwise_cons.mpr ⟨h.1, sharedIndex_none h.2⟩
+
+/-- Elements of a stream read distinct slots where no
+progression of it repeats a slot and no two share one. -/
+theorem elementSlots_nodup {ty : Graph.Scalar} {x : ℕ × Graph.Tape}
+    (hrep : ∀ P ∈ streamSlots ty x, ¬(1 < P.count ∧ P.step = 0))
+    (hpw : (streamSlots ty x).Pairwise fun P Q => P.inter Q = none) :
+    ((List.range x.2.count).flatMap (elementSlots ty x)).Nodup := by
+  have hp : slotProgression x.2 ∈ streamSlots ty x := by
+    unfold streamSlots
+    split <;> simp
+  have hslot : ∀ {j j' : ℕ}, j < x.2.count → j' < x.2.count → j < j' →
+      0 ≤ (x.2.base : ℤ) + x.2.stride * j → 0 ≤ (x.2.base : ℤ) + x.2.stride * j' →
+      ((x.2.base : ℤ) + x.2.stride * j).toNat ≠ ((x.2.base : ℤ) + x.2.stride * j').toNat := by
+    intro j j' hj hj' hlt h0 h0' heq
+    have hint : (x.2.base : ℤ) + x.2.stride * j = x.2.base + x.2.stride * j' := by omega
+    have hz : x.2.stride = 0 := by
+      by_contra hne
+      have := mul_left_cancel₀ hne (add_left_cancel hint)
+      omega
+    apply hrep _ hp
+    unfold slotProgression
+    simp only [hz, le_refl, ↓reduceIte]
+    exact ⟨by omega, rfl⟩
+  have hgf : ty = .field .gf256 → ∀ {j j' : ℕ}, j < x.2.count → j' < x.2.count →
+      0 ≤ (x.2.base : ℤ) + x.2.stride * j → 0 ≤ (x.2.base : ℤ) + x.2.stride * j' →
+      ((x.2.base : ℤ) + x.2.stride * j).toNat + 1 ≠
+        ((x.2.base : ℤ) + x.2.stride * j').toNat := by
+    intro hty j j' hj hj' h0 h0' heq
+    subst hty
+    have hp1 := slot_mem hj h0
+    have hp2 := slot_mem hj' h0'
+    generalize ((x.2.base : ℤ) + x.2.stride * j).toNat = a at hp1 heq
+    generalize ((x.2.base : ℤ) + x.2.stride * j').toNat = a' at hp2 heq
+    subst heq
+    have hpw' : (slotProgression x.2).inter ⟨(slotProgression x.2).first + 1,
+        (slotProgression x.2).step, (slotProgression x.2).count⟩ = none := by
+      simpa [streamSlots] using hpw
+    obtain ⟨I, hI, -⟩ := (mem_inter (Q := slotProgression x.2)
+      (R := ⟨(slotProgression x.2).first + 1, (slotProgression x.2).step,
+        (slotProgression x.2).count⟩) (v := a + 1)).mpr
+      ⟨hp2, by
+        rw [List.mem_range'] at hp1 ⊢
+        obtain ⟨i, hi, he⟩ := hp1
+        exact ⟨i, hi, by dsimp only; omega⟩⟩
+    rw [hpw'] at hI
+    cases hI
+  rw [List.nodup_flatMap]
+  refine ⟨fun j _ => ?_, ?_⟩
+  · unfold elementSlots
+    split
+    · unfold tapeSlots
+      split <;> simp
+    · exact List.nodup_nil
+  · refine (List.pairwise_lt_range (n := x.2.count)).imp_of_mem fun {j j'} hj hj' hlt => ?_
+    rw [List.mem_range] at hj hj'
+    intro v hv hv'
+    unfold elementSlots at hv hv'
+    split at hv
+    · split at hv'
+      · rename_i h0 h0'
+        rcases mem_tapeSlots hv with rfl | ⟨hty, rfl⟩ <;>
+          rcases mem_tapeSlots hv' with he | ⟨hty', he⟩
+        · exact hslot hj hj' hlt h0 h0' he
+        · exact hgf hty' hj' hj h0' h0 he.symm
+        · exact hgf hty hj hj' h0 h0' he
+        · exact hslot hj hj' hlt h0 h0' (by omega)
+      · cases hv'
+    · cases hv
+
 /-- `tape` accepted: no slot is two readers'. -/
 theorem tape_nodup {env : Env} (h : tape env = .ok ()) :
     ((env.table.nodes.flatMap inputSlots) ++
@@ -337,10 +491,32 @@ theorem tape_nodup {env : Env} (h : tape env = .ok ()) :
         (elementSlots (((env.table.nodes[x.1 - env.base.nodes]?).map (·.ty)).getD (.int 0))
           x)).Nodup := by
   unfold tape at h
-  simp only at h
-  obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
-  rw [require_ok, decide_eq_true_eq] at h
-  exact h
+  simp only [Env.nodes_getElem?] at h
+  obtain ⟨⟨⟩, hI, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, hB, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, hC, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, hD, -⟩ := bind_ok.mp h
+  rw [require_ok, Option.isNone_iff_eq_none, Option.map_eq_none_iff] at hI
+  rw [require_ok, Option.isNone_iff_eq_none] at hB hC hD
+  rw [List.find?_eq_none] at hB hD
+  have hpw := sharedIndex_none hC
+  rw [List.pairwise_flatMap] at hpw
+  rw [List.nodup_append]
+  refine ⟨nodup_of_mergeSort hI, List.nodup_flatMap.mpr ⟨fun x hx =>
+    elementSlots_nodup (fun P hP hb => ?_) (hpw.1 x hx), hpw.2.imp fun hPQ v hv hv' => ?_⟩,
+    fun v hvI w hvS hvw => ?_⟩
+  · exact hB P (List.mem_flatMap.mpr ⟨x, hx, hP⟩) (by simpa using hb)
+  · obtain ⟨P, hP, hvP⟩ := elementSlots_mem hv
+    obtain ⟨Q, hQ, hvQ⟩ := elementSlots_mem hv'
+    obtain ⟨I, hIs, -⟩ := mem_inter.mpr ⟨hvP, hvQ⟩
+    rw [hPQ P hP Q hQ] at hIs
+    cases hIs
+  · subst hvw
+    obtain ⟨x, hx, hvx⟩ := List.mem_flatMap.mp hvS
+    obtain ⟨P, hP, hvP⟩ := elementSlots_mem hvx
+    apply hD v hvI
+    rw [List.any_eq_true]
+    exact ⟨P, List.mem_flatMap.mpr ⟨x, hx, hP⟩, contains_iff_mem.mpr hvP⟩
 
 /-- Two inputs reading one slot are one node. -/
 theorem input_unique {env : Env} (h : tape env = .ok ()) {k k' p : ℕ}
@@ -488,16 +664,16 @@ theorem findSome_stream {env : Env} {m s j : ℕ}
     | node i => simp_all [isNode]
     | const c => simp [isNode] at hp
 
-theorem wholeColumns_ne_nil {env : Env} {b : Certificate.Body} {k : ℕ} {columns : List ℕ}
-    (h : wholeColumns env b k = some columns) : columns ≠ [] := by
+theorem wholeColumns_ne_nil {env : Env} {k : ℕ} {columns : List ℕ}
+    (h : wholeColumns env k = some columns) : columns ≠ [] := by
   unfold wholeColumns at h
-  cases hfo : faceOf env b k with
+  cases hfo : faceOf env k with
   | none => simp [hfo] at h
   | some p =>
     cases hn : env.table.nodes[k]? with
     | none => simp [hfo, hn] at h
     | some node =>
-      simp only [hfo, hn, Option.bind_eq_bind, Option.bind_some] at h
+      simp only [hfo, Env.nodes_getElem?, hn, Option.bind_eq_bind, Option.bind_some] at h
       cases hw : p.word with
       | some w =>
         simp only [hw] at h
@@ -541,8 +717,8 @@ theorem Held.stream_index {H : Held} (hf : H.Facts)
     (hlen : H.env.body.loops.length = H.env.table.loops.length) {s q : ℕ} {it : Iteration}
     (hs : s < H.env.table.nodes.length) (hop : H.env.table.nodes[s].op = .stream)
     (hit : H.env.frames.at ((H.env.scopes[s]?).getD none) q = some it)
-    (hlive : isLive H.lv.live s q = true) : it.index = q := by
-  obtain ⟨_, -, -, -, hreadsOf⟩ := liveness_closed hf.liveOk
+    (hlive : H.cl.Live H.env s q) : it.index = q := by
+  obtain ⟨_, -, -, -, hreadsOf⟩ := Held.closed hf
   obtain ⟨rs, hrs, -⟩ := hreadsOf s q hlive
   obtain ⟨l, hhead, -⟩ := stepReads_stream hs hop hit hrs
   cases hsc : (H.env.scopes[s]?).getD none with
@@ -583,7 +759,7 @@ theorem Held.elementWant_exists {H : Held} (hf : H.Facts) (x : ℕ × Graph.Tape
       ⟨fun node' h => by rw [hn, Option.some.injEq] at h; rw [← h, hs],
         fun h2 => by rw [hn, Option.map_some, Option.getD_some, ← hs]; exact slots_two h2⟩
     by_cases hR : H.row (x.1 - H.env.base.nodes) (x.2.first + j) < 2 ^ H.nv
-    · cases hfo : faceOf H.env H.env.body (x.1 - H.env.base.nodes) with
+    · cases hfo : faceOf H.env (x.1 - H.env.base.nodes) with
       | some pf =>
         obtain ⟨v, hs, hfit, hh⟩ := Held.committed_value hf hfo hk hR
         exact ⟨v, (hsc v hs).1, hfit, (hsc v hs).2, fun _ _ _ _ => hh⟩
@@ -601,7 +777,7 @@ theorem Held.inputWant_exists {H : Held} (hf : H.Facts) (htape : tape H.env = .o
   have hty : ∀ v : Graph.Value, v.scalar = H.env.table.nodes[k].ty →
       v.scalar = ((H.env.table.nodes[k]?).map (·.ty)).getD (.int 0) := fun v hs => by
     rw [List.getElem?_eq_getElem hk, Option.map_some, Option.getD_some, hs]
-  cases hfo : faceOf H.env H.env.body k with
+  cases hfo : faceOf H.env k with
   | some pf =>
     by_cases hR : H.row k 0 < 2 ^ H.nv
     · obtain ⟨v, hs, hfit, hh⟩ := Held.committed_value hf hfo hk hR
@@ -614,13 +790,13 @@ theorem Held.inputWant_exists {H : Held} (hf : H.Facts) (htape : tape H.env = .o
       obtain ⟨ℓ, hℓ, he⟩ := input_mem (first := H.env.base.nodes) hk hop
       rw [← he]
       exact List.getElem_mem hℓ
-    have hfree : faceOf H.env H.env.body (H.env.base.nodes + k - H.env.base.nodes) = none := by
+    have hfree : faceOf H.env (H.env.base.nodes + k - H.env.base.nodes) = none := by
       rwa [Nat.add_sub_cancel_left]
     by_cases hex : ∃ s j, streamReads H.env s j (H.env.base.nodes + k) ∧ H.row s j < 2 ^ H.nv
     · obtain ⟨s0, j0, hr0, hR0⟩ := hex
       obtain ⟨hs0, hop0, hty0⟩ := Held.stream_ty hf hk hr0
       obtain ⟨hs0op, hs0t, hs0a⟩ := hr0
-      cases hfo0 : faceOf H.env H.env.body s0 with
+      cases hfo0 : faceOf H.env s0 with
       | some ps =>
         obtain ⟨v, hs, hfit, hh⟩ := Held.committed_value hf hfo0 hs0 hR0
         refine ⟨v, hty v (hs.trans hty0), hfit, fun h => absurd hfo h, fun _ s j hr _ => ?_⟩
@@ -650,14 +826,6 @@ theorem publicInputs_mem {env : Env} {x : ℕ × ℕ} (hx : x ∈ publicInputs e
     exact ⟨hk, hop⟩
   · cases hf
 
-theorem mapM_of_some {α β : Type} {f : α → Option β} :
-    ∀ {l : List α}, (∀ a ∈ l, ∃ b, f a = some b) → ∃ bs, l.mapM f = some bs
-  | [], _ => ⟨[], rfl⟩
-  | a :: l, h => by
-    obtain ⟨b, hb⟩ := h a List.mem_cons_self
-    obtain ⟨bs, hbs⟩ := mapM_of_some fun a' ha' => h a' (List.mem_cons_of_mem _ ha')
-    exact ⟨b :: bs, by rw [List.mapM_cons, hb, hbs]; rfl⟩
-
 theorem flatMap_forall₂ {α β γ δ : Type} {R : α → β → Prop} {S : α → γ → Prop}
     {f : β → List δ} {g : γ → List δ} :
     ∀ {l : List α} {bs : List β} {cs : List γ}, List.Forall₂ R l bs → List.Forall₂ S l cs →
@@ -677,7 +845,7 @@ into limbs, are the values of the cells `slots` reads them
 from, wherever on the trace those cells may lie. -/
 theorem Held.Seat.main_tape {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
     {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} {q i : ℕ} {H : Held}
-    (hS : H.Seat g π c hs pub T q i) (h0 : H.env.index = 0) :
+    (hS : H.Seat g π c cutBound hs pub T q i) (h0 : H.env.index = 0) :
     ∃ inputs : List Graph.Value, H.TapeHeld (Graph.layout inputs) ∧
       inputs.all Graph.Value.fits = true ∧
       (∀ pl : Graph.Placed, pl.table = H.env.table → pl.node = H.env.base.nodes →
@@ -686,7 +854,7 @@ theorem Held.Seat.main_tape {g : Graph} {π : Program} {c : Certificate} {hs : H
         (((publicInputs H.env).map fun x =>
           (x.1, ((H.env.table.nodes[x.2]?).map (·.ty)).getD (.int 0))).mapM fun x =>
             ((Graph.layout inputs)[x.1]?).join.filter (·.scalar == x.2)) = some vals ∧
-        ∀ inParts, List.Forall₂ (fun x part => InputCells H.env H.env.body x.2 part)
+        ∀ inParts, List.Forall₂ (fun x part => InputCells H.env x.2 part)
           (publicInputs H.env) inParts →
           (∀ x ∈ inParts.flatten, H.blk * H.h.block + x.2 < 2 ^ H.nv) →
           vals.flatMap publicLimbs = H.cellValues inParts.flatten := by
@@ -713,7 +881,7 @@ theorem Held.Seat.main_tape {g : Graph} {π : Program} {c : Certificate} {hs : H
   have hiter : iterations H.env.cx H.env.index H.env.table H.env.base H.env.body =
       .ok H.env.frames := wf.iters
   have hlen : H.env.body.loops.length = H.env.table.loops.length := wf.loopsLen
-  obtain ⟨_, -, hruns, -, -⟩ := liveness_closed hf.liveOk
+  obtain ⟨_, -, hruns, -, -⟩ := Held.closed hf
   have hspec : ∀ p, ∃ o : Option Graph.Value,
       (o = none → (∀ k, ¬ inputAt H.env p k) ∧ ∀ x j, ¬ elementAt H.env p x j) ∧
       ∀ v, o = some v → Fits v ∧ ((∃ k, inputAt H.env p k ∧ H.InputWant k v) ∨
@@ -848,7 +1016,7 @@ theorem Held.Seat.main_tape {g : Graph} {π : Program} {c : Certificate} {hs : H
     obtain ⟨hk, hop⟩ := publicInputs_mem hx
     obtain ⟨v, hw, hv⟩ := hinW x.1 x.2 ⟨hk, hop⟩
     exact ⟨v, hw, hv, hk, hop⟩
-  obtain ⟨vals, hvals⟩ := mapM_of_some (f := fun x : ℕ × Graph.Scalar =>
+  obtain ⟨vals, hvals⟩ := mapM_of_forall (f := fun x : ℕ × Graph.Scalar =>
       ((Graph.layout inputs)[x.1]?).join.filter (·.scalar == x.2))
     (l := (publicInputs H.env).map fun x =>
       (x.1, ((H.env.table.nodes[x.2]?).map (·.ty)).getD (.int 0))) (by
@@ -878,7 +1046,7 @@ theorem Held.Seat.main_tape {g : Graph} {π : Program} {c : Certificate} {hs : H
     refine ⟨v, hget slot v hw, ?_, hv.2.1, ?_⟩
     · have := hv.1
       rwa [List.getElem?_eq_getElem hk, Option.map_some, Option.getD_some] at this
-    · cases hfo : faceOf H.env H.env.body k with
+    · cases hfo : faceOf H.env k with
       | some pf => exact hv.2.2.1 (by rw [hfo]; simp) (Held.row_lt hf hlive)
       | none => exact Held.faces_free hf hk (.inl ⟨slot, hop⟩) hfo _ _
   · have hs : s < H.env.table.nodes.length := by
@@ -908,8 +1076,8 @@ theorem Held.Seat.main_tape {g : Graph} {π : Program} {c : Certificate} {hs : H
       rw [hv, Option.some.injEq] at this
       exact this
     subst hvv
-    have hfo : faceOf H.env H.env.body (a - H.env.base.nodes) = none := by
-      unfold faceOf
+    have hfo : faceOf H.env (a - H.env.base.nodes) = none := by
+      rw [faceOf_eq]
       rw [Nat.add_sub_cancel' hab]
       exact hnoface
     have hra : streamReads H.env s q (H.env.base.nodes + (a - H.env.base.nodes)) := by
@@ -959,7 +1127,7 @@ theorem Held.Seat.main_tape {g : Graph} {π : Program} {c : Certificate} {hs : H
       have hrowk : H.row x.2 0 = H.blk * H.h.block + (H.env.frameRow none 0 + H.env.row x.2) := by
         unfold Held.row
         rw [hscIn x.2 x.1 hk hop]
-      have hfo' : faceOf H.env H.env.body x.2 ≠ none := by
+      have hfo' : faceOf H.env x.2 ≠ none := by
         intro h
         simp [wholeColumns, h] at hwc
       have hhold := hwant'.2.2.1 hfo' (by rw [hrowk]; exact hR0)

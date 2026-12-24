@@ -167,8 +167,8 @@ theorem tape_slots {env : Env} (h : tape env = .ok ()) (first j : ℕ) :
   unfold tape at h
   simp only at h
   obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
-  rw [require_ok, decide_eq_true_eq] at h
-  refine (slotted_sublist (first := first) ?_ env.table.nodes j).nodup (List.nodup_append.mp h).1
+  rw [require_ok, Option.isNone_iff_eq_none, Option.map_eq_none_iff] at h
+  refine (slotted_sublist (first := first) ?_ env.table.nodes j).nodup (nodup_of_mergeSort h)
   intro node slot hop
   rw [hop]
   cases node.ty with
@@ -182,6 +182,9 @@ theorem tape_top {env : Env} (h : tape env = .ok ()) :
       (env.scopes[m - env.base.nodes]?).getD none = none := by
   unfold tape at h
   simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
   rw [require_ok, List.all_eq_true] at h

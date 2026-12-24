@@ -55,18 +55,19 @@ its one bit column. -/
 theorem keyColumns_face {env : Env} {b : Certificate.Body} {k : ℕ}
     (hk : k < env.table.nodes.length) (hcol : ∀ c, env.table.nodes[k].op ≠ .column c)
     {cs : List ℕ} (h : keyColumns env b k = some cs) :
-    ∃ p, faceOf env b k = some p ∧
+    ∃ p, faceOf env k = some p ∧
       ((∃ w, p.word = some w ∧ cs = (List.range (limbs env.table.nodes[k].ty)).map (w + ·)) ∨
         (p.word = none ∧ p.count = 1 ∧ cs = [p.first])) := by
-  have hw : wholeColumns env b k = some cs := by
+  have hw : wholeColumns env k = some cs := by
     unfold keyColumns at h
-    simp only [List.getElem?_eq_getElem hk, Option.bind_eq_bind, Option.bind_some] at h
+    simp only [Env.nodes_getElem?, List.getElem?_eq_getElem hk, Option.bind_eq_bind,
+      Option.bind_some] at h
     cases hop : env.table.nodes[k].op with
     | column c => exact absurd hop (hcol c)
     | _ => simpa [hop] using h
   unfold wholeColumns at hw
-  simp only [Option.bind_eq_bind, List.getElem?_eq_getElem hk] at hw
-  cases hf : faceOf env b k with
+  simp only [Option.bind_eq_bind, Env.nodes_getElem?, List.getElem?_eq_getElem hk] at hw
+  cases hf : faceOf env k with
   | none => simp [hf] at hw
   | some p =>
     simp only [hf, Option.bind_some] at hw
@@ -92,7 +93,8 @@ theorem keyColumns_column {env : Env} {b : Certificate.Body} {k : ℕ}
       ((∃ w, p.word = some w ∧ cs = (List.range (limbs env.table.nodes[k].ty)).map (w + ·)) ∨
         (p.word = none ∧ p.count = 1 ∧ cs = [p.first])) := by
   unfold keyColumns at h
-  simp only [List.getElem?_eq_getElem hk, Option.bind_eq_bind, Option.bind_some, hop] at h
+  simp only [Env.nodes_getElem?, List.getElem?_eq_getElem hk, Option.bind_eq_bind,
+    Option.bind_some, hop] at h
   cases hf : b.columns.find? (·.index == c) with
   | none => simp [hf] at h
   | some p =>
@@ -132,7 +134,8 @@ theorem argSlots_length {H : Held} (hf : H.Facts) {ty : Graph.Scalar} {a : Graph
       | none => simp [hn] at hkc
       | some _ => exact (List.getElem?_eq_some_iff.mp hn).1
     have hty : H.env.table.nodes[m - H.env.base.nodes].ty = ty := by
-      simp only [typedAs, List.getElem?_eq_getElem hk, Option.any_some, beq_iff_eq] at htyped
+      simp only [typedAs, Env.nodes_getElem?, List.getElem?_eq_getElem hk, Option.any_some,
+        beq_iff_eq] at htyped
       exact htyped
     by_cases hcol : ∃ c, H.env.table.nodes[m - H.env.base.nodes].op = .column c
     · obtain ⟨c, hop⟩ := hcol
@@ -141,7 +144,7 @@ theorem argSlots_length {H : Held} (hf : H.Facts) {ty : Graph.Scalar} {a : Graph
       · simp [hty]
       · have hpc := List.mem_of_find?_eq_some hfind
         have hpci : pc.index = c := by simpa using List.find?_some hfind
-        obtain ⟨hcount, -⟩ := values_record hf.valuesOk hpc
+        obtain ⟨hcount, -⟩ := valuesClasses_record hf.valuesOk hpc
         have htypes : types H.env.cx.graph = .ok () := hf.typesOk
         obtain ⟨col, hgcol, hcty⟩ := types_column htypes hf.tableAt hk hop
         have hcx : H.env.cx.columns[pc.index]? = some col := by
@@ -152,6 +155,7 @@ theorem argSlots_length {H : Held} (hf : H.Facts) {ty : Graph.Scalar} {a : Graph
         rw [hcty, hty] at hcount
         rw [List.length_singleton, hone hc1 hcount]
     · obtain ⟨pf, hfo, hcs⟩ := keyColumns_face hk (fun c hc => hcol ⟨c, hc⟩) hkc
+      rw [faceOf_eq] at hfo
       rcases hcs with ⟨w, -, rfl⟩ | ⟨-, hc1, rfl⟩
       · simp [hty]
       · have hpf := List.mem_of_find?_eq_some hfo
@@ -178,6 +182,7 @@ theorem ownSlots_length {H : Held} (hf : H.Facts) {m : ℕ} {sl : List Slot}
   unfold ownSlots at h
   split at h
   · rename_i node hnode
+    rw [Env.nodes_getElem?] at hnode
     exact ⟨node, hnode, argSlots_length hf h⟩
   · simp [throw, throwThe, MonadExceptOf.throw] at h
 
@@ -190,7 +195,7 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     {ty : Graph.Scalar} (harith : arithmetic ty = true) {sl : List Slot}
     (hsl : argSlots H.env H.env.body H.o ty a = .ok sl) {row : ℕ}
     (hread : ∀ m, a = .node m → ∃ k p, H.env.target ⟨sc, q, row, a⟩ = .ok (some (k, p)) ∧
-      k < n ∧ isLive H.lv.live k p = true ∧ (k, p, row) ∈ H.lv.reads.toList) :
+      k < n ∧ H.cl.Live H.env k p ∧ H.cl.Reads H.env k p row) :
     ∃ v, Graph.argOf g.consts pl r ty a = some v ∧ Fits v ∧
       wholeOf ty (sl.map (slotOn (H.t.virtualTrace H.P) (H.blk * H.h.block + row))) = face v := by
   have hgr : H.env.cx.graph = g := wf.graph
@@ -198,7 +203,8 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   | node m =>
     obtain ⟨k, p, ht, hkn, hlive, hrec⟩ := hread m rfl
     obtain ⟨v, hv, hvs, hfit, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-      hf.copiesOk hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside (Held.agrees_reads ha)
+      (Held.copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
+      (Held.agrees_reads ha)
       (rd := ⟨sc, q, row, .node m⟩) rfl rfl ht hkn hlive hrec
     obtain ⟨mm, hmm, hkm, hlo, hhi, hloc, hruns⟩ := target_spec ht
     simp only [Graph.Arg.node.injEq] at hmm
@@ -208,7 +214,8 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     obtain ⟨htyped, cs, hkc, hsl'⟩ := argSlots_node hsl
     rw [← hkm] at hkc
     have hnty : H.env.table.nodes[k].ty = ty := by
-      simp only [typedAs, ← hkm, List.getElem?_eq_getElem hk, Option.any_some, beq_iff_eq] at htyped
+      simp only [typedAs, ← hkm, Env.nodes_getElem?, List.getElem?_eq_getElem hk,
+        Option.any_some, beq_iff_eq] at htyped
       exact htyped
     have hvty : v.scalar = ty := by
       rw [hvs, ← hnty]
@@ -256,7 +263,7 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
           rw [hpk, List.getElem?_eq_getElem hk, Option.some.injEq] at hnode
           subst hnode
           exact hnc c hop
-        have hrow := (copies_read hf.copiesOk hrec).2 hnoface
+        have hrow := (Held.copied hf hrec).2 hnoface
         have hfr : H.env.frameRow ((H.env.scopes[k]?).getD none) p = it.row := by
           simp [Env.frameRow, hit]
         have hR : H.blk * H.h.block + row < 2 ^ H.nv := by
@@ -264,22 +271,23 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
           unfold Held.row at this
           rw [hrow]
           exact this
-        have hreadv : ∀ rds, reads H.env H.lv.live H.env.body pc.index = .ok rds →
-            (row, v'.number) ∈ rds := by
-          intro rds hr
-          rw [hpci] at hr
-          obtain ⟨owner', counter', hfind', hmem⟩ :=
-            reads_live hr hcxcol hk hop (list_of_at hit) hlive
-          rw [hfit_, Option.some.injEq, Prod.mk.injEq] at hfind'
-          obtain ⟨-, rfl⟩ := hfind'
-          rw [hrow, hfr, hnum]
-          exact hmem
+        obtain ⟨owner', counter', hfind', hcr⟩ := valuesClasses_column hf.pinsOk hf.classesOk
+          hf.loopsLen
+          (fun _ hk => Held.scopes hf hk) hf.valuesOk hpc (by rw [hpci]; exact hcxcol) hk
+          (by rw [hpci]; exact hop) hit hlive
+        rw [hfit_, Option.some.injEq, Prod.mk.injEq] at hfind'
+        obtain ⟨-, rfl⟩ := hfind'
         have hvs' : v'.scalar = col.ty := by rw [hcty, hnty]; exact hvty
-        have hplaced := Held.column_placed hf hpc (by rw [hpci]; exact hcxcol) hreadv hR hvs' hfit
+        have hplaced := Held.column_placed hf hpc (by rw [hpci]; exact hcxcol)
+          (by
+            rw [hrow, hfr, hnum]
+            simp only [Env.row, Env.rows_getElem?]
+            exact hcr H.blk hf.inside) hR hvs' hfit
         rw [← hcty] at hcs
         rw [← hnty, ← hcty]
         exact hold_keyed hplaced hvs' hfit hcs
       · obtain ⟨pf, hfo, hcs⟩ := keyColumns_face hk (fun c hc => hcol ⟨c, hc⟩) hkc
+        rw [faceOf_eq] at hfo
         have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
         have hpidx : pf.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
         rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo, rowView_through] at hhold
@@ -318,10 +326,11 @@ theorem own_keyed_hold {H : Held} (hf : H.Facts) {k : ℕ} (hk : k < H.env.table
     (hw : wholeOf H.env.table.nodes[k].ty (sl.map (slotOn (H.t.virtualTrace H.P) R)) = face v) :
     Hold (H.view R) (H.faces.getD k default) v := by
   unfold ownSlots at hsl
-  simp only [Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk] at hsl
+  simp only [Nat.add_sub_cancel_left, Env.nodes_getElem?, List.getElem?_eq_getElem hk] at hsl
   obtain ⟨-, cs, hkc, hsl'⟩ := argSlots_node hsl
   rw [Nat.add_sub_cancel_left] at hkc
   obtain ⟨pf, hfo, hcs⟩ := keyColumns_face hk hcol hkc
+  rw [faceOf_eq] at hfo
   have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
   have hpidx : pf.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
   rw [faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo, Held.view_through]
@@ -441,20 +450,20 @@ takes. -/
 theorem input_face {env : Env} {b : Certificate.Body} {o : Certificate.Offsets} {k : ℕ}
     (hk : k < env.table.nodes.length) {slot : ℕ} (hop : env.table.nodes[k].op = .input slot)
     {sl : List Slot} (h : ownSlots env b o (env.base.nodes + k) = .ok sl) :
-    ∃ p cs, faceOf env b k = some p ∧
+    ∃ p cs, faceOf env k = some p ∧
       ((∃ w, p.word = some w ∧ cs = (List.range (limbs env.table.nodes[k].ty)).map (w + ·)) ∨
         (p.word = none ∧ p.count = 1 ∧ cs = [p.first])) ∧
       sl = cs.map fun c => .column (o.columns + c) := by
   unfold ownSlots at h
-  simp only [Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk] at h
+  simp only [Nat.add_sub_cancel_left, Env.nodes_getElem?, List.getElem?_eq_getElem hk] at h
   obtain ⟨-, cs, hkc, hsl⟩ := argSlots_node h
   rw [Nat.add_sub_cancel_left] at hkc
   obtain ⟨p, hp, hcs⟩ := keyColumns_face hk (fun c hc => by rw [hop] at hc; cases hc) hkc
   exact ⟨p, cs, hp, hcs, hsl⟩
 
-theorem boundaries_tape {env : Env} {lv : Liveness} {t : Table} {o next : Certificate.Offsets}
+theorem boundaries_tape {env : Env} {cl : ClassLiveness} {t : Table} {o next : Certificate.Offsets}
     {declared : ℕ} {b : Certificate.Body} {opens : List ℕ}
-    (h : boundaries env lv t o next declared b opens = .ok ()) : tape env = .ok () := by
+    (h : boundaries env cl t o next declared b opens = .ok ()) : tape env = .ok () := by
   unfold boundaries at h
   simp only at h
   obtain ⟨⟨⟩, h1, -⟩ := bind_ok.mp h
@@ -508,7 +517,7 @@ theorem tapeHeld_args {H : Held} (hf : H.Facts) (h0 : H.env.index ≠ 0)
   obtain ⟨hilen, hat, hany⟩ := bind_tape hbind hnd
   rw [hpl, hpn] at hilen hat hany
   obtain ⟨htlen, htk⟩ := mapM_ok_getElem htaken
-  obtain ⟨seeds, hseeds, hruns, hseed, -⟩ := liveness_closed hf.liveOk
+  obtain ⟨seeds, hseeds, hruns, hseed, -⟩ := Held.closed hf
   have hinputs := (seeds_answer hseeds h0).2 hp
   refine ⟨fun k node q slot hnode hop hlive => ?_,
     fun s q it a slot v _ _ _ _ harg hinput hnoface _ => ?_,
@@ -558,6 +567,7 @@ theorem tapeHeld_args {H : Held} (hf : H.Facts) (h0 : H.env.index ≠ 0)
     have hown := htk ℓ hℓ hℓt
     rw [he] at hown
     obtain ⟨pf, cs, hfo, hcs, hsl⟩ := input_face hk' hop hown
+    rw [faceOf_eq] at hfo
     have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
     have hpidx : pf.index = H.env.base.nodes + k' := by simpa using List.find?_some hfo
     have hfaces := faces_committed hf.pass hf.facesOk hk' hpmem hpidx hfo
@@ -566,8 +576,8 @@ theorem tapeHeld_args {H : Held} (hf : H.Facts) (h0 : H.env.index ≠ 0)
     have hnodep : H.env.table.nodes[pf.index - H.env.base.nodes]? = some H.env.table.nodes[k'] := by
       rw [hpidx, Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk']
     obtain ⟨u, hus, hfu, hhu⟩ := hf.placedSome pf hpmem _ hnodep _ (Held.row_lt hf hlive)
-    have hkeyed := copied_hold hf.trace hf.shapes hf.fit hf.copiesOk hf.rootsOk
-      (fun p hp => (hf.range p hp).1) hrec hk' hfo (hf.count pf hpmem) hf.inside hfu
+    have hkeyed := copied_hold hf.trace hf.shapes hf.fit hf.rootsOk
+      (fun p hp => (hf.range p hp).1) (Held.copied hf hrec) hfo (hf.count pf hpmem) hf.inside hfu
       (fun R hR => by
         obtain ⟨val, hvs, hvf, hvh⟩ := hf.placedSome pf hpmem _ hnodep R hR
         exact ⟨val, by rw [hvs, hus], hvf, by rw [hty]; exact hvh⟩)
@@ -604,7 +614,7 @@ theorem tapeHeld_args {H : Held} (hf : H.Facts) (h0 : H.env.index ≠ 0)
       have hown := htk ℓ hℓ (by omega)
       rw [he] at hown
       obtain ⟨pf, cs, hfo, -⟩ := input_face hka hinput hown
-      unfold faceOf at hfo
+      rw [faceOf_eq] at hfo
       rw [Nat.add_sub_cancel' hba] at hfo
       rw [hfo] at hnoface
       cases hnoface

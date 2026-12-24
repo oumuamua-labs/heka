@@ -5,6 +5,7 @@
 module
 
 public import Heka.Sound.Held.Seat
+public import Heka.Sound.WalkClasses
 public import Heka.Sound.Table
 public import Statement.Theorems
 
@@ -23,9 +24,11 @@ A publish appends values, while the public vector holds their limbs. A value tha
 node's faces hold reads off the node's whole columns as its limbs (`Held.whole_limbs`, from
 `limbs_of_whole`). A bit of a value kept in bits reads off that bit's column. Each publish
 therefore appends the limbs of the cells `slots` reads it off (`Held.pubSpec`,
-`Held.pubSpec_holds`). `slots` runs `walk` at a fixed fuel and G's run walks at its own, and `walk`
-lists the same publishes at any larger fuel (`walk_mono`). The main table's run uses these facts
-to publish the trace's public vector.
+`Held.pubSpec_holds`). `slots` lists the publishes of each pass that makes one
+and skips the classes that publish nothing (`walkClasses`). That list is the one
+`walk` gives at a fixed fuel (`walkClasses_walk`), and G's run walks at its
+own, where `walk` lists the same publishes at any larger fuel (`walk_mono`).
+The main table's run uses these facts to publish the trace's public vector.
 -/
 
 @[expose] public section
@@ -34,6 +37,8 @@ namespace Heka.Sound
 
 open Statement Hekate Heka.Check
 
+variable {cutBound : ℕ}
+
 /-- The values of cells `cells` of a held seat's table, rows counted from its block's first. -/
 def Held.cellValues (H : Held) (cells : List (ℕ × ℕ)) : List GF256 :=
   cells.map fun x => H.t.virtualTrace H.P (H.o.columns + x.1) (H.blk * H.h.block + x.2)
@@ -41,24 +46,24 @@ def Held.cellValues (H : Held) (cells : List (ℕ × ℕ)) : List GF256 :=
 /-- The cells from which `slots` reads argument `a` of a publish run in frame `q` of scope `owner`.
 They are the node's whole columns, or the bit's column for a `bit` of a value kept in bits, on the
 row where the node is ready. -/
-def ArgCells (env : Env) (b : Certificate.Body) (owner : Option ℕ) (q : ℕ) (a : Graph.Arg)
+def ArgCells (env : Env) (owner : Option ℕ) (q : ℕ) (a : Graph.Arg)
     (cells : List (ℕ × ℕ)) : Prop :=
   ∃ m ready columns, a = .node m ∧ env.ready owner (m - env.base.nodes) = some ready ∧
     cells = columns.map (·, env.frameRow owner q + ready) ∧
-    (wholeColumns env b (m - env.base.nodes) = some columns ∨
-      (wholeColumns env b (m - env.base.nodes) = none ∧
+    (wholeColumns env (m - env.base.nodes) = some columns ∨
+      (wholeColumns env (m - env.base.nodes) = none ∧
         ∃ (node read : Graph.Node) (v cc place : ℕ) (p : Certificate.Place),
           env.table.nodes[m - env.base.nodes]? = some node ∧ node.op = .prim "bit".toList ∧
           node.args = [.node v, .const cc] ∧ env.cx.consts[cc]? = some (.int place) ∧
-          faceOf env b (v - env.base.nodes) = some p ∧
+          faceOf env (v - env.base.nodes) = some p ∧
           env.table.nodes[v - env.base.nodes]? = some read ∧
-          place < scalarBits read.ty ∧ place < p.count ∧ faceOf env b (m - env.base.nodes) = none ∧
+          place < scalarBits read.ty ∧ place < p.count ∧ faceOf env (m - env.base.nodes) = none ∧
           columns = [p.first + place]))
 
 /-- The cells a publish `x.1` run in frame `x.2.2` of scope `x.2.1` makes public. -/
-def EffectCells (env : Env) (b : Certificate.Body) (x : Graph.Effect × Option ℕ × ℕ)
+def EffectCells (env : Env) (x : Graph.Effect × Option ℕ × ℕ)
     (cells : List (ℕ × ℕ)) : Prop :=
-  ∃ parts, List.Forall₂ (ArgCells env b x.2.1 x.2.2) x.1.args parts ∧ cells = parts.flatten
+  ∃ parts, List.Forall₂ (ArgCells env x.2.1 x.2.2) x.1.args parts ∧ cells = parts.flatten
 
 /-- The public inputs of the main table in slot order, each with its node. -/
 def publicInputs (env : Env) : List (ℕ × ℕ) :=
@@ -70,21 +75,21 @@ def publicInputs (env : Env) : List (ℕ × ℕ) :=
 /-- The cells from which `slots` reads public input `k`. They are its whole columns on its row, or,
 where a stream alone carries the input, the stream's whole columns on its row in the input's
 iteration. -/
-def InputCells (env : Env) (b : Certificate.Body) (k : ℕ) (cells : List (ℕ × ℕ)) : Prop :=
-  (∃ columns, wholeColumns env b k = some columns ∧
+def InputCells (env : Env) (k : ℕ) (cells : List (ℕ × ℕ)) : Prop :=
+  (∃ columns, wholeColumns env k = some columns ∧
     cells = columns.map (·, env.frameRow none 0 + env.row k)) ∨
-  (wholeColumns env b k = none ∧ faceOf env b k = none ∧ ∃ s j l it columns,
+  (wholeColumns env k = none ∧ faceOf env k = none ∧ ∃ s j l it columns,
     env.table.nodes.zipIdx.findSome? (fun (node, s) =>
       if node.op matches .stream && !env.table.tapes.any (·.1 == env.base.nodes + s) then
         (node.args.findIdx? (isNode (env.base.nodes + k))).map (s, ·)
       else none) = some (s, j) ∧
     (env.scopes[s]?).getD none = some l ∧ env.frames.at (some l) j = some it ∧
-    wholeColumns env b s = some columns ∧ cells = columns.map (·, it.row + env.row s))
+    wholeColumns env s = some columns ∧ cells = columns.map (·, it.row + env.row s))
 
 /-- What a held seat's publish, run in frame `q` of scope `owner`, may append: values whose limbs
 are the values of the cells `slots` reads the publish from. -/
 def Held.pubSpec (H : Held) : PublishSpec := fun owner q e X =>
-  ∀ cells, EffectCells H.env H.env.body (e, owner, q) cells →
+  ∀ cells, EffectCells H.env (e, owner, q) cells →
     X.toList.flatMap publicLimbs = H.cellValues cells
 
 /-- A loop whose body appends to its list a part its element allows, accepted: its result is
@@ -106,17 +111,24 @@ theorem forIn_parts {α β ε : Type} {f : α → List β → Except ε (ForInSt
     obtain ⟨parts, hparts, rfl⟩ := forIn_parts hf l _ res h
     exact ⟨part :: parts, .cons hp hparts, by simp⟩
 
+/-- Frame `q` of the table's top starts on the block's first row. -/
+theorem frameRow_top (env : Env) (q : ℕ) : env.frameRow none q = 0 := by
+  cases q <;> rfl
+
 /-- `slots` accepted: the public inputs' cells in slot order, then each publish's cells in the
 order `walk` lists G's run making them. -/
-theorem slots_split {env : Env} {b : Certificate.Body} {cells : List (ℕ × ℕ)}
-    (h : slots env b = .ok cells) :
+theorem slots_split {env : Env} {cells : List (ℕ × ℕ)}
+    {fixed : List FixedRead} (hcx : env.cx = Context.of env.cx.graph)
+    (hcls : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
+    (hlen : env.body.loops.length = env.table.loops.length)
+    (hix : env.classIndex = env.lcs.map ClassIndex.of) (h : slots env = .ok cells) :
     ∃ (inParts : List (List (ℕ × ℕ))) (entries : List (Graph.Effect × Option ℕ × ℕ))
       (pubParts : List (List (ℕ × ℕ))),
       cells = inParts.flatten ++ pubParts.flatten ∧
-      List.Forall₂ (fun x part => InputCells env b x.2 part) (publicInputs env) inParts ∧
+      List.Forall₂ (fun x part => InputCells env x.2 part) (publicInputs env) inParts ∧
       walk env (env.table.loops.length + 1) none 0 env.base.nodes
         (env.base.nodes + env.table.nodes.length) = .ok entries ∧
-      List.Forall₂ (EffectCells env b) entries pubParts := by
+      List.Forall₂ (EffectCells env) entries pubParts := by
   unfold slots at h
   simp only at h
   obtain ⟨r1, h1, h⟩ := bind_ok.mp h
@@ -124,12 +136,12 @@ theorem slots_split {env : Env} {b : Certificate.Body} {cells : List (ℕ × ℕ
   obtain ⟨r2, h2, h⟩ := bind_ok.mp h
   simp only [pure, Except.pure, Except.ok.injEq] at h
   subst h
-  obtain ⟨inParts, hin, hr1⟩ := forIn_parts (P := fun x part => InputCells env b x.2 part)
+  obtain ⟨inParts, hin, hr1⟩ := forIn_parts (P := fun x part => InputCells env x.2 part)
     (fun a s r hr => by
       split at hr
       · rename_i cs hcs
         simp only [pure, Except.pure, Except.ok.injEq] at hr
-        exact ⟨_, hr.symm, .inl ⟨cs, hcs, rfl⟩⟩
+        exact ⟨_, hr.symm, .inl ⟨cs, hcs, by rw [frameRow_top, Nat.zero_add]⟩⟩
       · rename_i hnone
         obtain ⟨⟨⟩, hfree, hr⟩ := bind_ok.mp hr
         rw [require_ok, Option.isNone_iff_eq_none] at hfree
@@ -137,8 +149,10 @@ theorem slots_split {env : Env} {b : Certificate.Body} {cells : List (ℕ × ℕ
         · rename_i s' j hfind
           split at hr
           · rename_i l hl
+            obtain ⟨o, ho, hr⟩ := bind_ok.mp hr
             split at hr
-            · rename_i it hit
+            · rename_i it
+              have hit : env.frames.at (some l) j = some it := (frameOf_at hcls hlen ho).symm
               split at hr
               · rename_i cs hcs
                 simp only [pure, Except.pure, Except.ok.injEq] at hr
@@ -154,11 +168,20 @@ theorem slots_split {env : Env} {b : Certificate.Body} {cells : List (ℕ × ℕ
       ((throw e : Except Refusal γ) >>= k) ≠ .ok y := by
     intro γ δ e k y h
     cases h
-  obtain ⟨pubParts, hpub, hr2⟩ := forIn_parts (P := EffectCells env b)
+  obtain ⟨pubParts, hpub, hr2⟩ := forIn_parts (P := EffectCells env)
     (fun a s r hr => by
+      obtain ⟨o, ho, hr⟩ := bind_ok.mp hr
+      split at hr
+      swap
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hr
+      rename_i frame
+      have hrow : frame.row = env.frameRow a.2.1 a.2.2 := by
+        rw [Env.frameRow, ← scopeFrame_at hcls hlen ho]
+        rfl
+      rw [hrow] at hr
       obtain ⟨s', hs', hr⟩ := bind_ok.mp hr
       simp only [pure, Except.pure, Except.ok.injEq] at hr
-      obtain ⟨parts, hparts, rfl⟩ := forIn_parts (P := ArgCells env b a.2.1 a.2.2)
+      obtain ⟨parts, hparts, rfl⟩ := forIn_parts (P := ArgCells env a.2.1 a.2.2)
         (fun x t r hr => by
           split at hr
           · rename_i m
@@ -171,10 +194,12 @@ theorem slots_split {env : Env} {b : Certificate.Body} {cells : List (ℕ × ℕ
               · rename_i hnone
                 split at hr
                 · rename_i node hnode
+                  rw [Env.nodes_getElem?] at hnode
                   split at hr
                   · rename_i name v c hop hargs
                     split at hr
                     · rename_i place pf read hc hpf hread
+                      rw [Env.nodes_getElem?] at hread
                       split at hr
                       · rename_i hcond
                         simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
@@ -192,15 +217,31 @@ theorem slots_split {env : Env} {b : Certificate.Body} {cells : List (ℕ × ℕ
         a.1.args s s' hs'
       exact ⟨parts.flatten, hr.symm, parts, hparts, rfl⟩)
     published inParts.flatten r2 h2
-  exact ⟨inParts, published, pubParts, hr2, hin, hw, hpub⟩
+  refine ⟨inParts, published, pubParts, hr2, hin, ?_, hpub⟩
+  have hsize := (passClasses_at hcls hlen).1
+  have hq0 : 0 < (passList env.lcs env.table.loops.length none).length := by simp [passList]
+  have hw0 : walkClasses env (publishingIndex env)
+      (env.table.loops.zipIdx.map fun (L, l) =>
+        walkSteps env (some l) L.nodes.1 (L.nodes.1 + L.nodes.2)).toArray
+      (env.table.loops.length + 1) none (passList env.lcs env.table.loops.length none)[0]
+      (walkSteps env none env.base.nodes (env.base.nodes + env.table.nodes.length)) =
+        .ok published := by
+    simpa [passList] using hw
+  exact walkClasses_walk hcx hcls hlen _
+    (fun l hl x hx => publishingAt_index hcls hlen hix hl hx) _
+    (fun l hl => by
+      rw [Array.getD_eq_getD_getElem?, List.getElem?_toArray, List.getElem?_map,
+        List.getElem?_zipIdx, List.getElem?_eq_getElem hl]
+      simp) _ none
+    (fun p hp => by cases hp) (by simp [hsize]) 0 hq0 _ _ _ hw0
 
 /-- `boundaries` accepted on the main table: `slots` is accepted, the program's count of public
 inputs is the count of slots, and each public slot `i` is a boundary of the table on that slot's
 cell. -/
-theorem boundaries_slots {env : Env} {lv : Liveness} {t : Table} {o next : Certificate.Offsets}
+theorem boundaries_slots {env : Env} {cl : ClassLiveness} {t : Table} {o next : Certificate.Offsets}
     {declared : ℕ} {b : Certificate.Body} {opens : List ℕ}
-    (h : boundaries env lv t o next declared b opens = .ok ()) (h0 : env.index = 0) :
-    ∃ cells, slots env b = .ok cells ∧ declared = cells.length ∧
+    (h : boundaries env cl t o next declared b opens = .ok ()) (h0 : env.index = 0) :
+    ∃ cells, slots env = .ok cells ∧ declared = cells.length ∧
       ∀ i (hi : i < cells.length), ∃ bc ∈ t.boundaries, bc.target = .publicInput i ∧
         bc.col = o.columns + cells[i].1 ∧ bc.row = cells[i].2 := by
   unfold boundaries at h
@@ -209,6 +250,7 @@ theorem boundaries_slots {env : Env} {lv : Liveness} {t : Table} {o next : Certi
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   simp only [h0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true] at h
   obtain ⟨lits, hlits, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨cells, hcells, h⟩ := bind_ok.mp h
   obtain ⟨slot, hslot, h⟩ := bind_ok.mp h
   simp only [pure, Except.pure, Except.ok.injEq] at hslot
@@ -235,8 +277,8 @@ theorem boundaries_slots {env : Env} {lv : Liveness} {t : Table} {o next : Certi
 `pub` off the cells `slots` gives, in order, each on a row of the trace. -/
 theorem Held.Seat.boundaries_pub {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
     {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π hs pub T) {i : ℕ} {H : Held}
-    (hS : H.Seat g π c hs pub T 0 i) (h0 : H.env.index = 0) :
-    ∃ cells, slots H.env H.env.body = .ok cells ∧ pub = H.cellValues cells ∧
+    (hS : H.Seat g π c cutBound hs pub T 0 i) (h0 : H.env.index = 0) :
+    ∃ cells, slots H.env = .ok cells ∧ pub = H.cellValues cells ∧
       ∀ x ∈ cells, H.blk * H.h.block + x.2 < 2 ^ H.nv := by
   obtain ⟨next, opens, -, hbd⟩ := hS.declared
   obtain ⟨cells, hslots, hlen, hbc⟩ := boundaries_slots hbd h0
@@ -329,20 +371,19 @@ theorem limbs_of_whole {ty : Graph.Scalar} {v : Graph.Value} (hs : v.scalar = ty
       simp [hw, face, limbOf, h2]
 
 /-- A row a live node is read on lies on the trace, in the held block. -/
-theorem Held.read_lt {H : Held} (hf : H.Facts) {k p row : ℕ} (hl : isLive H.lv.live k p = true)
-    (hrec : (k, p, row) ∈ H.lv.reads.toList) (hk : k < H.env.table.nodes.length) :
+theorem Held.read_lt {H : Held} (hf : H.Facts) {k p row : ℕ} (hl : H.cl.Live H.env k p)
+    (hrec : H.cl.Reads H.env k p row) :
     H.blk * H.h.block + row < 2 ^ H.nv := by
   have hown := H.row_lt hf hl
   have hmul := Nat.mul_le_mul_right H.h.block (show H.blk + 1 ≤ H.h.blocks from hf.inside)
   rw [Nat.add_mul, Nat.one_mul] at hmul
   have := hf.fit
   unfold Held.row at hown
-  obtain ⟨hface, hnone⟩ := copies_read hf.copiesOk hrec
+  obtain ⟨hface, hnone⟩ := Held.copied hf hrec
   by_cases hfc : ∃ p ∈ H.env.body.faces, p.index - H.env.base.nodes = k
-  · obtain ⟨hle, hcar⟩ := hface hfc hk
+  · obtain ⟨hle, hcar⟩ := hface hfc
     rcases Nat.lt_or_eq_of_le hle with hlt | heq
-    · obtain ⟨last, gate, hlast, hc, -⟩ := hcar hlt
-      have := (carried_rows hc).1
+    · have := (hcar hlt).1
       omega
     · omega
   · have := hnone fun p hp h => hfc ⟨p, hp, h⟩
@@ -351,18 +392,19 @@ theorem Held.read_lt {H : Held} (hf : H.Facts) {k p row : ℕ} (hl : isLive H.lv
 /-- A value that a committed node's faces hold on a row reads off the node's whole columns there as
 its limbs, as the public vector binds them. -/
 theorem Held.whole_limbs {H : Held} (hf : H.Facts) {k : ℕ} {columns : List ℕ}
-    (hw : wholeColumns H.env H.env.body k = some columns) {R : ℕ} (hR : R < 2 ^ H.nv)
+    (hw : wholeColumns H.env k = some columns) {R : ℕ} (hR : R < 2 ^ H.nv)
     {v : Graph.Value} (hold : Hold (H.view R) (H.faces.getD k default) v) (hfit : Fits v)
     (hs : v.scalar = ((H.env.table.nodes[k]?).map (·.ty)).getD (.int 0)) :
     publicLimbs v = columns.map fun c => H.t.virtualTrace H.P (H.o.columns + c) R := by
   unfold wholeColumns at hw
-  cases hfo : faceOf H.env H.env.body k with
+  cases hfo : faceOf H.env k with
   | none => simp [hfo] at hw
   | some p =>
     cases hnode : H.env.table.nodes[k]? with
     | none => simp [hfo, hnode] at hw
     | some node =>
       obtain ⟨hk, rfl⟩ := List.getElem?_eq_some_iff.mp hnode
+      rw [faceOf_eq] at hfo
       have hp : p ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
       have hpidx : p.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
       rw [hnode, Option.map_some, Option.getD_some] at hs
@@ -377,7 +419,8 @@ theorem Held.whole_limbs {H : Held} (hf : H.Facts) {k : ℕ} {columns : List ℕ
       obtain ⟨nf, hnf, -, hcount⟩ := facesHold_face hf.facesOk hp
       rw [hpidx, Nat.add_sub_cancel_left, hnode, Option.some.injEq] at hnf
       subst hnf
-      simp only [hfo, hnode, Option.bind_eq_bind, Option.bind_some] at hw
+      simp only [faceOf_eq, hfo, Env.nodes_getElem?, hnode, Option.bind_eq_bind,
+        Option.bind_some] at hw
       have hcs : (∃ w, p.word = some w ∧
             columns = (List.range (limbs H.env.table.nodes[k].ty)).map (w + ·)) ∨
           (p.word = none ∧ p.count = 1 ∧ columns = [p.first]) := by
@@ -427,8 +470,8 @@ theorem Held.pubSpec_holds {H : Held} (hf : H.Facts) {tape : List (Option Graph.
     {sc : Option ℕ} {q : ℕ} {e : Graph.Effect} {vs : List Graph.Value}
     (hrel : List.Forall₂ (fun a v => ∃ m rd p, a = .node m ∧
         H.env.ready sc (m - H.env.base.nodes) = some rd ∧
-        isLive H.lv.live (m - H.env.base.nodes) p = true ∧
-        (m - H.env.base.nodes, p, H.env.frameRow sc q + rd) ∈ H.lv.reads.toList ∧
+        H.cl.Live H.env (m - H.env.base.nodes) p ∧
+        H.cl.Reads H.env (m - H.env.base.nodes) p (H.env.frameRow sc q + rd) ∧
         H.good tape (m - H.env.base.nodes) p v ∧
         Hold (H.view (H.blk * H.h.block + (H.env.frameRow sc q + rd)))
           (H.faces.getD (m - H.env.base.nodes) default) v ∧
@@ -440,13 +483,13 @@ theorem Held.pubSpec_holds {H : Held} (hf : H.Facts) {tape : List (Option Graph.
   show List.flatMap publicLimbs vs = _
   have harg : ∀ a v part, (∃ m rd p, a = .node m ∧
       H.env.ready sc (m - H.env.base.nodes) = some rd ∧
-      isLive H.lv.live (m - H.env.base.nodes) p = true ∧
-      (m - H.env.base.nodes, p, H.env.frameRow sc q + rd) ∈ H.lv.reads.toList ∧
+      H.cl.Live H.env (m - H.env.base.nodes) p ∧
+      H.cl.Reads H.env (m - H.env.base.nodes) p (H.env.frameRow sc q + rd) ∧
       H.good tape (m - H.env.base.nodes) p v ∧
       Hold (H.view (H.blk * H.h.block + (H.env.frameRow sc q + rd)))
         (H.faces.getD (m - H.env.base.nodes) default) v ∧
       v.scalar = ((H.env.table.nodes[m - H.env.base.nodes]?).map (·.ty)).getD (.int 0)) →
-      ArgCells H.env H.env.body sc q a part → publicLimbs v = H.cellValues part := by
+      ArgCells H.env sc q a part → publicLimbs v = H.cellValues part := by
     intro a v part ⟨m, rd, p, ha, hrd, hlive, hrec, hgood, hhold, hs⟩
       ⟨m', ready, columns, ha', hready, hpart, hcase⟩
     subst ha
@@ -457,21 +500,17 @@ theorem Held.pubSpec_holds {H : Held} (hf : H.Facts) {tape : List (Option Graph.
     simp only [Held.cellValues, List.map_map]
     rcases hcase with hw | ⟨-, node, read, s, cc, place, pf, hnode, hop, hargs, hcc, hfo, -, -,
       hpc, hnoface, rfl⟩
-    · have hk : m - H.env.base.nodes < H.env.table.nodes.length := by
-        unfold wholeColumns at hw
-        cases hnode : H.env.table.nodes[m - H.env.base.nodes]? with
-        | none => simp [hnode] at hw
-        | some _ => exact (List.getElem?_eq_some_iff.mp hnode).1
-      exact Held.whole_limbs hf hw (Held.read_lt hf hlive hrec hk) hhold hgood.1 hs
+    · exact Held.whole_limbs hf hw (Held.read_lt hf hlive hrec) hhold hgood.1 hs
     · obtain ⟨bv, rfl, hcell⟩ := hgood.2.2.2.2.2 s cc place pf (by rw [hnode]; simp [hop])
         (by rw [hnode]; simp [hargs]) hcc hfo hpc
+      rw [faceOf_eq] at hnoface
       have hnone : ∀ p ∈ H.env.body.faces, p.index - H.env.base.nodes ≠ m - H.env.base.nodes := by
         intro p' hp' heq
         have hlo := (hf.range p' hp').1
         have hfind := List.find?_eq_none.mp hnoface p' hp'
         simp only [beq_iff_eq] at hfind
         exact hfind (by omega)
-      have hrow := (copies_read hf.copiesOk hrec).2 hnone
+      have hrow := (Held.copied hf hrec).2 hnone
       have hR : H.blk * H.h.block + (H.env.frameRow sc q + rd) =
           H.row (m - H.env.base.nodes) p := by
         unfold Held.row
@@ -490,16 +529,6 @@ theorem Held.pubSpec_holds {H : Held} (hf : H.Facts) {tape : List (Option Graph.
       rw [List.flatMap_cons, List.flatten_cons, ih _ t, harg _ _ _ hav hac]
       simp [Held.cellValues]
 
-theorem foldlM_mono {α σ ε : Type} {f g : σ → α → Except ε σ}
-    (h : ∀ s a s', f s a = .ok s' → g s a = .ok s') :
-    ∀ (l : List α) (init res : σ), l.foldlM f init = .ok res → l.foldlM g init = .ok res
-  | [], init, res, hl => hl
-  | a :: l, init, res, hl => by
-    rw [List.foldlM_cons] at hl ⊢
-    obtain ⟨s, hs, hl⟩ := bind_ok.mp hl
-    rw [h init a s hs]
-    exact foldlM_mono h l s res hl
-
 /-- Where `walk` lists at some fuel, it lists the same at every larger fuel. -/
 theorem walk_mono (env : Env) :
     ∀ (F F' : ℕ) (owner : Option ℕ) (q lo hi : ℕ) (ws : List Walk), F ≤ F' →
@@ -512,7 +541,7 @@ theorem walk_mono (env : Env) :
       intro l n L out hl
       unfold loopWalk at hl ⊢
       split at hl
-      · refine foldlM_mono (fun s p s' hs => ?_) _ _ _ hl
+      · refine foldlM_mono _ (fun p _ s s' hs => ?_) _ _ hl
         cases hw : walk env F (some l) p n (n + L.nodes.2) with
         | error e => rw [hw] at hs; cases hs
         | ok w =>
@@ -534,7 +563,7 @@ theorem walk_mono (env : Env) :
       · rename_i hlt
         simp only [hlt, ↓reduceIte]
         obtain ⟨out', hh, hx⟩ := bind_ok.mp hx
-        rw [foldlM_mono (fun s y s' hs => ?_) _ _ _ hh]
+        rw [foldlM_mono _ (fun y _ s s' hs => ?_) _ _ hh]
         · exact hx
         · cases hw : loopWalk env F q y.2 y.1 n with
           | error e => rw [hw] at hs; cases hs
@@ -544,7 +573,7 @@ theorem walk_mono (env : Env) :
             exact hs
     rw [walk_eq] at h ⊢
     obtain ⟨x, hx, hd⟩ := bind_ok.mp h
-    rw [foldlM_mono (fun s n s' hs => hstep s n s' hs) _ _ _ hx]
+    rw [foldlM_mono _ (fun n _ s s' hs => hstep s n s' hs) _ _ hx]
     exact hd
   | F + 1, 0, _, _, _, _, _, hle, _ => absurd hle (by omega)
 
