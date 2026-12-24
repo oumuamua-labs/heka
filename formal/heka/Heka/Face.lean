@@ -51,7 +51,6 @@ variable {F : Type*} [Field F]
 theorem bit_mul (x y : Bool) : (bit x * bit y : F) = bit (x && y) := by
   cases x <;> cases y <;> simp [bit]
 
-
 theorem bit_eq_zero (x : Bool) : (bit x : F) = 0 ↔ x = false := by
   cases x <;> simp [bit]
 

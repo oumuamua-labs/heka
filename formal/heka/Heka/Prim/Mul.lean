@@ -349,7 +349,6 @@ theorem truncated_face (x y : BitVec n) (pp0 : ℕ → F) (sums carries : ℕ �
 
 end Truncated
 
-
 section Schoolbook
 
 variable {F : Type*} [Field F]

@@ -39,8 +39,6 @@ def Ready (reads : Bool × Bool) (width : ℕ) (f : Faces) : Prop :=
   (reads.2 = true → f.bits.length = width) ∧
     (reads.1 = true → f.word.isSome ∨ f.bits.length = width)
 
-theorem face_word {n : ℕ} (x : BitVec n) : face (.word n x) = word x := rfl
-
 theorem fits_word {n : ℕ} (hn : n ≤ 256) (x : BitVec n) : Fits (.word n x) := ⟨x.isLt, hn⟩
 
 /-- Bit `k` of a word, read off faces that give bits. -/

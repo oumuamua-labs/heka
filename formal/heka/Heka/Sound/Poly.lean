@@ -321,12 +321,6 @@ theorem add_eval (v : ℕ → GF256) {p q : Poly} (hp : Proper p.terms) (hq : Pr
   rw [h₁, termsEval_nil, zero_add]
   rfl
 
-theorem coefMul_coef {c d : ℕ} (hc : Coef c) (hd : Coef d) : Coef (coefMul c d) := by
-  refine ⟨fun h => ?_, coefMul_lt hc.2 hd.2⟩
-  have hmul := coef_coefMul hc.2 hd.2
-  rw [h, coef_zero] at hmul
-  exact mul_ne_zero (coef_ne_zero hc) (coef_ne_zero hd) hmul.symm
-
 theorem monoEval_merge (v : ℕ → GF256) (m n : Mono) :
     monoEval v (m.merge n (· ≤ ·)) = monoEval v m * monoEval v n := by
   rw [monoEval, monoEval, monoEval, ((List.merge_perm_append ..).map v).prod_eq, List.map_append,
