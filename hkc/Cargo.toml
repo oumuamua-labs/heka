@@ -5,9 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-readme.workspace = true
+readme = "README.md"
 authors.workspace = true
-description = "The Heka compiler: a Lisp that compiles to Hekate circuits."
+description = "Compiles Heka, a Lisp for zero-knowledge proofs, into Hekate circuits written as Rust."
 publish = false
 
 [features]

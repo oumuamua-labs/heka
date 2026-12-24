@@ -5,9 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-readme.workspace = true
+readme = "README.md"
 authors.workspace = true
-description = "The native chiplet interface of Heka programs and bindings for Hekate's core chiplets."
+description = "Lets programs in Heka, a Lisp for zero-knowledge proofs, call Hekate's Keccak-f[1600] chiplet, and defines the interface other chiplets bind through."
+keywords = ["zero-knowledge", "zk", "heka", "hekate", "keccak"]
+categories = ["cryptography"]
 
 [package.metadata.heka]
 root = "hk"

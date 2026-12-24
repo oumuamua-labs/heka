@@ -5,9 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-readme.workspace = true
+readme = "README.md"
 authors.workspace = true
-description = "Runtime of Heka programs: the plan, the constraint data and the filler every emitted package builds its program and witness through."
+description = "Runtime through which each Heka zero-knowledge circuit builds its Hekate program and fills its witness."
+keywords = ["zero-knowledge", "zk", "heka", "hekate", "circuit"]
+categories = ["cryptography"]
 
 [features]
 blake3 = ["hekate-program/blake3"]
