@@ -231,6 +231,10 @@ The first two lines give the payment's own table, the rows it fills of its heigh
 row commits, its constraints and their degree. The nine hashes run in the Keccak chiplet, 25 rows
 each, and its columns belong to Hekate's chiplet, outside the bytes the program lays out.
 
+On an Apple M3 Max, with a release build of Hekate's constant-time prover 0.18.0, the payment
+proves in 34 ms with zero knowledge and verifies in 5.6 ms. The proof is about 490 KiB, and the run
+peaks at 55 MiB of memory.
+
 ## What it leaves out
 
 The program proves the rules of one payment, and a payment network needs more around it. The
