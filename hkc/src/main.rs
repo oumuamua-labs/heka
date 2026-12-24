@@ -514,7 +514,13 @@ fn build(check: bool, repin: &[String], manifest: &Path) -> ExitCode {
     let changes = Project::discover(manifest)
         .map_err(|diagnostic| diagnostic.display(&SourceMap::default()).to_string())
         .and_then(|project| emit::plan(&project, repin))
-        .and_then(|plan| plan.gate(recheck));
+        .and_then(|plan| {
+            if let Some(warning) = plan.warning() {
+                eprint!("{warning}");
+            }
+
+            plan.gate(recheck)
+        });
 
     let (changes, artifacts) = match changes {
         Ok(gated) => gated,
@@ -565,7 +571,15 @@ fn build(check: bool, repin: &[String], manifest: &Path) -> ExitCode {
 fn test(options: &Options, manifest: &Path) -> ExitCode {
     let harness = Project::discover(manifest)
         .map_err(|diagnostic| diagnostic.display(&SourceMap::default()).to_string())
-        .and_then(|project| test::harness(&project, options));
+        .and_then(|project| {
+            let plan = emit::plan(&project, &[])?;
+
+            if let Some(warning) = plan.warning() {
+                eprint!("{warning}");
+            }
+
+            test::harness(&project, &plan, options)
+        });
 
     let harness = match harness {
         Ok(harness) => harness,

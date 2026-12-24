@@ -18,7 +18,9 @@ use hekate_math::Block256;
 use hekate_program::digest::program_preimage;
 use tempfile::NamedTempFile;
 
-use self::checker::{Builds, Checker, accepted, hex, record_accepted, sha256};
+use self::checker::{
+    Builds, Checker, Unpinned, accepted, fingerprints, hex, record_accepted, sha256,
+};
 use crate::diag::Diagnostic;
 use crate::eval::value::Value;
 use crate::eval::{Interpreter, Limits};
@@ -66,11 +68,18 @@ pub struct Plan {
     removed: Vec<PathBuf>,
     instances: Vec<Evidence>,
     builds: Builds,
+    unpinned: Option<Unpinned>,
     target_directory: PathBuf,
     artifacts: PathBuf,
 }
 
 impl Plan {
+    /// Warning that heka-check runs off the pin, where
+    /// `HEKA_CHECK_UNPINNED` names the build it runs.
+    pub fn warning(&self) -> Option<String> {
+        self.unpinned.as_ref().map(Unpinned::warning)
+    }
+
     /// Files of the package `hkc build` would write or remove.
     pub fn pending(&self) -> impl Iterator<Item = &Path> {
         self.made
@@ -85,8 +94,9 @@ impl Plan {
     /// instance `recheck` names.
     ///
     /// # Errors
-    /// heka-check missing or other than the build hkc
-    /// pins, or refusing or failing on an instance.
+    /// heka-check missing, other than the build hkc pins or
+    /// than the local build hkc hashed for the lock, or
+    /// refusing or failing on an instance.
     pub fn gate(self, recheck: Recheck) -> Result<(Vec<Change>, Artifacts), String> {
         let unchecked: Vec<&Evidence> = self
             .instances
@@ -95,7 +105,10 @@ impl Plan {
             .collect();
 
         if !unchecked.is_empty() {
-            let checker = Checker::locate(&self.builds)?;
+            let checker = match &self.unpinned {
+                Some(unpinned) => Checker::unpinned(unpinned)?,
+                None => Checker::locate(&self.builds)?,
+            };
 
             let mut refused = String::new();
             for evidence in &unchecked {
@@ -295,7 +308,8 @@ struct Compiled {
 /// # Errors
 /// Manifest or file `hkc build` refuses, instance failing to
 /// compile, rustfmt refusing its input, id moving outside
-/// `repin`, or `hkc/checker.txt` off its form or the statement.
+/// `repin`, `hkc/checker.txt` off its form or, for the pinned
+/// build, the statement, or `HEKA_CHECK_UNPINNED` refused.
 pub fn plan(project: &Project, repin: &[String]) -> Result<Plan, String> {
     let Some(target) = project.target() else {
         return Err(String::from(
@@ -323,7 +337,18 @@ pub fn plan(project: &Project, repin: &[String]) -> Result<Plan, String> {
     pinned(target, "heka-rt", heka_rt::VERSION)?;
 
     let builds = Builds::load()?;
-    let (files, instances) = emit(project, target, repin, &builds)?;
+    let unpinned = Unpinned::named()?;
+
+    let checker = match &unpinned {
+        Some(unpinned) => unpinned.recorded(),
+        None => {
+            builds.held()?;
+
+            builds.digest().to_owned()
+        }
+    };
+
+    let (files, instances) = emit(project, target, repin, &fingerprints(), &checker)?;
     let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
 
     let mut made = Vec::with_capacity(files.len());
@@ -352,6 +377,7 @@ pub fn plan(project: &Project, repin: &[String]) -> Result<Plan, String> {
         removed,
         instances,
         builds,
+        unpinned,
         target_directory: target.target_directory().to_path_buf(),
         artifacts: target.artifacts().to_path_buf(),
     })
@@ -437,7 +463,8 @@ fn emit(
     project: &Project,
     target: &Target,
     repin: &[String],
-    builds: &Builds,
+    statement: &str,
+    checker: &str,
 ) -> Result<(Vec<File>, Vec<Evidence>), String> {
     let version = env!("CARGO_PKG_VERSION");
     let out = target.out();
@@ -535,9 +562,8 @@ fn emit(
         }
 
         let mut entry = format!(
-            "{head}program-id = \"{id}\"\n{digests}statement = \"{}\"\nchecker = \"{}\"\n",
-            builds.statement(),
-            builds.digest()
+            "{head}program-id = \"{id}\"\n{digests}statement = \"{statement}\"\n\
+             checker = \"{checker}\"\n"
         );
 
         if unsafe_hints > 0 {

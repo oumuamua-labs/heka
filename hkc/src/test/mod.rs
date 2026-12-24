@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use heka_rt::field::Tower;
 
 use crate::diag::Diagnostic;
-use crate::emit::{self, File};
+use crate::emit::{self, File, Plan};
 use crate::eval::assembly::vectors::{self, Fill};
 use crate::eval::assembly::{Assembly, Misfit};
 use crate::eval::value::Value;
@@ -97,7 +97,7 @@ pub struct Evaluated {
 /// Package or harness file `hkc test` refuses, instance failing
 /// to compile, vector the evaluator cannot run, evaluator
 /// refusing every vector, or `stage-run` departing from it.
-pub fn harness(project: &Project, options: &Options) -> Result<File, String> {
+pub fn harness(project: &Project, plan: &Plan, options: &Options) -> Result<File, String> {
     let Some(target) = project.target() else {
         return Err(String::from(
             "error: virtual manifest names no package to test\n",
@@ -105,8 +105,6 @@ pub fn harness(project: &Project, options: &Options) -> Result<File, String> {
     };
 
     let manifest = target.dir().join("Cargo.toml");
-
-    let plan = emit::plan(project, &[])?;
 
     let mut pending = plan.pending().peekable();
 

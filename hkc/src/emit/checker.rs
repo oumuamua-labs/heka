@@ -21,6 +21,8 @@ const HEKATE: &str = "hekate";
 
 const VARIABLE: &str = "HEKA_CHECK";
 
+const UNPINNED: &str = "HEKA_CHECK_UNPINNED";
+
 const ACCEPTED: &str = "accepted";
 
 const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -59,8 +61,12 @@ const SOURCE: &str = "note: HEKA_CHECK names a heka-check that `lake build heka-
 const REPIN: &str = "note: formal/tools/reproducible.sh builds heka-check twice and \
                      names the lines hkc/checker.txt lacks\n";
 
-/// The heka-check builds hkc runs, by platform, and the
-/// statement fingerprints and hekate model they come from.
+const FEATURE: &str = "note: hkc built with `--features unpinned-checker` runs \
+                       whichever heka-check HEKA_CHECK_UNPINNED names, off hkc's pin\n";
+
+/// Pinned heka-check builds, by platform, and the statement
+/// fingerprints and hekate model they come from, which hkc
+/// runs unless `HEKA_CHECK_UNPINNED` names a local build.
 pub(super) struct Builds {
     statement: &'static str,
     platforms: Vec<(&'static str, &'static str)>,
@@ -71,7 +77,7 @@ impl Builds {
     /// Reads the pins of `hkc/checker.txt`.
     ///
     /// # Errors
-    /// A malformed or repeated line, or a missing or stale pin.
+    /// A malformed or repeated line, or a missing pin.
     pub(super) fn load() -> Result<Self, String> {
         let mut statement = None;
         let mut hekate = None;
@@ -117,15 +123,6 @@ impl Builds {
             ));
         };
 
-        let fingerprints = sha256(FINGERPRINTS);
-
-        if statement != fingerprints {
-            return Err(format!(
-                "error: hkc/checker.txt pins heka-check built from statement fingerprints \
-                 {statement}, and formal/fingerprints.txt hashes to {fingerprints}\n{REPIN}"
-            ));
-        }
-
         Ok(Self {
             statement,
             platforms,
@@ -133,9 +130,23 @@ impl Builds {
         })
     }
 
-    /// SHA-256 of the statement fingerprints.
-    pub(super) fn statement(&self) -> &str {
-        self.statement
+    /// Holds the pinned builds to the statement
+    /// fingerprints hkc embeds, which they come from.
+    ///
+    /// # Errors
+    /// The pins name other statement fingerprints.
+    pub(super) fn held(&self) -> Result<(), String> {
+        let fingerprints = fingerprints();
+
+        if self.statement != fingerprints {
+            return Err(format!(
+                "error: hkc/checker.txt pins heka-check built from statement fingerprints \
+                 {}, and formal/fingerprints.txt hashes to {fingerprints}\n{REPIN}",
+                self.statement
+            ));
+        }
+
+        Ok(())
     }
 
     /// SHA-256 of `hkc/checker.txt`, which names
@@ -158,8 +169,9 @@ impl Builds {
     }
 }
 
-/// The pinned build kept in hkc's cache, and the
-/// private directory each instance's inputs go to.
+/// heka-check hkc runs, the pinned build kept in its cache or
+/// a copy of the local build `HEKA_CHECK_UNPINNED` names, and
+/// the private directory each instance's inputs go to.
 pub(super) struct Checker {
     path: PathBuf,
     scratch: TempDir,
@@ -181,14 +193,7 @@ impl Checker {
             ));
         };
 
-        let Some(cache) = cache() else {
-            return Err(String::from(
-                "error: HOME is unset, and hkc keeps heka-check under it\n",
-            ));
-        };
-
-        fs::create_dir_all(&cache)
-            .map_err(|error| format!("error: cannot make {}: {error}\n", cache.display()))?;
+        let cache = created_cache()?;
 
         let path = cache.join(format!("heka-check-{pinned}"));
         let kept = holds(&path, pinned)?;
@@ -202,6 +207,39 @@ impl Checker {
         let scratch = tempfile::tempdir().map_err(|error| {
             format!("error: cannot make a directory for heka-check's input: {error}\n")
         })?;
+
+        Ok(Self { path, scratch })
+    }
+
+    /// Runs a copy, in hkc's cache, of the build `unpinned` names.
+    ///
+    /// # Errors
+    /// HOME unset, the copy fails, or the file changed
+    /// since `hkc build` hashed it for the lock.
+    pub(super) fn unpinned(unpinned: &Unpinned) -> Result<Self, String> {
+        let cache = created_cache()?;
+
+        let scratch = tempfile::tempdir_in(&cache).map_err(|error| {
+            format!(
+                "error: cannot make directory for heka-check in {}: {error}\n",
+                cache.display()
+            )
+        })?;
+
+        let (copy, actual) = copied(&unpinned.path, UNPINNED, scratch.path())?;
+
+        if actual != unpinned.sha256 {
+            return Err(format!(
+                "error: heka-check at {} hashed to {} for heka.lock and to {actual} \
+                 when copied to run, changing while hkc built\n",
+                unpinned.path.display(),
+                unpinned.sha256
+            ));
+        }
+
+        let path = scratch.path().join("heka-check");
+
+        keep(copy, &path)?;
 
         Ok(Self { path, scratch })
     }
@@ -264,6 +302,59 @@ impl Checker {
     }
 }
 
+/// Local heka-check `HEKA_CHECK_UNPINNED` names, run
+/// off the pin, with the SHA-256 the lock records of it.
+pub(super) struct Unpinned {
+    path: PathBuf,
+    sha256: String,
+}
+
+impl Unpinned {
+    /// Hashes the build `HEKA_CHECK_UNPINNED` names,
+    /// none where the variable is unset.
+    ///
+    /// # Errors
+    /// The variable set in an hkc built without the
+    /// `unpinned-checker` feature or set beside
+    /// `HEKA_CHECK`, or the file it names unreadable.
+    pub(super) fn named() -> Result<Option<Self>, String> {
+        let named = unpinned(
+            cfg!(feature = "unpinned-checker"),
+            env::var_os(VARIABLE).is_some(),
+            env::var_os(UNPINNED).map(PathBuf::from),
+        )?;
+
+        let Some(path) = named else {
+            return Ok(None);
+        };
+
+        let sha256 = file_sha256(&path).map_err(|error| unreadable(&path, UNPINNED, &error))?;
+
+        Ok(Some(Self { path, sha256 }))
+    }
+
+    /// Checker the lock records for each entry this build checks.
+    pub(super) fn recorded(&self) -> String {
+        format!("unpinned {}", self.sha256)
+    }
+
+    /// Warning each `hkc build` that runs this build prints.
+    pub(super) fn warning(&self) -> String {
+        format!(
+            "warning: {UNPINNED} names heka-check at {}, SHA-256 {}, which runs off hkc's pin \
+             for local development, and heka.lock records each entry it checks as unpinned\n",
+            self.path.display(),
+            self.sha256
+        )
+    }
+}
+
+/// SHA-256 of the statement fingerprints hkc embeds,
+/// which each lock entry records.
+pub(super) fn fingerprints() -> String {
+    sha256(FINGERPRINTS)
+}
+
 pub(super) fn sha256(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
@@ -311,8 +402,40 @@ pub(super) fn record_accepted(entry: &str) -> Result<(), String> {
     })
 }
 
+fn unpinned(
+    feature: bool,
+    pinned: bool,
+    named: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    match named {
+        None => Ok(None),
+        Some(path) if !feature => Err(format!(
+            "error: {UNPINNED} names heka-check at {}, and this hkc, built without \
+             its `unpinned-checker` feature, runs only its pinned build\n{FEATURE}",
+            path.display()
+        )),
+        Some(_) if pinned => Err(format!(
+            "error: both {VARIABLE} and {UNPINNED} name heka-check, and hkc runs only one\n"
+        )),
+        Some(path) => Ok(Some(path)),
+    }
+}
+
 fn cache() -> Option<PathBuf> {
     env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache").join("hkc"))
+}
+
+fn created_cache() -> Result<PathBuf, String> {
+    let Some(cache) = cache() else {
+        return Err(String::from(
+            "error: HOME is unset, and hkc keeps heka-check under it\n",
+        ));
+    };
+
+    fs::create_dir_all(&cache)
+        .map_err(|error| format!("error: cannot make {}: {error}\n", cache.display()))?;
+
+    Ok(cache)
 }
 
 fn holds(path: &Path, pinned: &str) -> Result<bool, String> {
@@ -334,34 +457,19 @@ fn taken(
     cache: &Path,
     path: &Path,
 ) -> Result<(), String> {
-    let mut file = fs::File::open(source).map_err(|error| {
-        format!(
-            "error: cannot read heka-check at {}, which {VARIABLE} names: {error}\n",
-            source.display()
-        )
-    })?;
+    let (copy, actual) = match kept {
+        true => {
+            let actual =
+                file_sha256(source).map_err(|error| unreadable(source, VARIABLE, &error))?;
 
-    let mut partial = match kept {
-        true => None,
-        false => Some(temporary(cache).map_err(|error| {
-            format!(
-                "error: cannot make a file in {}: {error}\n",
-                cache.display()
-            )
-        })?),
+            (None, actual)
+        }
+        false => {
+            let (copy, actual) = copied(source, VARIABLE, cache)?;
+
+            (Some(copy), actual)
+        }
     };
-
-    let actual = match partial.as_mut() {
-        Some(partial) => hashed(&mut file, partial),
-        None => hashed(&mut file, &mut io::sink()),
-    }
-    .map_err(|error| {
-        format!(
-            "error: cannot copy heka-check from {} into {}: {error}\n",
-            source.display(),
-            cache.display()
-        )
-    })?;
 
     if actual != pinned {
         return Err(format!(
@@ -371,13 +479,8 @@ fn taken(
         ));
     }
 
-    match partial {
-        Some(partial) => partial.persist(path).map(drop).map_err(|error| {
-            format!(
-                "error: cannot keep heka-check at {}: {error}\n",
-                path.display()
-            )
-        }),
+    match copy {
+        Some(copy) => keep(copy, path),
         None => Ok(()),
     }
 }
@@ -419,12 +522,48 @@ fn fetched(pinned: &str, platform: &str, cache: &Path, path: &Path) -> Result<()
         ));
     }
 
-    partial.persist(path).map(drop).map_err(|error| {
+    keep(partial, path)
+}
+
+fn copied(
+    source: &Path,
+    variable: &str,
+    directory: &Path,
+) -> Result<(NamedTempFile, String), String> {
+    let mut file = fs::File::open(source).map_err(|error| unreadable(source, variable, &error))?;
+
+    let mut copy = temporary(directory).map_err(|error| {
+        format!(
+            "error: cannot make a file in {}: {error}\n",
+            directory.display()
+        )
+    })?;
+
+    let actual = hashed(&mut file, &mut copy).map_err(|error| {
+        format!(
+            "error: cannot copy heka-check from {} into {}: {error}\n",
+            source.display(),
+            directory.display()
+        )
+    })?;
+
+    Ok((copy, actual))
+}
+
+fn keep(copy: NamedTempFile, path: &Path) -> Result<(), String> {
+    copy.persist(path).map(drop).map_err(|error| {
         format!(
             "error: cannot keep heka-check at {}: {error}\n",
             path.display()
         )
     })
+}
+
+fn unreadable(source: &Path, variable: &str, error: &io::Error) -> String {
+    format!(
+        "error: cannot read heka-check at {}, which {variable} names: {error}\n",
+        source.display()
+    )
 }
 
 #[cfg(unix)]
@@ -467,4 +606,48 @@ fn sha256_hex(digest: &str) -> bool {
         && digest
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::unpinned;
+
+    #[test]
+    fn unpinned_unset_leaves_pin() {
+        for (feature, pinned) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(unpinned(feature, pinned, None), Ok(None));
+        }
+    }
+
+    #[test]
+    fn unpinned_refused_without_feature() {
+        for pinned in [false, true] {
+            let refused = unpinned(false, pinned, Some(PathBuf::from("local"))).unwrap_err();
+
+            assert!(
+                refused.contains("built without its `unpinned-checker` feature"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn unpinned_refused_beside_pinned_build() {
+        let refused = unpinned(true, true, Some(PathBuf::from("local"))).unwrap_err();
+
+        assert!(
+            refused.contains("both HEKA_CHECK and HEKA_CHECK_UNPINNED name heka-check"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn unpinned_taken_with_feature() {
+        assert_eq!(
+            unpinned(true, false, Some(PathBuf::from("local"))),
+            Ok(Some(PathBuf::from("local")))
+        );
+    }
 }

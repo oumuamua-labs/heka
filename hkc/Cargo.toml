@@ -13,6 +13,7 @@ publish = false
 [features]
 default = ["cli", "blake3"]
 cli = ["dep:clap"]
+unpinned-checker = []
 blake3 = ["hekate-program/blake3"]
 sha2 = ["hekate-program/sha2"]
 sha3 = ["hekate-program/sha3"]

@@ -254,11 +254,17 @@ fn printed(dir: &TempDir) -> String {
 }
 
 fn hkc(dir: &TempDir, args: &[&str]) -> Output {
+    let (named, unset) = match cfg!(feature = "unpinned-checker") {
+        true => ("HEKA_CHECK_UNPINNED", "HEKA_CHECK"),
+        false => ("HEKA_CHECK", "HEKA_CHECK_UNPINNED"),
+    };
+
     Command::new(env!("CARGO_BIN_EXE_hkc"))
         .args(args)
         .current_dir(dir.path())
         .env("HOME", dir.path().join("home"))
-        .env("HEKA_CHECK", checker())
+        .env(named, checker())
+        .env_remove(unset)
         .output()
         .unwrap()
 }
@@ -275,6 +281,18 @@ fn hkc_with_checker(dir: &TempDir, args: &[&str], checker: &Path) -> Output {
         .current_dir(dir.path())
         .env("HOME", dir.path().join("home"))
         .env("HEKA_CHECK", checker)
+        .env_remove("HEKA_CHECK_UNPINNED")
+        .output()
+        .unwrap()
+}
+
+fn hkc_unpinned(dir: &TempDir, args: &[&str], unpinned: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hkc"))
+        .args(args)
+        .current_dir(dir.path())
+        .env("HOME", dir.path().join("home"))
+        .env("HEKA_CHECK_UNPINNED", unpinned)
+        .env_remove("HEKA_CHECK")
         .output()
         .unwrap()
 }
@@ -311,12 +329,34 @@ fn downloading(dir: &TempDir, source: &Path) -> (String, PathBuf) {
 }
 
 #[cfg(unix)]
+fn decoyed(dir: &TempDir) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let decoys = dir.path().join("decoys");
+    let ran = dir.path().join("decoy-ran");
+    let decoy = decoys.join("heka-check");
+
+    fs::create_dir(&decoys).unwrap();
+    fs::write(&decoy, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        decoys.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+
+    (path, ran)
+}
+
+#[cfg(unix)]
 fn hkc_downloading(dir: &TempDir, args: &[&str], path: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hkc"))
         .args(args)
         .current_dir(dir.path())
         .env("HOME", dir.path().join("home"))
         .env_remove("HEKA_CHECK")
+        .env_remove("HEKA_CHECK_UNPINNED")
         .env("PATH", path)
         .output()
         .unwrap()
@@ -362,6 +402,24 @@ fn stdout(output: &Output) -> &str {
 
 fn stderr(output: &Output) -> &str {
     std::str::from_utf8(&output.stderr).unwrap()
+}
+
+fn unwarned(output: &Output) -> &str {
+    let said = stderr(output);
+
+    match cfg!(feature = "unpinned-checker") {
+        true => {
+            let (warning, rest) = said.split_once('\n').unwrap_or((said, ""));
+
+            assert!(
+                warning.starts_with("warning: HEKA_CHECK_UNPINNED names heka-check at "),
+                "{said}"
+            );
+
+            rest
+        }
+        false => said,
+    }
 }
 
 #[test]
@@ -688,7 +746,7 @@ fn build_exports_pinned_program_id() {
 #[test]
 fn build_lock_records_acceptance() {
     let dir = fib_project(INSTANCES);
-    let built = hkc(&dir, &["build"]);
+    let built = hkc_with_checker(&dir, &["build"], &checker());
 
     assert!(built.status.success(), "{}", stderr(&built));
 
@@ -723,7 +781,7 @@ fn build_refuses_missing_checker() {
 }
 
 #[test]
-fn build_refuses_unpinned_checker() {
+fn build_refuses_named_checker_off_pin() {
     let dir = fib_project(INSTANCES);
     let impostor = Path::new(env!("CARGO_BIN_EXE_hkc"));
     let refused = hkc_with_checker(&dir, &["build"], impostor);
@@ -741,7 +799,7 @@ fn build_refuses_unpinned_checker() {
 #[test]
 fn build_skips_checker_on_instances_this_machine_accepted() {
     let dir = fib_project(INSTANCES);
-    let built = hkc(&dir, &["build"]);
+    let built = hkc_with_checker(&dir, &["build"], &checker());
 
     assert!(built.status.success(), "{}", stderr(&built));
 
@@ -765,30 +823,17 @@ fn build_skips_checker_on_instances_this_machine_accepted() {
 #[cfg(unix)]
 #[test]
 fn build_runs_checker_it_hashed() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = fib_project(INSTANCES);
 
     fs::copy(checker(), dir.path().join("heka-check")).unwrap();
 
-    let decoys = dir.path().join("decoys");
-    let ran = dir.path().join("decoy-ran");
-    let decoy = decoys.join("heka-check");
-
-    fs::create_dir(&decoys).unwrap();
-    fs::write(&decoy, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
-    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let path = format!(
-        "{}:{}",
-        decoys.display(),
-        env::var("PATH").unwrap_or_default()
-    );
+    let (path, ran) = decoyed(&dir);
     let built = Command::new(env!("CARGO_BIN_EXE_hkc"))
         .args(["build"])
         .current_dir(dir.path())
         .env("HOME", dir.path().join("home"))
         .env("HEKA_CHECK", "heka-check")
+        .env_remove("HEKA_CHECK_UNPINNED")
         .env("PATH", path)
         .output()
         .unwrap();
@@ -803,7 +848,7 @@ fn build_runs_checker_it_hashed() {
 #[test]
 fn build_holds_named_checker_to_pin_beside_kept_build() {
     let dir = fib_project(INSTANCES);
-    let built = hkc(&dir, &["build"]);
+    let built = hkc_with_checker(&dir, &["build"], &checker());
 
     assert!(built.status.success(), "{}", stderr(&built));
 
@@ -823,6 +868,153 @@ fn build_holds_named_checker_to_pin_beside_kept_build() {
         "{}",
         stderr(&refused)
     );
+}
+
+#[cfg(feature = "unpinned-checker")]
+#[test]
+fn build_lock_records_unpinned_checker() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc_unpinned(&dir, &["build"], &checker());
+    let digest = sha256(&fs::read(checker()).unwrap());
+    let warned = format!(
+        "warning: HEKA_CHECK_UNPINNED names heka-check at {}, SHA-256 {digest}, \
+         which runs off hkc's pin",
+        checker().display()
+    );
+
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(stderr(&built).contains(&warned), "{}", stderr(&built));
+
+    let recorded = format!("checker = \"unpinned {digest}\"\n");
+
+    assert!(
+        contents(&dir, "heka.lock").contains(&recorded),
+        "{}",
+        contents(&dir, "heka.lock")
+    );
+}
+
+#[cfg(feature = "unpinned-checker")]
+#[test]
+fn build_rechecks_unpinned_acceptance_with_pin() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc_unpinned(&dir, &["build"], &checker());
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let lock = contents(&dir, "heka.lock");
+    let absent = dir.path().join("absent");
+    let refused = hkc_with_checker(&dir, &["build"], &absent);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains(&format!("cannot read heka-check at {}", absent.display())),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(contents(&dir, "heka.lock"), lock);
+}
+
+#[cfg(all(unix, feature = "unpinned-checker"))]
+#[test]
+fn build_rechecks_with_second_unpinned_checker() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fib_project(INSTANCES);
+    let built = hkc_unpinned(&dir, &["build"], &checker());
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let ran = dir.path().join("second-ran");
+    let second = dir.path().join("second-heka-check");
+
+    fs::write(
+        &second,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nexec '{}' \"$@\"\n",
+            ran.display(),
+            checker().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&second, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rebuilt = hkc_unpinned(&dir, &["build"], &second);
+    let recorded = format!(
+        "checker = \"unpinned {}\"\n",
+        sha256(&fs::read(&second).unwrap())
+    );
+
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    assert!(ran.exists(), "hkc took first build's acceptance for second");
+    assert!(
+        contents(&dir, "heka.lock").contains(&recorded),
+        "{}",
+        contents(&dir, "heka.lock")
+    );
+}
+
+#[cfg(feature = "unpinned-checker")]
+#[test]
+fn build_refuses_unpinned_beside_pinned_checker() {
+    let dir = fib_project(INSTANCES);
+    let refused = Command::new(env!("CARGO_BIN_EXE_hkc"))
+        .args(["build"])
+        .current_dir(dir.path())
+        .env("HOME", dir.path().join("home"))
+        .env("HEKA_CHECK", checker())
+        .env("HEKA_CHECK_UNPINNED", checker())
+        .output()
+        .unwrap();
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("both HEKA_CHECK and HEKA_CHECK_UNPINNED name heka-check"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!dir.path().join("heka.lock").exists());
+}
+
+#[cfg(all(unix, feature = "unpinned-checker"))]
+#[test]
+fn build_runs_unpinned_checker_it_hashed() {
+    let dir = fib_project(INSTANCES);
+
+    fs::copy(checker(), dir.path().join("heka-check")).unwrap();
+
+    let (path, ran) = decoyed(&dir);
+    let built = Command::new(env!("CARGO_BIN_EXE_hkc"))
+        .args(["build"])
+        .current_dir(dir.path())
+        .env("HOME", dir.path().join("home"))
+        .env("HEKA_CHECK_UNPINNED", "heka-check")
+        .env_remove("HEKA_CHECK")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(
+        !ran.exists(),
+        "hkc ran the heka-check on PATH, not the file it hashed"
+    );
+}
+
+#[cfg(not(feature = "unpinned-checker"))]
+#[test]
+fn build_refuses_unpinned_checker_without_feature() {
+    let dir = fib_project(INSTANCES);
+    let refused = hkc_unpinned(&dir, &["build"], &checker());
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("built without its `unpinned-checker` feature"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!dir.path().join("heka.lock").exists());
+    assert!(!dir.path().join("src/heka").exists());
 }
 
 #[cfg(unix)]
@@ -915,7 +1107,7 @@ fn build_refuses_link_toward_artifacts() {
 #[test]
 fn build_check_reruns_checker_on_every_entry() {
     let dir = fib_project(INSTANCES);
-    let built = hkc(&dir, &["build"]);
+    let built = hkc_with_checker(&dir, &["build"], &checker());
 
     assert!(built.status.success(), "{}", stderr(&built));
 
@@ -1231,7 +1423,7 @@ fn test_refuses_unbuilt_package() {
 
     assert!(!output.status.success());
     assert!(
-        stderr(&output).starts_with(
+        unwarned(&output).starts_with(
             "error: `hkc build` would change these files, and `hkc test` tests them as written:\n"
         ),
         "{}",
@@ -1309,7 +1501,7 @@ fn test_refuses_unknown_instance() {
 
     assert!(!output.status.success());
     assert!(
-        stderr(&output).starts_with("error: `--instance fib_11` names no instance of "),
+        unwarned(&output).starts_with("error: `--instance fib_11` names no instance of "),
         "{}",
         stderr(&output)
     );
@@ -1999,7 +2191,7 @@ fn test_holds_accepted_listing() {
 
     assert!(!output.status.success());
     assert_eq!(
-        stderr(&output),
+        unwarned(&output),
         format!(
             "error: the evaluator refuses `accepted` vector 0, [\"8\"]\n\
              {seven}:4:3: error: `assert=` failed: the values differ\n\
@@ -2021,7 +2213,7 @@ fn test_holds_refused_listing() {
 
     assert!(!output.status.success());
     assert_eq!(
-        stderr(&output),
+        unwarned(&output),
         "error: the evaluator accepts `refused` vector 0, [\"7\"]\n\
          note: in instance `seven`\n"
     );
