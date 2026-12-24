@@ -16,10 +16,10 @@ G's node at the table's base, of a type whose values the trace holds (`context_n
 (`records_faces`, `find_index`), and `fits` types every column a record claims (`face_layout`,
 `tail_layout`).
 
-A committed value's placement then holds some fitting value of its node's type on every row of a
-trace Π's table holds on (`placed_some`). Its claims type its columns, its packed roots tie its
-bits to its word (`packed_vanish`), and the tails above its bits hold zero, each tail held by the
-group of roots `demanded` asks for (`tails_zero`).
+A committed value's placement then holds some fitting value of its node's type on every
+row of a trace Π's table holds on (`placed_some`). Its claims type its columns, its
+packed roots tie its bits to its word (`packed_vanish`), and the tails above its bits
+hold zero, each tail held by the group of roots `demandedClasses` asks for (`tails_zero`).
 -/
 
 @[expose] public section
@@ -87,6 +87,14 @@ theorem context_effects {g : Graph} {i k : ℕ} {t : Graph.Table} (ht : g.tables
   obtain ⟨hi, rfl⟩ := List.getElem?_eq_some_iff.mp ht
   simp only [Context.of, base, List.getElem?_toArray]
   rw [flatMap_getElem?_sum Graph.Table.effects g.tables i k hi hk, List.getElem?_eq_getElem hk]
+
+/-- G's call `k` of table `i`, by its global index. -/
+theorem context_calls {g : Graph} {i k : ℕ} {t : Graph.Table} (ht : g.tables[i]? = some t)
+    (hk : k < t.calls.length) :
+    (Context.of g).calls[(base g i).calls + k]? = some t.calls[k] := by
+  obtain ⟨hi, rfl⟩ := List.getElem?_eq_some_iff.mp ht
+  simp only [Context.of, base, List.getElem?_toArray]
+  rw [flatMap_getElem?_sum Graph.Table.calls g.tables i k hi hk, List.getElem?_eq_getElem hk]
 
 /-- `types` accepted: every node of G of a type whose values the trace holds. -/
 theorem types_arith {g : Graph} (h : types g = .ok ()) {t : Graph.Table} (ht : t ∈ g.tables)
@@ -169,6 +177,7 @@ theorem records_faces {cx : Context} {index : ℕ} {table : Graph.Table} {b : Ce
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, hrows, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp h
   rw [require_ok, beq_iff_eq] at hrows
@@ -191,19 +200,54 @@ theorem records_blocks {cx : Context} {index : ℕ} {table : Graph.Table} {b : C
   intro l hl
   simpa using hb l hl
 
+/-- Where `records` accepts, the seat's loop and call
+records are the table's loops and calls, in order. -/
+theorem records_index {cx : Context} {index : ℕ} {table : Graph.Table} {b : Certificate.Body}
+    (h : records cx index table b = .ok ()) :
+    b.loops.map (·.index) = List.range' (base cx.graph index).loops table.loops.length ∧
+      b.calls.map (·.index) = List.range' (base cx.graph index).calls table.calls.length := by
+  unfold records at h
+  simp only at h
+  obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, h3, -⟩ := bind_ok.mp h
+  rw [require_ok, beq_iff_eq] at h1 h3
+  exact ⟨h1, h3⟩
+
+/-- `records` accepted gives the certificate one loop record per loop of the table. -/
+theorem records_loops {cx : Context} {index : ℕ} {table : Graph.Table} {b : Certificate.Body}
+    (h : records cx index table b = .ok ()) : b.loops.length = table.loops.length := by
+  have := congrArg List.length (records_index h).1
+  simpa using this
+
+/-- Where `records` accepts, the demand of every group of roots names an object of the table. -/
+theorem records_names {cx : Context} {index : ℕ} {table : Graph.Table} {b : Certificate.Body}
+    (h : records cx index table b = .ok ()) :
+    ∀ r ∈ b.roots, cx.names table (base cx.graph index) table.nodes.length table.effects.length
+      table.calls.length b.tails.length r.demand = true := by
+  unfold records at h
+  simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
+  intro r hr
+  have hx := forIn_each (by yields) h r hr
+  obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, hn, -⟩ := bind_ok.mp hx
+  rw [require_ok] at hn
+  exact hn
+
 end Records
 
 section Claims
-
-theorem forM_each {α : Type} {f : α → Except Refusal Unit} :
-    ∀ {l : List α}, l.forM f = .ok () → ∀ x ∈ l, f x = .ok ()
-  | [], _, x, hx => by cases hx
-  | a :: l, h, x, hx => by
-    change (f a >>= fun _ => l.forM f) = Except.ok () at h
-    obtain ⟨⟨⟩, ha, h⟩ := bind_ok.mp h
-    rcases List.mem_cons.mp hx with rfl | hx
-    · exact ha
-    · exact forM_each h x hx
 
 /-- `fits` accepted: every claim's column inside the table and of a type its fit accepts. -/
 theorem fits_claim {table : ℕ} {layout : List ColumnType} {first width : ℕ} {cs : List Claim}
@@ -286,7 +330,7 @@ theorem packed_template {env : Env} {o : Certificate.Offsets} {faces : Array Fac
       wants = [[whole o w (((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0))
         false + pack ((List.range p.count).map fun j => column o (p.first + j) false)]] := by
   unfold groupTemplates at h
-  simp only [hk, hd] at h
+  simp only [hk, hd, Env.faceAt_eq, Env.nodes_getElem?] at h
   split at h
   · rename_i p hp
     split at h
@@ -311,11 +355,12 @@ theorem tail_template {env : Env} {o : Certificate.Offsets} {faces : Array Faces
     exact ⟨first, count, hz, h.symm⟩
   · cases h
 
-/-- `demanded` accepted: each tail C names has a group of tail roots. -/
-theorem demanded_tails {env : Env} {lv : Liveness} {entries : Array (Option Lowered)}
-    (h : demanded env lv entries = .ok ()) {t : ℕ} (ht : t < env.body.tails.length) :
+/-- Where `demandedClasses` accepts, each tail C names has a group of tail roots. -/
+theorem demandedClasses_tails {env : Env} {cl : ClassLiveness}
+    {entries : Array (Option Lowered)} (h : demandedClasses env cl entries = .ok ()) {t : ℕ}
+    (ht : t < env.body.tails.length) :
     ∃ r ∈ env.body.roots, r.kind = .tail ∧ r.demand = .tail t := by
-  unfold demanded at h
+  unfold demandedClasses at h
   simp only at h
   obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp h
   have hx := forIn_each (by yields) hloop (env.body.tails[t], t)
@@ -323,14 +368,12 @@ theorem demanded_tails {env : Env} {lv : Liveness} {entries : Array (Option Lowe
       rw [List.mem_iff_getElem]
       exact ⟨t, by simpa using ht, by simp⟩)
   obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hx
-  rw [require_ok, List.any_eq_true] at hreq
-  obtain ⟨r, hr, hkd⟩ := hreq
-  simp only [Bool.and_eq_true, beq_iff_eq] at hkd
-  exact ⟨r, hr, hkd.1, hkd.2⟩
+  rw [require_ok, rootsSet_contains] at hreq
+  exact hreq
 
-/-- Every tail C names holds zero on every row of a trace Π's table holds on: its group of tail
-roots `demanded` asks for packs its bits, which are `Bit` columns, to zero. -/
-theorem tails_zero {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+/-- Every tail C names holds zero on every row of a trace Π's table holds on: its group of
+tail roots `demandedClasses` asks for packs its bits, which are `Bit` columns, to zero. -/
+theorem tails_zero {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
     {faces : Array Faces} {entries : Array (Option Lowered)} {P : ℕ → ℕ → GF256} {nv : ℕ}
     {pub : List GF256} (hP : t.Holds P nv pub) (hx : t.ExpanderFits)
     (hl : t.virtualLayout = expandedLayout t)
@@ -338,14 +381,14 @@ theorem tails_zero {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offs
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
           ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) row) p = 0)
-    (hdem : demanded env lv entries = .ok ())
+    (hdem : demandedClasses env cl entries = .ok ())
     (hbits : ∀ z ∈ env.body.tails, ∀ j, j < z.2 →
       t.virtualLayout[o.columns + (z.1 + j)]? = some .bit) :
     ∀ z ∈ env.body.tails, ∀ j, j < z.2 → ∀ r, r < 2 ^ nv →
       t.virtualTrace P (o.columns + (z.1 + j)) r = 0 := by
   intro z hz j hj r hr
   obtain ⟨idx, hidx, rfl⟩ := List.getElem_of_mem hz
-  obtain ⟨rt, hrt, hkind, hdemand⟩ := demanded_tails hdem hidx
+  obtain ⟨rt, hrt, hkind, hdemand⟩ := demandedClasses_tails hdem hidx
   obtain ⟨wants, hwants, w, hw, hpw, hvan⟩ :=
     hgroups rt hrt (fun m hk' _ => by rw [hkind] at hk'; cases hk')
   obtain ⟨first, count, hz', rfl⟩ := tail_template hkind hdemand hwants
@@ -394,7 +437,7 @@ theorem packed_vanish {env : Env} {o : Certificate.Offsets} {faces : Array Faces
 /-- A committed value's placement holds, on every row of a trace Π's table holds on, some value
 of its node's type that fits it: its claims type its columns, its packed roots and its tails'
 roots vanish there. -/
-theorem placed_some {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+theorem placed_some {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
     {faces : Array Faces} {entries : Array (Option Lowered)} {P : ℕ → ℕ → GF256} {nv : ℕ}
     {pub : List GF256} (hP : t.Holds P nv pub) (hx : t.ExpanderFits)
     (hl : t.virtualLayout = expandedLayout t)
@@ -404,7 +447,7 @@ theorem placed_some {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Off
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
           ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) row) p = 0)
-    (hdem : demanded env lv entries = .ok ()) {width : ℕ}
+    (hdem : demandedClasses env cl entries = .ok ()) {width : ℕ}
     (hfits : ∀ cs ∈ claims env.cx env.body,
       fits env.index t.virtualLayout o.columns width cs = .ok ())
     (hinc : increasing (env.body.faces.map (·.index)) = true)
@@ -440,5 +483,83 @@ theorem placed_some {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Off
   exact arith_bits_le (harith node (List.mem_of_getElem? hnode))
 
 end Placements
+
+/-- Where `ordered` accepts, a call runs in a loop of its table, returns into nodes of its
+table in its own loop, and reads nodes evaluated before its results and its block's end. -/
+theorem ordered_call {index : ℕ} {table : Graph.Table} {base : Base}
+    (h : ordered index table base = .ok ()) {k : ℕ} {c : Graph.Call}
+    (hc : table.calls[k]? = some c) :
+    (∀ l, c.owner = some l → base.loops ≤ l ∧ l < base.loops + table.loops.length) ∧
+    base.nodes ≤ c.results.1 ∧ c.results.1 + c.results.2 ≤ base.nodes + table.nodes.length ∧
+    (∀ m, Graph.Arg.node m ∈ c.args → base.nodes ≤ m ∧ m < c.results.1 ∧
+      (c.owner = none → m < base.nodes + table.nodes.length) ∧
+      ∀ l L, c.owner = some l → table.loops[l - base.loops]? = some L →
+        m < L.nodes.1 + L.nodes.2) ∧
+    ∀ n, c.results.1 ≤ n → n < c.results.1 + c.results.2 →
+      scope table n = c.owner.map (· - base.loops) := by
+  unfold ordered at h
+  simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, h3, -⟩ := bind_ok.mp h
+  have hx := forIn_each (by yields) h3 (c, k) (List.mem_zipIdx_iff_getElem?.mpr hc)
+  simp only at hx
+  obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, h2, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, h4, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, h5, -⟩ := bind_ok.mp hx
+  rw [require_ok] at h1 h2 h4 h5
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
+  rw [List.all_eq_true] at h4 h5
+  refine ⟨fun l hl => by simpa [hl] using h1, h2.1, h2.2, fun m hm => ?_, fun n h1n h2n => ?_⟩
+  · have hmm := h4 _ hm
+    cases ho : c.owner with
+    | none =>
+      simp only [ho, Bool.and_eq_true, decide_eq_true_eq, lt_min_iff] at hmm
+      exact ⟨hmm.1, hmm.2.1, fun _ => hmm.2.2, fun l L hl => by cases hl⟩
+    | some l =>
+      simp only [ho, Bool.and_eq_true, decide_eq_true_eq, lt_min_iff] at hmm
+      refine ⟨hmm.1, hmm.2.1, fun h => (by cases h), fun l' L hl hL => ?_⟩
+      cases hl
+      have := hmm.2.2
+      rw [hL] at this
+      simpa using this
+  · have hmem : n ∈ List.range' c.results.1 c.results.2 :=
+      List.mem_range'.mpr ⟨n - c.results.1, by omega, by omega⟩
+    simpa using h5 n hmem
+
+/-- Where `ordered` accepts, an effect runs in a loop of its table, and reads nodes of
+its table evaluated before G's block runs it, by its position and its block's end. -/
+theorem ordered_effect {index : ℕ} {table : Graph.Table} {base : Base}
+    (h : ordered index table base = .ok ()) {k : ℕ} {e : Graph.Effect}
+    (he : table.effects[k]? = some e) :
+    (∀ l, e.owner = some l → base.loops ≤ l ∧ l < base.loops + table.loops.length) ∧
+    ∀ m, Graph.Arg.node m ∈ e.args → base.nodes ≤ m ∧ m < e.after ∧
+      (e.owner = none → m < base.nodes + table.nodes.length) ∧
+      ∀ l L, e.owner = some l → table.loops[l - base.loops]? = some L →
+        m < L.nodes.1 + L.nodes.2 := by
+  unfold ordered at h
+  simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp h
+  have hx := forIn_each (by yields) h2 (e, k) (List.mem_zipIdx_iff_getElem?.mpr he)
+  obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, h3, -⟩ := bind_ok.mp hx
+  rw [require_ok] at h1 h3
+  refine ⟨fun l hl => ?_, fun m hm => ?_⟩
+  · simpa [hl] using h1
+  · rw [List.all_eq_true] at h3
+    have hmm := h3 _ hm
+    cases ho : e.owner with
+    | none =>
+      simp only [ho, Bool.and_eq_true, decide_eq_true_eq, lt_min_iff] at hmm
+      exact ⟨hmm.1, hmm.2.1, fun _ => hmm.2.2, fun l L hl => by cases hl⟩
+    | some l =>
+      simp only [ho, Bool.and_eq_true, decide_eq_true_eq, lt_min_iff] at hmm
+      refine ⟨hmm.1, hmm.2.1, fun h => (by cases h), fun l' L hl hL => ?_⟩
+      cases hl
+      have := hmm.2.2
+      rw [hL] at this
+      simpa using this
 
 end Heka.Sound

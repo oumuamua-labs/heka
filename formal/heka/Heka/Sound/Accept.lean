@@ -143,6 +143,64 @@ theorem flatMapM_ok_mem {α β ε : Type} {f : α → Except ε (List β)} :
         · obtain ⟨ws, hws, hsub⟩ := flatMapM_ok_mem hrest x hx
           exact ⟨ws, hws, fun z hz => List.mem_append_right _ (hsub z hz)⟩
 
+/-- Each result `flatMapM` gives comes from one element's results. -/
+theorem flatMapM_mem {α β ε : Type} {f : α → Except ε (List β)} :
+    ∀ {l : List α} {ys : List β}, l.flatMapM f = .ok ys →
+      ∀ y ∈ ys, ∃ x ∈ l, ∃ zs, f x = .ok zs ∧ y ∈ zs
+  | [], ys, h => by
+    simp only [List.flatMapM_nil, pure, Except.pure, Except.ok.injEq] at h
+    subst h
+    intro y hy
+    cases hy
+  | a :: l, ys, h => by
+    simp only [List.flatMapM_cons, bind, Except.bind] at h
+    split at h
+    · cases h
+    · rename_i zs hzs
+      split at h
+      · cases h
+      · rename_i rest hrest
+        simp only [pure, Except.pure, Except.ok.injEq] at h
+        subst h
+        intro y hy
+        rcases List.mem_append.mp hy with hy | hy
+        · exact ⟨a, List.mem_cons_self, zs, hzs, hy⟩
+        · obtain ⟨x, hx, ws, hws, hyw⟩ := flatMapM_mem hrest y hy
+          exact ⟨x, List.mem_cons_of_mem _ hx, ws, hws, hyw⟩
+
+theorem foldl_max_ge {α : Type} (h : α → ℕ) :
+    ∀ (l : List α) (init : ℕ), init ≤ l.foldl (fun m x => max m (h x)) init
+  | [], _ => le_rfl
+  | x :: l, init => (le_max_left init (h x)).trans (foldl_max_ge h l _)
+
+theorem foldl_max_le {α : Type} (h : α → ℕ) {b : ℕ} :
+    ∀ (l : List α) (init : ℕ), init ≤ b → (∀ x ∈ l, h x ≤ b) →
+      l.foldl (fun m x => max m (h x)) init ≤ b
+  | [], _, hi, _ => hi
+  | x :: l, init, hi, hl => foldl_max_le h l _ (max_le hi (hl x (by simp)))
+      (fun y hy => hl y (by simp [hy]))
+
+theorem le_foldl_max {α : Type} (h : α → ℕ) :
+    ∀ (l : List α) (init : ℕ) (x : α), x ∈ l → h x ≤ l.foldl (fun m x => max m (h x)) init
+  | [], _, _, hx => by simp at hx
+  | y :: l, init, x, hx => by
+    rcases List.mem_cons.mp hx with rfl | hx
+    · exact (le_max_right init (h x)).trans (foldl_max_ge h l _)
+    · exact le_foldl_max h l _ x hx
+
+theorem foldl_max_cases {α : Type} (h : α → ℕ) :
+    ∀ (l : List α) (init : ℕ), l.foldl (fun m x => max m (h x)) init = init ∨
+      ∃ x ∈ l, l.foldl (fun m x => max m (h x)) init = h x
+  | [], _ => .inl rfl
+  | y :: l, init => by
+    rcases foldl_max_cases h l (max init (h y)) with heq | ⟨x, hx, heq⟩
+    · simp only [List.foldl_cons]
+      rw [heq]
+      rcases le_total init (h y) with hle | hle
+      · exact .inr ⟨y, by simp, max_eq_right hle⟩
+      · exact .inl (max_eq_left hle)
+    · exact .inr ⟨x, by simp [hx], heq⟩
+
 /-- States a loop passes through, each step keeping every element of the state before: every
 element of a state is in every later one. -/
 theorem states_grow {β σ : Type} {ss : List σ} {mem : β → σ → Prop}
@@ -168,6 +226,21 @@ theorem states_grow {β σ : Type} {ss : List σ} {mem : β → σ → Prop}
       cases hs'
       exact hx
 
+/-- Property the first of states `ss` has and each step keeps holds of every state. -/
+theorem states_inv {σ : Type} {ss : List σ} {P : σ → Prop} {s0 : σ} (h0 : ss[0]? = some s0)
+    (hP : P s0) (hstep : ∀ (i : ℕ) s s', ss[i]? = some s → ss[i + 1]? = some s' → P s → P s') :
+    ∀ (i : ℕ) s, ss[i]? = some s → P s
+  | 0, s, hs => by
+    rw [h0] at hs
+    cases hs
+    exact hP
+  | i + 1, s, hs => by
+    have hi : i < ss.length := by
+      have := (List.getElem?_eq_some_iff.mp hs).1
+      omega
+    exact hstep i _ s (List.getElem?_eq_getElem hi) hs
+      (states_inv h0 hP hstep i _ (List.getElem?_eq_getElem hi))
+
 theorem mem_zipIdx_toList {A : Array α} {k : ℕ} (hk : k < A.size) :
     (A[k], k) ∈ A.toList.zipIdx := by
   rw [List.mem_iff_getElem]
@@ -178,6 +251,81 @@ theorem mem_zipIdx_of_getElem? {A : Array α} {k : ℕ} {a : α} (h : A[k]? = so
     (a, k) ∈ A.toList.zipIdx := by
   obtain ⟨hk, rfl⟩ := Array.getElem?_eq_some_iff.mp h
   exact mem_zipIdx_toList hk
+
+/-- Entries of two lists at one index are a pair of their `zip`. -/
+theorem zip_mem {α β : Type} {l₁ : List α} {l₂ : List β} {i : ℕ} {a : α} {c : β}
+    (h₁ : l₁[i]? = some a) (h₂ : l₂[i]? = some c) : (a, c) ∈ l₁.zip l₂ :=
+  List.mem_of_getElem? (List.getElem?_zip_eq_some.mpr ⟨h₁, h₂⟩)
+
+/-- List whose sorted form has no two equal neighbors has no duplicates. -/
+theorem nodup_of_mergeSort {l : List ℕ}
+    (h : ((l.mergeSort.zip l.mergeSort.tail).find? fun (a, b) => a == b) = none) : l.Nodup := by
+  have key : ∀ s : List ℕ, s.Pairwise (· ≤ ·) →
+      ((s.zip s.tail).find? fun (a, b) => a == b) = none → s.Nodup := by
+    intro s
+    induction s with
+    | nil => exact fun _ _ => List.nodup_nil
+    | cons a t ih =>
+      intro hs hz
+      rw [List.pairwise_cons] at hs
+      cases t with
+      | nil => exact List.nodup_singleton a
+      | cons b u =>
+        by_cases hab : a = b
+        · subst hab
+          simp at hz
+        · have hz' : (((b :: u).zip u).find? fun (a, b) => a == b) = none := by
+            simpa [List.find?_cons, hab] using hz
+          refine List.nodup_cons.mpr ⟨fun ha => hab ?_, ih hs.2 (by simpa using hz')⟩
+          have h1 : a ≤ b := hs.1 b List.mem_cons_self
+          rcases List.mem_cons.mp ha with h | h
+          · exact h
+          · have h2 : b ≤ a := (List.pairwise_cons.mp hs.2).1 a h
+            omega
+  exact (List.mergeSort_perm l _).nodup_iff.mp (key _ (List.pairwise_mergeSort' (· ≤ ·) l) h)
+
+/-- `noRepeats` holds exactly on the lists with no duplicates. -/
+theorem noRepeats_iff {l : List ℕ} : noRepeats l = true ↔ l.Nodup := by
+  unfold noRepeats
+  simp only [Option.isNone_iff_eq_none]
+  refine ⟨nodup_of_mergeSort, fun h => ?_⟩
+  have key : ∀ s : List ℕ, s.Nodup → ((s.zip s.tail).find? fun (a, b) => a == b) = none := by
+    intro s
+    induction s with
+    | nil => intro _; rfl
+    | cons a t ih =>
+      intro hs
+      cases t with
+      | nil => rfl
+      | cons b u =>
+        have hab : a ≠ b := fun hab => (List.nodup_cons.mp hs).1 (by simp [hab])
+        simpa [List.find?_cons, hab] using ih (List.nodup_cons.mp hs).2
+  exact key _ ((List.mergeSort_perm l _).nodup_iff.mpr h)
+
+/-- `validShape` decides `FixedShape.Valid`. -/
+theorem validShape_eq (t : ColumnType) (n : ℕ) (s : FixedShape) :
+    validShape t n s = decide (s.Valid t n) := by
+  cases s with
+  | sparse entries =>
+    rw [Bool.eq_iff_iff, decide_eq_true_iff]
+    simp [validShape, FixedShape.Valid, noRepeats_iff, and_assoc]
+  | _ => rfl
+
+/-- `validAll` decides `FixedColumn.ValidAll`. -/
+theorem validAll_eq (fixed : List FixedColumn) (layout : List ColumnType) (n : ℕ) :
+    validAll fixed layout n = decide (FixedColumn.ValidAll fixed layout n) := by
+  rw [Bool.eq_iff_iff, decide_eq_true_iff]
+  simp only [validAll, FixedColumn.ValidAll, Bool.and_eq_true, List.all_eq_true, noRepeats_iff,
+    List.forall_iff_forall_mem, List.getElem?_toArray]
+  refine and_congr (forall₂_congr fun f _ => ?_) Iff.rfl
+  unfold FixedColumn.Fits
+  cases layout[f.col]? <;> simp [validShape_eq]
+
+/-- `admits` holds where Π's shapes are valid at `2 ^ v` rows and its boundaries lie inside. -/
+theorem admits_iff {t : Table} {v : ℕ} :
+    admits t v = true ↔ FixedColumn.ValidAll t.fixed t.virtualLayout v ∧
+      ∀ b ∈ t.boundaries, b.row < 2 ^ v := by
+  simp [admits, validAll_eq]
 
 /-- The `j`-th element `P` picks out of `l` is some element of `l` with `j` picked before it. -/
 theorem exists_filter_index {l : List α} {P : α → Bool} {j : ℕ}
@@ -223,6 +371,26 @@ theorem foldlM_states {f : σ → α → Except ε σ} :
       obtain ⟨s, t, h1, h2, h3⟩ := hstep i (by simpa using hi)
       exact ⟨s, t, by simpa using h1, by simpa using h2, by simpa using h3⟩
 
+/-- `foldlM` accepts where each step accepts from a state an invariant holds of at its
+position, into a state it holds of at the next, and its result holds it at the end. -/
+theorem foldlM_ok {f : σ → α → Except ε σ} (I : ℕ → σ → Prop) :
+    ∀ {l : List α} (k : ℕ) {init : σ}, I k init →
+      (∀ i (hi : i < l.length) s, I (k + i) s → ∃ s', f s l[i] = .ok s' ∧ I (k + i + 1) s') →
+      ∃ res, l.foldlM f init = .ok res ∧ I (k + l.length) res
+  | [], k, init, hI, _ => ⟨init, rfl, hI⟩
+  | a :: l, k, init, hI, hstep => by
+    obtain ⟨s', hs', hI'⟩ := hstep 0 (by simp) init hI
+    obtain ⟨res, hres, hIres⟩ := foldlM_ok I (l := l) (k + 1) hI' fun i hi s hs => by
+      obtain ⟨s'', h1, h2⟩ := hstep (i + 1) (by simp; omega) s
+        (by rw [show k + (i + 1) = k + 1 + i by omega]; exact hs)
+      exact ⟨s'', h1, by rw [show k + 1 + i + 1 = k + (i + 1) + 1 by omega]; exact h2⟩
+    have hk : k + (a :: l).length = k + 1 + l.length := by
+      rw [List.length_cons]
+      omega
+    refine ⟨res, ?_, hk ▸ hIres⟩
+    rw [List.foldlM_cons]
+    exact bind_ok.mpr ⟨s', hs', hres⟩
+
 /-- A loop that keeps no state and never stops early, accepted: its body accepts each element. -/
 theorem forIn_each {l : List α} {f : α → Unit → Except ε (ForInStep Unit)}
     (hy : ∀ a s s', f a s ≠ .ok (.done s')) (h : forIn l () f = .ok ()) :
@@ -232,6 +400,26 @@ theorem forIn_each {l : List α} {f : α → Unit → Except ε (ForInStep Unit)
   obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem ha
   obtain ⟨s, s', _, _, hf⟩ := hstep i hi
   exact hf
+
+/-- `forM` accepted accepts each element. -/
+theorem forM_each {f : α → Except ε Unit} :
+    ∀ {l : List α}, l.forM f = .ok () → ∀ x ∈ l, f x = .ok ()
+  | [], _, x, hx => by cases hx
+  | a :: l, h, x, hx => by
+    change (f a >>= fun _ => l.forM f) = Except.ok () at h
+    obtain ⟨⟨⟩, ha, h⟩ := bind_ok.mp h
+    rcases List.mem_cons.mp hx with rfl | hx
+    · exact ha
+    · exact forM_each h x hx
+
+/-- `forM` accepts a list where it accepts each element. -/
+theorem forM_ok_of_each {f : α → Except ε Unit} :
+    ∀ {l : List α}, (∀ x ∈ l, f x = .ok ()) → l.forM f = .ok ()
+  | [], _ => rfl
+  | a :: l, h => by
+    change (f a >>= fun _ => l.forM f) = Except.ok ()
+    rw [h a (by simp)]
+    exact forM_ok_of_each fun x hx => h x (List.mem_cons_of_mem a hx)
 
 /-- A loop that ran to its end ran its body on each element, from some state. -/
 theorem forIn_ran {l : List α} {init res : σ} {f : α → σ → Except ε (ForInStep σ)}
@@ -329,5 +517,16 @@ theorem filterMapM_ok {f : α → Except ε (Option β)} :
       · exact ⟨some b, ho, fun b' hb' => by cases hb'; exact List.mem_cons_self⟩
       · obtain ⟨o', ho', hin⟩ := filterMapM_ok hrest a ha
         exact ⟨o', ho', fun b' hb' => List.mem_cons_of_mem _ (hin b' hb')⟩
+
+/-- Filter whose step on each element accepts with `g` of it accepts with the values `g` keeps. -/
+theorem filterMapM_eq {α β ε : Type} {f : α → Except ε (Option β)} {g : α → Option β} :
+    ∀ {l : List α}, (∀ a ∈ l, f a = .ok (g a)) → l.filterMapM f = .ok (l.filterMap g)
+  | [], _ => rfl
+  | a :: l, h => by
+    have ih := filterMapM_eq fun x hx => h x (List.mem_cons_of_mem _ hx)
+    rw [List.filterMapM_cons, h a List.mem_cons_self, List.filterMap_cons]
+    cases g a with
+    | none => exact ih
+    | some b => rw [ih]; rfl
 
 end Heka.Sound
