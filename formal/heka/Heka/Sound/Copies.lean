@@ -5,7 +5,9 @@
 module
 
 public import Heka.Sound.Local
+public import Heka.Sound.Passes.Rows
 public import Heka.Sound.Program
+public import Heka.Sound.Unrolled
 
 /-!
 # Copies
@@ -16,12 +18,12 @@ equates the placement's word on the next row with its word on this one, and the 
 next row then holds the value it held on this one (`copy_step`). Row by row, the value is carried
 from its own row to the row it is read on (`copy_carries`).
 
-The checker supplies the premises. `copies` accepted gives each live read of a committed value its
-own row at or before the read (`copies_read`). `carried` sets the copies' gate on every row in
-between, in every block (`carried_rows`). `roots` accepted makes the copy roots vanish on every row
-(`copy_template`, `gated_vanish`), and a fixed control bit reads its shape at any height
-(`pinned_value`). Together these give `copied_hold`, which carries the value to every row it is
-read on.
+The checker supplies the premises. `copiesClasses` accepted gives each live read of
+a committed value its own row at or before the read, with the copies' gate set on every
+row in between, in every block (`copiesClasses_read`, through `carried_rows`). `roots`
+accepted makes the copy roots vanish on every row (`copy_template`, `gated_vanish`),
+and a fixed control bit reads its shape at any height (`pinned_value`). Together
+these give `copied_hold`, which carries the value to every row it is read on.
 -/
 
 @[expose] public section
@@ -234,132 +236,84 @@ theorem gates_from {base : ℕ} {G : Type}
         exact .inr ⟨r, List.mem_cons_self, hc, m, hd, hk, h⟩
     · exact .inr ⟨r', List.mem_cons_of_mem _ hr', hc, m, hd, hk, hg⟩
 
-/-- A frame's last read row, where `copies` finds a read on `row` covered: the frame is in bounds
-and its last read row is at or past `row`. -/
-theorem cover_some {A : Array (Array (Option ℕ))} {k q row : ℕ}
-    (h : (Option.map (fun y => decide (row ≤ y)) ((A[k]?.bind fun a => a[q]?).join)).getD false =
-      true) :
-    ∃ arr, A[k]? = some arr ∧ ∃ last, arr[q]? = some (some last) ∧ row ≤ last := by
-  cases hk : A[k]? with
-  | none => simp [hk] at h
-  | some arr =>
-    rw [hk] at h
-    cases hq : arr[q]? with
-    | none => simp [hq] at h
-    | some x =>
-      cases x with
-      | none => simp [hq] at h
-      | some last =>
-        simp only [hq, Option.bind_some, Option.join_some, Option.map_some, Option.getD_some,
-          decide_eq_true_eq] at h
-        exact ⟨arr, rfl, last, hq, h⟩
+/-- Gate `copyGates` gives node `k`, where it gives one, is the gate of a copy root of `k`. -/
+theorem copyGates_origin {env : Env} {b : Certificate.Body} {k : ℕ} {g : Certificate.Gate}
+    (hg : ((copyGates env b)[k]?).join = some g) :
+    ∃ r ∈ b.roots, r.kind = .copy ∧ ∃ m, r.demand = .node m ∧ m - env.base.nodes = k ∧
+      r.gate = g := by
+  have hfrom := gates_from (base := env.base.nodes) (gateOf := Certificate.Roots.gate)
+    ?hstep b.roots _ k g hg
+  case hstep =>
+    intro a r j hne
+    generalize hkind : r.kind = kind at hne ⊢
+    generalize hdem : r.demand = dem at hne ⊢
+    cases kind <;> cases dem
+    all_goals (try exact absurd rfl hne)
+    simp only at hne ⊢
+    rw [Array.getElem?_setIfInBounds] at hne ⊢
+    split at hne
+    · rename_i hc
+      split at hne
+      · rename_i hlt
+        refine ⟨trivial, _, rfl, hc, ?_⟩
+        rw [hc] at hlt
+        simp [hc, hlt]
+      · rename_i hge
+        rw [hc] at hge
+        rw [Array.getElem?_eq_none (by omega)] at hne
+        exact absurd rfl hne
+    · exact absurd rfl hne
+  rcases hfrom with h0 | hr
+  · rw [Array.getElem?_replicate] at h0
+    split at h0 <;> simp at h0
+  · exact hr
 
-/-- `copies` accepted, for a live read of node `k` in frame `q` on row `row`: where C gives `k` a
-face record, the read is on or after its own row, and past it `carried` holds the copy roots of
-`k`, under the gate they are given, from its own row up to a row at or past `row`; where C gives
-none, the read is on its own row. -/
-theorem copies_read {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
-    {h : Certificate.Height} {n : ℕ} {b : Certificate.Body}
-    (hcop : copies env lv t o h n b = .ok ()) {k q row : ℕ}
-    (hread : (k, q, row) ∈ lv.reads.toList) :
-    ((∃ p ∈ b.faces, p.index - env.base.nodes = k) → k < env.table.nodes.length →
-      env.frameRow ((env.scopes[k]?).getD none) q + env.row k ≤ row ∧
-      (env.frameRow ((env.scopes[k]?).getD none) q + env.row k < row → ∃ last gate, row ≤ last ∧
-        carried env t o h n b gate k (env.frameRow ((env.scopes[k]?).getD none) q + env.row k)
-          last = .ok () ∧
-        ∀ g, gate = some g → ∃ r ∈ b.roots, r.kind = .copy ∧ ∃ m, r.demand = .node m ∧
-          m - env.base.nodes = k ∧ r.gate = g)) ∧
-    ((∀ p ∈ b.faces, p.index - env.base.nodes ≠ k) →
-      row = env.frameRow ((env.scopes[k]?).getD none) q + env.row k) := by
-  unfold copies at hcop
-  simp only at hcop
-  obtain ⟨⟨⟩, hreads, hlast⟩ := bind_ok.mp hcop
-  rw [← Array.forIn_toList] at hreads
-  have hx := forIn_each (by yields) hreads _ hread
-  simp only at hx
-  refine ⟨fun hface hk => ?_, fun hnone => ?_⟩
-  · have hmark := setIfInBounds_marked (fun p : Certificate.Place => p.index - env.base.nodes)
-      b.faces (Array.replicate env.table.nodes.length false) k (by simpa using hk) hface
-    simp only [hmark, ↓reduceIte] at hx
-    obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
-    obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp hx
-    rw [require_ok, decide_eq_true_eq] at h1
-    rw [require_ok] at h2
-    obtain ⟨arr, harr, last, hq, hrow⟩ := cover_some h2
-    refine ⟨h1, fun hlt => ?_⟩
-    obtain ⟨⟨⟩, hl, -⟩ := bind_ok.mp hlast
-    rw [← Array.forIn_toList, Array.toList_zipIdx] at hl
-    have hy := forIn_each (by yields) hl _ (mem_zipIdx_of_getElem? harr)
-    obtain ⟨⟨⟩, hin, -⟩ := bind_ok.mp hy
-    rw [← Array.forIn_toList, Array.toList_zipIdx] at hin
-    have hz := forIn_each (by yields) hin _ (mem_zipIdx_of_getElem? hq)
-    simp only at hz
-    split at hz
-    · obtain ⟨⟨⟩, hc, -⟩ := bind_ok.mp hz
-      refine ⟨last, _, hrow, hc, fun g hg => ?_⟩
-      have hfrom := gates_from (base := env.base.nodes) (gateOf := Certificate.Roots.gate)
-        ?hstep b.roots _ k g hg
-      case hstep =>
-        intro a r j hne
-        generalize hkind : r.kind = kind at hne ⊢
-        generalize hdem : r.demand = dem at hne ⊢
-        cases kind <;> cases dem
-        all_goals (try exact absurd rfl hne)
-        simp only at hne ⊢
-        rw [Array.getElem?_setIfInBounds] at hne ⊢
-        split at hne
-        · rename_i hc
-          split at hne
-          · rename_i hlt
-            refine ⟨trivial, _, rfl, hc, ?_⟩
-            rw [hc] at hlt
-            simp [hc, hlt]
-          · rename_i hge
-            rw [hc] at hge
-            rw [Array.getElem?_eq_none (by omega)] at hne
-            exact absurd rfl hne
-        · exact absurd rfl hne
-      rcases hfrom with h0 | hr
-      · rw [Array.getElem?_replicate] at h0
-        split at h0 <;> simp at h0
-      · exact hr
-    · omega
-  · have hfalse : ((List.foldl (fun a p => a.setIfInBounds (p.index - env.base.nodes) true)
-        (Array.replicate env.table.nodes.length false) b.faces)[k]?).getD false = false := by
-      by_contra hc
-      rw [Bool.not_eq_false] at hc
-      rcases setIfInBounds_marks (fun p : Certificate.Place => p.index - env.base.nodes)
-        b.faces _ k hc with h0 | ⟨p, hp, hpk⟩
-      · rw [Array.getElem?_replicate] at h0
-        split at h0 <;> simp at h0
-      · exact hnone p hp hpk
-    rw [hfalse] at hx
-    simp only [Bool.false_eq_true, ↓reduceIte] at hx
-    obtain ⟨⟨⟩, h1, -⟩ := bind_ok.mp hx
-    rw [require_ok, beq_iff_eq] at h1
-    exact h1
+/-- Copies of a node keep their gate on every row from `own` up to
+the one before `read`, in every block. Their gate is always on, or
+a selector whose fixed control bit is set on each of those rows. -/
+def CopiesHeld (t : Table) (o : Certificate.Offsets) (h : Certificate.Height) (n : ℕ)
+    (b : Certificate.Body) (gate : Option Certificate.Gate) (own read : ℕ) : Prop :=
+  gate = some .always ∨ ∃ s s' control shape, gate = some (.bit s) ∧
+    b.gates.find? (·.1 == s) = some (s', control) ∧ t.pin (o.columns + control) = some shape ∧
+    ∀ r, own ≤ r → r < read → ∀ blk, blk < h.blocks → shape.valueAtRow (blk * h.block + r) n ≠ 0
 
-/-- `carried` accepted: the last row read is inside the block, and the copies' gate is always on,
-or a selector whose fixed control bit is set on every row from the node's own up to the one before
-the last read, in every block. -/
+/-- Read of node `k` in frame `q` on row `row` that its copies serve. Where C gives `k` a face
+record, the read is on or after the node's own row, and a read past it lies inside the block with
+the copies' gate set on every row between. Where C gives none, the read is on the node's own row. -/
+def CopiedRead (env : Env) (t : Table) (o : Certificate.Offsets) (h : Certificate.Height) (n : ℕ)
+    (k q row : ℕ) : Prop :=
+  ((∃ p ∈ env.body.faces, p.index - env.base.nodes = k) →
+    env.frameRow ((env.scopes[k]?).getD none) q + env.row k ≤ row ∧
+      (env.frameRow ((env.scopes[k]?).getD none) q + env.row k < row → row < h.block ∧
+        CopiesHeld t o h n env.body ((copyGates env env.body)[k]?).join
+          (env.frameRow ((env.scopes[k]?).getD none) q + env.row k) row)) ∧
+    ((∀ p ∈ env.body.faces, p.index - env.base.nodes ≠ k) →
+      row = env.frameRow ((env.scopes[k]?).getD none) q + env.row k)
+
+/-- Where `carried` accepts, the last row read is inside the block, and the copies' gate is
+always on, or a selector whose fixed control bit is set on every row from the node's own up
+to the one before the last read, in every block, and whose pin is one of the seat's own. -/
 theorem carried_rows {env : Env} {t : Table} {o : Certificate.Offsets} {h : Certificate.Height}
-    {n : ℕ} {b : Certificate.Body} {gate : Option Certificate.Gate} {k own read : ℕ}
-    (hc : carried env t o h n b gate k own read = .ok ()) :
-    read < h.block ∧ (gate = some .always ∨ ∃ s s' control shape, gate = some (.bit s) ∧
-      b.gates.find? (·.1 == s) = some (s', control) ∧ t.pin (o.columns + control) = some shape ∧
-      ∀ r, own ≤ r → r < read → ∀ blk, blk < h.blocks →
-        shape.valueAtRow (blk * h.block + r) n ≠ 0) := by
+    {n : ℕ} {fs : List FixedColumn} (hfs : SeatPins t fs) {cutBound : ℕ}
+    {gate : Option Certificate.Gate} {k own read : ℕ}
+    (hc : carried env o h n (fixedRows fs h n) (pinSlots o.columns (fixedRows fs h n)) cutBound
+      gate k own read = .ok ()) :
+    read < h.block ∧ CopiesHeld t o h n env.body gate own read ∧
+      ∀ s s' control, gate = some (.bit s) →
+        env.body.gates.find? (·.1 == s) = some (s', control) →
+        ∀ g, t.fixed.find? (·.col = o.columns + control) = some g → g ∈ fs := by
   unfold carried at hc
-  simp only at hc
+  simp only [Env.gateAt_eq, pinSlots, fixedReadAt_keyedBy] at hc
   obtain ⟨⟨⟩, hlt, hc⟩ := bind_ok.mp hc
   rw [require_ok, decide_eq_true_eq] at hlt
   refine ⟨hlt, ?_⟩
+  unfold CopiesHeld
   rcases gate with _ | _ | _ | s | _ | _
   · cases hc
-  · exact .inl rfl
+  · exact ⟨.inl rfl, fun _ _ _ hg => by cases hg⟩
   · cases hc
   · simp only at hc
-    cases hfind : b.gates.find? (·.1 == s) with
+    cases hfind : env.body.gates.find? (·.1 == s) with
     | none =>
       rw [hfind] at hc
       cases hc
@@ -367,27 +321,101 @@ theorem carried_rows {env : Env} {t : Table} {o : Certificate.Offsets} {h : Cert
       obtain ⟨s', control⟩ := sc
       rw [hfind] at hc
       simp only at hc
-      cases hpin : t.pin (o.columns + control) with
-      | none =>
-        rw [hpin] at hc
-        cases hc
-      | some shape =>
-        rw [hpin] at hc
-        simp only at hc
-        obtain ⟨⟨⟩, hc, -⟩ := bind_ok.mp hc
-        refine .inr ⟨s, s', control, shape, rfl, hfind, hpin, fun r h1 h2 blk hblk => ?_⟩
-        have hr := forIn_each (by yields) hc r (by rw [List.mem_range'_1]; omega)
-        obtain ⟨⟨⟩, hr, -⟩ := bind_ok.mp hr
-        have hb := forIn_each (by yields) hr blk (List.mem_range.mpr hblk)
-        obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hb
-        rw [require_ok, bne_iff_ne] at hreq
-        exact hreq
+      obtain ⟨F, hF, hc⟩ := bind_ok.mp hc
+      obtain ⟨f, hf, rfl, hpin, huniq⟩ := fixedRead_ok hfs hF
+      refine ⟨?_, fun s₁ s₁' control₁ hg hfind₁ g hg' => ?_⟩
+      · cases hrows : rowClasses h cutBound [FixedRead.of h n f] own (read - own) with
+        | none =>
+          rw [hrows] at hc
+          cases hc
+        | some rows =>
+          rw [hrows] at hc
+          simp only at hc
+          obtain ⟨⟨⟩, hc, -⟩ := bind_ok.mp hc
+          refine .inr ⟨s, s', control, f.shape, rfl, hfind, hpin, fun r h1 h2 blk hblk => ?_⟩
+          obtain ⟨at0, hr, hbv⟩ := rowClasses_each hrows (by yields) hc hblk
+            (show r - own < read - own by omega)
+          obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hr
+          rw [require_ok, bne_iff_ne] at hreq
+          have hv := hbv _ List.mem_cons_self
+          simp only [FixedRead.of] at hv hreq
+          rw [show own + (r - own) = r by omega] at hv
+          rw [hv]
+          exact hreq
+      · cases hg
+        rw [hfind] at hfind₁
+        cases hfind₁
+        rw [huniq g hg']
+        exact hf
   · cases hc
   · cases hc
 
 end Accepted
 
 section Roots
+
+/-- Every gated group of roots holds on every row G's run needs it on, in every
+block of height `h`, under the shape Π fixes to the control bit of its selector. -/
+structure Gated (env : Env) (t : Table) (o : Certificate.Offsets) (h : Certificate.Height)
+    (n : ℕ) (b : Certificate.Body) : Prop where
+  /-- Each row a transition is needed on has its next row in its block. -/
+  transitions : ∀ r ∈ b.roots, r.kind = .transition →
+    ∃ rows, needed env b r = .ok rows ∧ ∀ row ∈ rows, row + 1 < h.block
+  /-- Each gated group other than a pin's reads a selector whose control bit Π
+  fixes to a shape set on every row the group is needed on, in every block. -/
+  groups : ∀ r ∈ b.roots, r.kind ≠ .pin → ∀ s, r.gate = .bit s →
+    ∃ s' control shape rows, b.gates.find? (·.1 == s) = some (s', control) ∧
+      t.pin (o.columns + control) = some shape ∧ needed env b r = .ok rows ∧
+      ∀ row ∈ rows, row < h.block ∧ ∀ blk, blk < h.blocks →
+        shape.valueAtRow (blk * h.block + row) n ≠ 0
+
+/-- Each frame of the scope `neededIn` names gives `needed`
+the row its group is needed on there, where the frame needs it. -/
+theorem needed_mem {env : Env} {b : Certificate.Body} {r : Certificate.Roots} {rows : List ℕ}
+    (hn : needed env b r = .ok rows) :
+    ∃ scope at_, neededIn env b r = .ok (scope, at_) ∧ ∀ it ∈ env.frames.list scope,
+      ∃ o, at_ it = .ok o ∧ ∀ row, o = some row → it.row + row ∈ rows := by
+  unfold needed at hn
+  obtain ⟨⟨scope, at_⟩, hin, hn⟩ := bind_ok.mp hn
+  refine ⟨scope, at_, hin, fun it hit => ?_⟩
+  obtain ⟨o', ho', hmem⟩ := filterMapM_ok hn it hit
+  obtain ⟨o, ho, hpure⟩ := bind_ok.mp ho'
+  simp only [pure, Except.pure, Except.ok.injEq] at hpure
+  exact ⟨o, ho, fun row hrow => hmem _ (by rw [← hpure, hrow]; rfl)⟩
+
+/-- `neededIn` names the scope of a group a loop owns by that loop counted from
+the table's first, and accepts the group only where the loop is one of the table's. -/
+theorem within_ok {o : Option ℕ} {first count : ℕ} {err : ℕ → Refusal} {sc : Option ℕ}
+    {at_ at' : Iteration → Except Refusal (Option ℕ)}
+    (h : (do
+      let lift ← (match o with
+        | none => pure none
+        | some l =>
+          if (decide (first ≤ l) && decide (l - first < count)) = true then
+            pure (some (l - first))
+          else throw (err l) : Except Refusal (Option ℕ))
+      pure (lift, at')) = .ok (sc, at_)) :
+    at_ = at' ∧ sc = o.map (· - first) ∧
+      ∀ l, sc = some l → o = some (first + l) ∧ l < count := by
+  obtain ⟨lift, hlift, h⟩ := bind_ok.mp h
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  cases o with
+  | none =>
+    simp only [pure, Except.pure, Except.ok.injEq] at hlift
+    subst hlift
+    exact ⟨rfl, rfl, fun _ h => by cases h⟩
+  | some l =>
+    simp only at hlift
+    split at hlift
+    · rename_i hc
+      simp only [pure, Except.pure, Except.ok.injEq] at hlift
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+      subst hlift
+      refine ⟨rfl, rfl, fun _ h => ?_⟩
+      obtain rfl := Option.some.inj h
+      exact ⟨by congr 1; omega, by omega⟩
+    · simp [throw, throwThe, MonadExceptOf.throw] at hlift
 
 /-- A gated group of one root vanishing on a row its gate sets: the root itself vanishes there. -/
 theorem gated_vanish {env : Env} {o : Certificate.Offsets} {g : Certificate.Gate} {x : Poly}
@@ -452,6 +480,7 @@ theorem control_column {env : Env} {o : Certificate.Offsets} {s : ℕ} {c : Poly
     (h : Check.control env o s = .ok c) :
     ∃ s' col, env.body.gates.find? (·.1 == s) = some (s', col) ∧ c = column o col false := by
   unfold Check.control at h
+  rw [Env.gateAt_eq] at h
   split at h
   · rename_i s' col hfind
     simp only [pure, Except.pure, Except.ok.injEq] at h
@@ -471,7 +500,7 @@ theorem copy_template {env : Env} {o : Certificate.Offsets} {faces : Array Faces
           (placed o p (((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0))
             false).wordOf] = .ok ws := by
   unfold groupTemplates at h
-  simp only [hk, hd] at h
+  simp only [hk, hd, Env.faceAt_eq, Env.nodes_getElem?] at h
   cases hfind : List.find? (fun x => x.index == m) env.body.faces with
   | none =>
     rw [hfind] at h
@@ -505,22 +534,33 @@ theorem pinned_value {t : Table} {VT : ℕ → ℕ → GF256} {nv : ℕ}
   | custom bits => simp at hkind
   | _ => exact valueAtRow_height rfl r nv n
 
+/-- Gate held on the rows from `own` up to `read` is held on the rows of any range inside them. -/
+theorem copiesHeld_mono {t : Table} {o : Certificate.Offsets} {h : Certificate.Height} {n : ℕ}
+    {b : Certificate.Body} {gate : Option Certificate.Gate} {own read own' read' : ℕ}
+    (hown : own ≤ own') (hread : read' ≤ read) (hc : CopiesHeld t o h n b gate own read) :
+    CopiesHeld t o h n b gate own' read' := by
+  unfold CopiesHeld at hc ⊢
+  rcases hc with hg | ⟨s, s', control, shape, hg, hfind, hpin, hon⟩
+  · exact .inl hg
+  · exact .inr ⟨s, s', control, shape, hg, hfind, hpin,
+      fun r h1 h2 => hon r (by omega) (by omega)⟩
+
 end Roots
 
 section Copied
 
-/-- A committed value read live on a later row than its own: its copies carry it there. Its
-placement holds the value on its own row of a block, and some value of its type on every row of
-the trace; with `copies` and `roots` accepted, it holds the value on the row it is read on. -/
-theorem copied_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Offsets}
+/-- Committed value read live on a later row than its own, carried there by
+its copies. Its placement holds the value on its own row of a block, and some
+value of its type on every row of the trace. With the read one its copies
+serve (`CopiedRead`) and `roots` accepted, it holds the value on that row. -/
+theorem copied_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
     {h : Certificate.Height} {n : ℕ} {P : ℕ → ℕ → GF256} {nv : ℕ} {pub : List GF256}
     (hP : t.Holds P nv pub)
     (hshapes : (t.fixed.all fun f => !(f.shape matches .lastRow | .custom _)) = true)
     (hfit : h.blocks * h.block ≤ 2 ^ nv)
-    (hcop : copies env lv t o h n env.body = .ok ())
-    {cap budget least : ℕ} (hroots : roots env lv t o (Arena.of t.ast cap budget least) = .ok ())
-    (hbase : ∀ p ∈ env.body.faces, env.base.nodes ≤ p.index)
-    {k q row : ℕ} (hread : (k, q, row) ∈ lv.reads.toList) (hk : k < env.table.nodes.length)
+    {cap budget least : ℕ} (hroots : roots env cl t o (Arena.of t.ast cap budget least) = .ok ())
+    (hbase : ∀ p ∈ env.body.faces, env.base.nodes ≤ p.index) {k q row : ℕ}
+    (hcopy : CopiedRead env t o h n k q row)
     {p : Certificate.Place}
     (hfind : env.body.faces.find? (·.index == env.base.nodes + k) = some p)
     (hc : p.count ≤ 256) {blk : ℕ} (hblk : blk < h.blocks) {val : Graph.Value} (hv : Fits val)
@@ -536,19 +576,18 @@ theorem copied_hold {env : Env} {lv : Liveness} {t : Table} {o : Certificate.Off
   set ty := ((env.table.nodes[k]?).map (·.ty)).getD (.int 0)
   have hpmem := List.mem_of_find?_eq_some hfind
   have hpidx : p.index = env.base.nodes + k := by simpa using List.find?_some hfind
-  obtain ⟨hface, -⟩ := copies_read hcop hread
-  obtain ⟨hle, hpast⟩ := hface ⟨p, hpmem, by omega⟩ hk
+  obtain ⟨hle, hpast⟩ := hcopy.1 ⟨p, hpmem, by omega⟩
   rcases Nat.eq_or_lt_of_le hle with heq | hlt
   · rw [← heq]
     exact hold
-  obtain ⟨last, gate, hrow, hcar, horigin⟩ := hpast hlt
-  obtain ⟨hlast, hgate⟩ := carried_rows hcar
-  have hsome_gate : ∃ g, gate = some g := by
+  obtain ⟨hlast, hgate⟩ := hpast hlt
+  have hsome_gate : ∃ g, ((copyGates env env.body)[k]?).join = some g := by
     rcases hgate with hg | ⟨s, -, -, -, hg, -⟩
     · exact ⟨_, hg⟩
     · exact ⟨_, hg⟩
-  obtain ⟨g, rfl⟩ := hsome_gate
-  obtain ⟨r, hr, hkind, m, hdem, hmk, hrg⟩ := horigin g rfl
+  obtain ⟨g, hg⟩ := hsome_gate
+  rw [hg] at hgate
+  obtain ⟨r, hr, hkind, m, hdem, hmk, hrg⟩ := copyGates_origin hg
   obtain ⟨faces, entries, -, -, hgroups, -, -⟩ := roots_hold hroots hP.2.1
   obtain ⟨wants, hwants, w, hw, -, hvan⟩ :=
     hgroups r hr (fun m' hk' _ => by rw [hkind] at hk'; cases hk')
