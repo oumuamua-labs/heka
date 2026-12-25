@@ -12,7 +12,8 @@ public import Heka.Sound.Passes.Live
 The copies check runs a class read at a time (`copiesClasses`), and `copiesClasses_read` gives
 the proofs downstream, for each read made in a frame, the property they read (`CopiedRead`).
 A committed value is read on or after its own row, and its copies keep their gate on
-every row between, in every block. A value kept in no column is read on its own row alone.
+every row between, in every block. A fixed column of G read past its node's own row reads there
+as on that row, in every block. Any other value, kept in no column, is read on its own row alone.
 
 A read reaches the pass of its target's scope through the reader's pass up
 to the scope where the two meet, then through the exit of each loop below it
@@ -20,9 +21,11 @@ to the scope where the two meet, then through the exit of each loop below it
 the row of the meet's pass (`passRow_ahead_eq`), and the read's row moves at
 least as much (`passRow_ahead_le`), which makes the gap between them least on
 the box's first pass and most on its last, the two the check compares. The rows
-between lie within the rows past the first of the meet's pass that its checks
-read, where each fixed column takes one value on each class (`fixed_row_stable`),
-and the gate checked on the last pass of a class holds on every pass of it.
+from the target's own to the one before the read's, and the read's too for a fixed
+column of G, lie within the rows past the first of the meet's pass that its checks
+read, where a fixed column of Π takes one value on each class (`fixed_row_stable`).
+The gate checked on the last pass of a class then holds on every pass of it, and
+a fixed column of G compared on that pass reads alike on every pass of the class.
 -/
 
 @[expose] public section
@@ -123,7 +126,7 @@ theorem meet_ahead {env : Env} {fixed : List FixedRead}
       exact passRow_enclosing_le hpb _ _ ph hphF heph
 
 /-- Where `copiesClasses` accepts, every read of node `k` the class sweep records,
-made in frame `q` on row `row`, is one its copies serve (`CopiedRead`). -/
+made in frame `q` on row `row`, is one that check serves (`CopiedRead`). -/
 theorem copiesClasses_read {env : Env} {t : Table} {fs : List FixedColumn} (hfs : SeatPins t fs)
     {o : Certificate.Offsets} {h : Certificate.Height} {n : ℕ}
     (hp : passClasses env.cx env.index env.table env.base env.body (fixedRows fs h n) cutBound =
@@ -133,7 +136,7 @@ theorem copiesClasses_read {env : Env} {t : Table} {fs : List FixedColumn} (hfs 
       (env.scopes[k]?).getD none = scope env.table (env.base.nodes + k))
     (hix : env.classIndex = env.lcs.map ClassIndex.of)
     {cl : ClassLiveness}
-    (hcop : copiesClasses env cl o h n env.body (fixedRows fs h n) cutBound = .ok ())
+    (hcop : copiesClasses env cl t o h n env.body (fixedRows fs h n) cutBound = .ok ())
     {k q row : ℕ} (hread : cl.Reads env k q row) : CopiedRead env t o h n k q row := by
   unfold CopiedRead
   obtain ⟨rd, ⟨R, hR, qx, x, hqx, hxR, rfl⟩, htgt, rfl⟩ := hread
@@ -227,6 +230,7 @@ theorem copiesClasses_read {env : Env} {t : Table} {fs : List FixedColumn} (hfs 
             (fun p : Certificate.Place => p.index - env.base.nodes) env.body.faces
             (Array.replicate env.table.nodes.length false) _ (by simpa using hk) hface
           simp only [hmark, ↓reduceIte] at hx
+          obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
           obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
           rw [require_ok, decide_eq_true_eq, hx0, hy0] at h1
           refine ⟨by omega, fun hlt => ?_⟩
@@ -241,8 +245,7 @@ theorem copiesClasses_read {env : Env} {t : Table} {fs : List FixedColumn} (hfs 
           cases meet with
           | none =>
             simp only at hx
-            obtain ⟨⟨⟩, hcar, -⟩ := bind_ok.mp hx
-            obtain ⟨hlast, hheld, -⟩ := carried_rows hfs hcar
+            obtain ⟨hlast, hheld, -⟩ := carried_rows hfs hx
             rw [hx1] at hlast
             rw [hx1, hy1] at hheld
             have hP : ∀ w, passRow env.lcs w env.table.loops.length none = 0 := fun _ => by
@@ -330,11 +333,106 @@ theorem copiesClasses_read {env : Env} {t : Table} {fs : List FixedColumn} (hfs 
               split at h0 <;> simp at h0
             · exact hnone p hp' hpk
           simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at hx
-          obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
-          obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp hx
-          rw [require_ok, beq_iff_eq, hx0, hy0] at h1
-          rw [require_ok, beq_iff_eq, hx1, hy1] at h2
-          omega
+          split at hx
+          · rename_i c hopc
+            rw [Env.nodes_getElem?] at hopc
+            obtain ⟨⟨⟩, hx, -⟩ := bind_ok.mp hx
+            obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
+            rw [require_ok, decide_eq_true_eq, hx0, hy0] at h1
+            refine or_iff_not_imp_left.mpr fun hne => ⟨c, hopc, ?_⟩
+            have hcond : passRow env.lcs (pointAt box (box.map (·.count - 1)))
+                  env.table.loops.length ((env.scopes[m - env.base.nodes]?).getD none) +
+                  env.row (m - env.base.nodes) <
+                passRow env.lcs (pointAt R.box (R.box.map (·.count - 1))) env.table.loops.length
+                  R.scope + R.off := by
+              rw [hx1, hy1]
+              omega
+            simp only [hcond, ↓reduceIte] at hx
+            have move : ∀ (s : FixedShape) (a b : ℕ), a = b → ∀ blk : ℕ,
+                s.valueAtRow (blk * h.block + a) n = s.valueAtRow (blk * h.block + b) n :=
+              fun _ _ _ hab _ => by rw [hab]
+            cases meet with
+            | none =>
+              simp only at hx
+              obtain ⟨hlast, hsteady⟩ := steady_rows hfs hx
+              rw [hx1] at hlast
+              rw [hx1, hy1] at hsteady
+              have hP : ∀ w, passRow env.lcs w env.table.loops.length none = 0 := fun _ => by
+                simp [passRow]
+              simp only [hP, Nat.add_zero] at heq1 hr1
+              refine ⟨by omega, ?_⟩
+              intro y hy shape hpin blk hblk
+              obtain ⟨f, -, hpin', hval⟩ := hsteady y hy
+              rw [hpin] at hpin'
+              obtain rfl := Option.some.inj hpin'
+              exact (hval _ (by omega) (by omega) blk hblk).trans (move _ _ _ (by omega) blk)
+            | some l =>
+              simp only at hx
+              obtain ⟨⟨⟩, hspan, hx⟩ := bind_ok.mp hx
+              rw [require_ok, decide_eq_true_eq, hx1] at hspan
+              obtain ⟨⟨⟩, hfor, -⟩ := bind_ok.mp hx
+              have hl : l < env.lcs.size := by
+                by_contra hge
+                rw [passList_past (by omega)] at hz
+                simp at hz
+              have hlt' : l < env.table.loops.length := by omega
+              obtain ⟨C, hC, hCm, hzC⟩ :=
+                ((passList_spec hp hlen l hl).1 z).mp (List.mem_of_getElem? hz)
+              have hClen : C.box.length =
+                  (((some l).bind fun l => env.lcs[l]?).map (·.dims.length)).getD 0 := by
+                rw [← length_of_points hzC, hzlen]
+              have hzR : z ∈ points (R.box.take C.box.length) := by
+                rw [hClen, hzx]
+                exact take_points _ hxR
+              obtain ⟨I, hI, hzI⟩ := mem_boxInter.mpr ⟨hzC, hzR⟩
+              obtain ⟨cC, hcl, hcC⟩ := List.getElem_of_mem (box_frame hl hC hCm)
+              have hmeet : (C.box, cC) ∈ env.meeting (some l)
+                  (R.box.take (((env.lcs[l]?).map (·.dims.length)).getD 0)) := by
+                refine (mem_meeting hix hp hlen).mpr
+                  ⟨(List.getElem?_eq_getElem hcl).trans (congrArg some hcC), ?_⟩
+                rw [hClen, Option.bind_some] at hI
+                simp [hI]
+              have hw := forIn_each (by yields) hfor _ hmeet
+              simp only [hI] at hw
+              obtain ⟨⟨⟩, hst, -⟩ := bind_ok.mp hw
+              obtain ⟨hlast, hsteady⟩ := steady_rows hfs hst
+              have hlI : pointAt I (I.map (·.count - 1)) =
+                  I.map fun Q => Q.first + (Q.count - 1) * Q.step := pointAt_map _ _
+              rw [hx1, hlI] at hlast
+              rw [hx1, hy1, hlI] at hsteady
+              have hlastI := lasts_mem hzI
+              have hlastC := (mem_boxInter.mp ⟨I, hI, hlastI⟩).1
+              have hzle := passRow_mono env.lcs (points_le hzI) env.table.loops.length (some l)
+              have hPz : passRow env.lcs z env.table.loops.length (some l) =
+                  passRow env.lcs x env.table.loops.length (some l) := by
+                rw [hzx]
+                conv_rhs => rw [← List.take_append_drop
+                  ((((some l).bind fun l => env.lcs[l]?).map (·.dims.length)).getD 0) x]
+                exact (passRow_append env.lcs _ _ l
+                  (encloses_dims hp hlen hl (by rw [← hzx, hzlen]; simp [hl]) _)).symm
+              rw [Array.getElem?_eq_getElem hl, Option.map_some, Option.getD_some,
+                span_at hp hlen hlt' hl] at hspan
+              obtain ⟨d1, hd1⟩ := Nat.exists_eq_add_of_le (Nat.le_add_right_of_le (k := R.off) hPx)
+              obtain ⟨d0, hd0⟩ := Nat.exists_eq_add_of_le
+                (Nat.le_add_right_of_le (k := env.row (m - env.base.nodes)) hPy)
+              refine ⟨by omega, ?_⟩
+              intro y hy shape hpin blk hblk
+              obtain ⟨f, hf, hpin', hval⟩ := hsteady y hy
+              rw [hpin] at hpin'
+              obtain rfl := Option.some.inj hpin'
+              have hon := fixed_row_stable hp hlen hl hlt' hC hCm hzC hlastC hf (off := d1)
+                (by omega) (by simp only [passFrame]; omega) (by simp only [passFrame]; omega) hblk
+              have hfrom := fixed_row_stable hp hlen hl hlt' hC hCm hzC hlastC hf (off := d0)
+                (by omega) (by simp only [passFrame]; omega) (by simp only [passFrame]; omega) hblk
+              simp only [passFrame] at hon hfrom
+              exact (move _ _ _ (by omega) blk).trans (hon.trans
+                ((hval _ (by omega) (by omega) blk hblk).trans ((move _ _ _ (by omega) blk).trans
+                  (hfrom.symm.trans (move _ _ _ (by omega) blk)))))
+          · obtain ⟨⟨⟩, h1, hx⟩ := bind_ok.mp hx
+            obtain ⟨⟨⟩, h2, -⟩ := bind_ok.mp hx
+            rw [require_ok, beq_iff_eq, hx0, hy0] at h1
+            rw [require_ok, beq_iff_eq, hx1, hy1] at h2
+            exact .inl (by omega)
       · cases hx
     · cases hx
   · cases htgt

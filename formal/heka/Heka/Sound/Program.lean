@@ -131,7 +131,7 @@ theorem checkSeat_ok {cx : Context} {declared p : ℕ} {t : Table} {ar : Arena}
       classLiveness (seatEnv cx s lcs) = .ok cl ∧
       valuesClasses (seatEnv cx s lcs) cl t s.offsets s.height n s.body (seatReads cx t s n)
         cutBound = .ok () ∧
-      copiesClasses (seatEnv cx s lcs) cl s.offsets s.height n s.body (seatReads cx t s n)
+      copiesClasses (seatEnv cx s lcs) cl t s.offsets s.height n s.body (seatReads cx t s n)
         cutBound = .ok () ∧
       inBlockClasses (seatEnv cx s lcs) cl s.height = .ok () ∧
       gated (seatEnv cx s lcs) s.offsets s.height n s.body (seatReads cx t s n) cutBound =

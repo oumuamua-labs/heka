@@ -24,6 +24,12 @@ row in between, in every block (`copiesClasses_read`, through `carried_rows`). `
 accepted makes the copy roots vanish on every row (`copy_template`, `gated_vanish`),
 and a fixed control bit reads its shape at any height (`pinned_value`). Together
 these give `copied_hold`, which carries the value to every row it is read on.
+
+A value kept in no column has no copies, and its reader finds it on the node's own row alone.
+A fixed column of G has no copies either, but it sits in columns Π fixes, which hold a value
+on every row. Where its node is read past its own row, `copiesClasses` accepted gives each of
+those columns one value on both rows, in every block (`ColumnSteady`, through `steady_rows`),
+and the node's faces then hold there the value they hold on its own row (`Held.fixed_hold`).
 -/
 
 @[expose] public section
@@ -277,9 +283,19 @@ def CopiesHeld (t : Table) (o : Certificate.Offsets) (h : Certificate.Height) (n
     b.gates.find? (·.1 == s) = some (s', control) ∧ t.pin (o.columns + control) = some shape ∧
     ∀ r, own ≤ r → r < read → ∀ blk, blk < h.blocks → shape.valueAtRow (blk * h.block + r) n ≠ 0
 
-/-- Read of node `k` in frame `q` on row `row` that its copies serve. Where C gives `k` a face
-record, the read is on or after the node's own row, and a read past it lies inside the block with
-the copies' gate set on every row between. Where C gives none, the read is on the node's own row. -/
+/-- Fixed column `c` of G reads on row `read` as on row `own`, in every block: each column
+of the table that holds it (`columnCells`) and Π fixes takes one value on both rows. -/
+def ColumnSteady (env : Env) (t : Table) (o : Certificate.Offsets) (h : Certificate.Height)
+    (n c own read : ℕ) : Prop :=
+  ∀ x ∈ columnCells env.cx t o.columns env.body c, ∀ shape, t.pin (o.columns + x) = some shape →
+    ∀ blk, blk < h.blocks →
+      shape.valueAtRow (blk * h.block + read) n = shape.valueAtRow (blk * h.block + own) n
+
+/-- Read of node `k` in frame `q` on row `row` that the copies check serves. Where C
+gives `k` a face record, the read is on or after the node's own row, and a read past
+it lies inside the block with the copies' gate set on every row between. Where C
+gives none, the read is on the node's own row, or the node reads a fixed column of G
+that reads on row `row`, inside the block, as on the node's own (`ColumnSteady`). -/
 def CopiedRead (env : Env) (t : Table) (o : Certificate.Offsets) (h : Certificate.Height) (n : ℕ)
     (k q row : ℕ) : Prop :=
   ((∃ p ∈ env.body.faces, p.index - env.base.nodes = k) →
@@ -288,7 +304,10 @@ def CopiedRead (env : Env) (t : Table) (o : Certificate.Offsets) (h : Certificat
         CopiesHeld t o h n env.body ((copyGates env env.body)[k]?).join
           (env.frameRow ((env.scopes[k]?).getD none) q + env.row k) row)) ∧
     ((∀ p ∈ env.body.faces, p.index - env.base.nodes ≠ k) →
-      row = env.frameRow ((env.scopes[k]?).getD none) q + env.row k)
+      row = env.frameRow ((env.scopes[k]?).getD none) q + env.row k ∨
+        ∃ c, (env.table.nodes[k]?).map (·.op) = some (.column c) ∧ row < h.block ∧
+          ColumnSteady env t o h n c (env.frameRow ((env.scopes[k]?).getD none) q + env.row k)
+            row)
 
 /-- Where `carried` accepts, the last row read is inside the block, and the copies' gate is
 always on, or a selector whose fixed control bit is set on every row from the node's own up
@@ -349,6 +368,42 @@ theorem carried_rows {env : Env} {t : Table} {o : Certificate.Offsets} {h : Cert
         exact hf
   · cases hc
   · cases hc
+
+/-- Where `steady` accepts, the last row read is inside the block, and each of its
+columns is one of the seat's own pins and holds, on every row from the node's own
+through that last row, in every block, the value it holds on the node's own row. -/
+theorem steady_rows {env : Env} {t : Table} {o : Certificate.Offsets} {h : Certificate.Height}
+    {n : ℕ} {fs : List FixedColumn} (hfs : SeatPins t fs) {cutBound : ℕ} {cols : List ℕ}
+    {k own read : ℕ}
+    (hc : steady env o h n (fixedRows fs h n) (pinSlots o.columns (fixedRows fs h n)) cutBound
+      cols k own read = .ok ()) :
+    read < h.block ∧ ∀ x ∈ cols, ∃ f ∈ fs, t.pin (o.columns + x) = some f.shape ∧
+      ∀ r, own ≤ r → r ≤ read → ∀ blk, blk < h.blocks →
+        f.shape.valueAtRow (blk * h.block + r) n =
+          f.shape.valueAtRow (blk * h.block + own) n := by
+  unfold steady at hc
+  simp only [pinSlots, fixedReadAt_keyedBy] at hc
+  obtain ⟨⟨⟩, hlt, hc⟩ := bind_ok.mp hc
+  rw [require_ok, decide_eq_true_eq] at hlt
+  obtain ⟨reads, hreads, hc⟩ := bind_ok.mp hc
+  refine ⟨hlt, fun x hx => ?_⟩
+  obtain ⟨f, hf, hF, hpin⟩ := mapM_fixedRead hfs hreads hx
+  refine ⟨f, hf, hpin, fun r h1 h2 blk hblk => ?_⟩
+  split at hc
+  rotate_left
+  · cases hc
+  rename_i rows hrows
+  obtain ⟨⟨⟩, hc, -⟩ := bind_ok.mp hc
+  obtain ⟨e, he, hbv⟩ := rowPairs_each hrows (by yields) hc hblk
+    (show r - own < read - own + 1 by omega)
+  obtain ⟨⟨⟩, he, -⟩ := bind_ok.mp he
+  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp (forIn_each (by yields) he _ hF)
+  rw [require_ok, beq_iff_eq] at hreq
+  obtain ⟨hon, hfrom⟩ := hbv _ hF
+  simp only [FixedRead.of] at hon hfrom hreq
+  rw [show own + (r - own) = r by omega] at hon
+  rw [hon, hfrom]
+  exact hreq
 
 end Accepted
 

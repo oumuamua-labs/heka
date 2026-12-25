@@ -12,15 +12,20 @@ public import Heka.Sound.Seat
 
 A node's step reads its operands, and each read must find the value G's run reads. G's run agrees
 with the trace at a point of its block (`Agrees`) when every node before it that a reader there
-finds live, in the frame where G's run reads it (`Frames.locate`), holds in the run a fitting value
-of its type, which its faces hold on its own row of that frame.
+finds live, in the frame where G's run reads it (`Frames.locate`), holds in the run
+a fitting value of its type, which its faces hold on its own row of that frame. Where
+the node reads a fixed column of G, that value is the one G's `column` gives in that frame.
 
 Where the run agrees, a read that a live node makes of a node before it holds on the row of
 the read (`read_hold`). Liveness records the read with its row and finds the node live where
 it is read (`ClassLiveness.Closed`). A committed node's placement, its faces in the node
-pass (`faces_committed`), carries the value to that row by its copies (`copied_hold`), while
-an uncommitted node is read on its own row alone. Every node argument of a live builtin, select,
-gather or commit then holds on the node's own row (`args_hold`), as each node's step takes it.
+pass (`faces_committed`), carries the value to that row by its copies (`copied_hold`).
+An uncommitted node is read on its own row alone, unless it reads a fixed column
+of G. Π holds such a column on the row read as on the node's own (`ColumnSteady`),
+and the node's faces then hold G's value on that row. `read_hold` takes this last
+fact as a hypothesis, `hfixed`, which `Held.fixed_hold` proves on a held seat from
+the values check. Every node argument of a live builtin, select, gather or commit
+then holds on the node's own row (`args_hold`), as each node's step takes it.
 -/
 
 @[expose] public section
@@ -157,8 +162,9 @@ theorem target_some {env : Env} {rd : Read} {m : ℕ} (hm : rd.arg = .node m)
   · cases h
 
 /-- G's run agrees with the trace at frame `q` of scope `sc` of block `blk`, before node `n` of
-the table: every node before `n` a reader there finds live, in the frame G's run reads it in, holds
-in the run a value of its type that fits it, which its faces hold on its own row of that frame. -/
+the table: every node before `n` a reader there finds live, in the frame G's run reads it in,
+holds in the run a value of its type that fits it, which its faces hold on its own row of that
+frame, and which is the value of G's fixed column there where the node reads one. -/
 def Agrees (env : Env) (cl : ClassLiveness) (faces : Array Faces) (ast : ConstraintAst GF256)
     (VT : ℕ → ℕ → GF256) (height B blk : ℕ) (pl : Graph.Placed) (r : Graph.Run) (sc : Option ℕ)
     (q n : ℕ) : Prop :=
@@ -169,11 +175,15 @@ def Agrees (env : Env) (cl : ClassLiveness) (faces : Array Faces) (ast : Constra
       v.scalar = ((env.table.nodes[k]?).map (·.ty)).getD (.int 0) ∧ Fits v ∧
       Hold (rowView ast VT height
         (blk * B + (env.frameRow ((env.scopes[k]?).getD none) p + env.row k)))
-        (faces.getD k default) v
+        (faces.getD k default) v ∧
+      ∀ c it, (env.table.nodes[k]?).map (·.op) = some (.column c) →
+        env.frames.at ((env.scopes[k]?).getD none) p = some it →
+        Graph.column env.cx.graph it.inside c = some v
 
-/-- A read a live node makes of a node before it, at a frame where G's run agrees with the trace:
-G's run holds a value of the read node's type, fitting it, which its faces hold on the row the
-read is on, carried there by its copies where it is committed. -/
+/-- Read a live node makes of a node before it, at a frame where G's run agrees with
+the trace: G's run holds a value of the read node's type, fitting it, which its faces hold
+on the row the read is on. Its copies carry it there where it is committed, and where it is
+a fixed column of G read past its node's own row, `hfixed` gives that its faces hold it. -/
 theorem read_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
     {h : Certificate.Height} {n : ℕ} {P : ℕ → ℕ → GF256} {nv : ℕ} {pub : List GF256}
     {faces : Array Faces} {entries : Array (Option Lowered)} (hP : t.Holds P nv pub)
@@ -191,7 +201,16 @@ theorem read_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
       env.table.nodes[p.index - env.base.nodes]? = some node → ∀ R, R < 2 ^ nv →
         ∃ val : Graph.Value, val.scalar = node.ty ∧ Fits val ∧
           Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) (placed o p node.ty false) val)
-    {blk : ℕ} (hblk : blk < h.blocks) {pl : Graph.Placed} {r : Graph.Run} {sc : Option ℕ}
+    {blk : ℕ} (hblk : blk < h.blocks)
+    (hfixed : ∀ {k p row c} {v : Graph.Value}, cl.Live env k p →
+      (env.table.nodes[k]?).map (·.op) = some (.column c) → row < h.block →
+      ColumnSteady env t o h n c (env.frameRow ((env.scopes[k]?).getD none) p + env.row k) row →
+      v.scalar = ((env.table.nodes[k]?).map (·.ty)).getD (.int 0) → Fits v →
+      (∀ it, env.frames.at ((env.scopes[k]?).getD none) p = some it →
+        Graph.column env.cx.graph it.inside c = some v) →
+      Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) (blk * h.block + row))
+        (faces.getD k default) v)
+    {pl : Graph.Placed} {r : Graph.Run} {sc : Option ℕ}
     {q m : ℕ} (hag : Agrees env cl faces t.ast (t.virtualTrace P) (2 ^ nv) h.block blk pl r sc q m)
     {rd : Read} (hsc : rd.scope = sc) (hq : rd.frame = q) {k p : ℕ}
     (ht : env.target rd = .ok (some (k, p))) (hkm : k < m)
@@ -202,7 +221,7 @@ theorem read_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
         (faces.getD k default) v := by
   obtain ⟨mm, -, hk, h1, h2, hloc, -⟩ := target_spec ht
   rw [hsc, hq] at hloc
-  obtain ⟨v, hv, hvs, hvf, hold⟩ := hag k hkm p hloc hlive
+  obtain ⟨v, hv, hvs, hvf, hold, hcolumn⟩ := hag k hkm p hloc hlive
   refine ⟨v, hv, hvs, hvf, ?_⟩
   have hklen : k < env.table.nodes.length := by omega
   have hcopy := hcopies hrec
@@ -226,8 +245,10 @@ theorem read_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
     · rw [hs, hvs, hty]
     · rw [hty]
       exact hh
-  · rw [hcopy.2 fun p hp hpk => hc ⟨p, hp, hpk⟩]
-    exact hold
+  · rcases hcopy.2 fun p hp hpk => hc ⟨p, hp, hpk⟩ with hrow | ⟨c, hop, hin, hsteady⟩
+    · rw [hrow]
+      exact hold
+    · exact hfixed hlive hop hin hsteady hvs hvf fun it => hcolumn c it hop
 
 /-- The reads a builtin, a select, a gather or a commit makes live in a frame: each argument on
 the node's own row of the frame. -/
@@ -276,7 +297,16 @@ theorem args_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
       env.table.nodes[p.index - env.base.nodes]? = some node → ∀ R, R < 2 ^ nv →
         ∃ val : Graph.Value, val.scalar = node.ty ∧ Fits val ∧
           Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) (placed o p node.ty false) val)
-    {blk : ℕ} (hblk : blk < h.blocks) {pl : Graph.Placed} {r : Graph.Run} {k q : ℕ}
+    {blk : ℕ} (hblk : blk < h.blocks)
+    (hfixed : ∀ {k p row c} {v : Graph.Value}, cl.Live env k p →
+      (env.table.nodes[k]?).map (·.op) = some (.column c) → row < h.block →
+      ColumnSteady env t o h n c (env.frameRow ((env.scopes[k]?).getD none) p + env.row k) row →
+      v.scalar = ((env.table.nodes[k]?).map (·.ty)).getD (.int 0) → Fits v →
+      (∀ it, env.frames.at ((env.scopes[k]?).getD none) p = some it →
+        Graph.column env.cx.graph it.inside c = some v) →
+      Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) (blk * h.block + row))
+        (faces.getD k default) v)
+    {pl : Graph.Placed} {r : Graph.Run} {k q : ℕ}
     (hk : k < env.table.nodes.length)
     (hop : (∃ name, env.table.nodes[k].op = .prim name) ∨ env.table.nodes[k].op = .select ∨
       env.table.nodes[k].op = .gather ∨ env.table.nodes[k].op = .commit)
@@ -321,7 +351,7 @@ theorem args_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
     subst hmm
     subst hk'
     obtain ⟨v, hv, hvs, hvf, hhold⟩ := read_hold hP hshapes hfit hpass hfh hcopies hroots hinc
-      hrange hcount hsome hblk hag rfl rfl ht' (by omega) hl' hr'
+      hrange hcount hsome hblk hfixed hag rfl rfl ht' (by omega) hl' hr'
     rw [Nat.add_sub_cancel' h1] at hv
     refine ⟨v, hv, hvs, hvf, ?_⟩
     simp only [Env.frameRow, hit, Option.map_some, Option.getD_some]

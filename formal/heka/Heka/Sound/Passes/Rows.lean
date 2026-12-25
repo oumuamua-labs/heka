@@ -707,6 +707,68 @@ theorem rowClasses_each {h : Certificate.Height} {cutBound : ℕ} {reads : List 
   obtain ⟨at0, hat0, hbv⟩ := rowClasses_cover hrows hblk hr
   exact ⟨at0, forIn_each hy hb _ hat0, hbv⟩
 
+/-- Where `rowPairs` names rows, each of rows `row` through `row + count - 1` of
+every block lies in a class it names by two rows: each read of `reads` holds on
+the second as on the row, and on the first as on row `row` of the row's block. -/
+theorem rowPairs_cover {h : Certificate.Height} {cutBound : ℕ} {reads : List FixedRead}
+    {row count : ℕ} {rows : List (ℕ × ℕ)}
+    (hrows : rowPairs h cutBound reads row count = some rows)
+    {blk r : ℕ} (hblk : blk < h.blocks) (hr : r < count) :
+    ∃ e ∈ rows, ∀ F ∈ reads,
+      F.shape.valueAtRow (blk * h.block + (row + r)) F.numVars =
+          F.shape.valueAtRow e.2 F.numVars ∧
+        F.shape.valueAtRow (blk * h.block + row) F.numVars =
+          F.shape.valueAtRow e.1 F.numVars := by
+  unfold rowPairs at hrows
+  obtain ⟨boxes, hboxes, rfl⟩ := Option.map_eq_some_iff.mp hrows
+  rw [(cutBoxWithin_eq _ _ _ hboxes).1]
+  have hpt : [blk, r] ∈ ipoints [h.blocks, count] := mem_ipoints_cons.mpr ⟨blk, hblk, [r],
+    mem_ipoints_cons.mpr ⟨r, hr, [], by simp [ipoints], rfl⟩, rfl⟩
+  obtain ⟨B, hB, hx⟩ := List.mem_flatMap.mp ((cutBox_perm [h.blocks, count] _).mem_iff.mpr hpt)
+  have h0 := first_mem hB
+  refine ⟨_, List.mem_map.mpr ⟨B, hB, rfl⟩, fun F hF => ?_⟩
+  have hstable : Stable (fun x => F.shape.valueAtRow x F.numVars) F.all.toList
+      (fixedPeriod F.shape) :=
+    (fixed_stable F.numVars F.shape).mono (fun b hb => by
+      rw [F.all_eq]
+      exact Array.mem_def.mp (mem_rising.mpr hb)) dvd_rfl
+  have hon := cutBox_stable
+    (r := ⟨F.all, F.all_eq ▸ rising_lt _, fixedPeriod F.shape, row, [h.block, 1], 1, []⟩)
+    (List.mem_flatMap.mpr ⟨F, hF, List.mem_cons_self⟩) Nat.one_pos (by simp)
+    (fixedPeriod_pos F.shape) hstable hB hx h0
+  have hfrom := cutBox_stable
+    (r := ⟨F.all, F.all_eq ▸ rising_lt _, fixedPeriod F.shape, row, [h.block, 0], 1, []⟩)
+    (List.mem_flatMap.mpr ⟨F, hF, List.mem_cons_of_mem _ List.mem_cons_self⟩) Nat.one_pos
+    (by simp) (fixedPeriod_pos F.shape) hstable hB hx h0
+  simp only [BoxRead.eval] at hon hfrom
+  have hev : blk * h.block + (row + r) =
+      row + (List.zipWith (· * ·) [h.block, 1] [blk, r]).sum := by
+    simp only [List.zipWith_cons_cons, List.zipWith_nil_right, List.sum_cons, List.sum_nil]
+    ring
+  have hev' : blk * h.block + row =
+      row + (List.zipWith (· * ·) [h.block, 0] [blk, r]).sum := by
+    simp only [List.zipWith_cons_cons, List.zipWith_nil_right, List.sum_cons, List.sum_nil]
+    ring
+  rw [hev, hev']
+  exact ⟨hon, hfrom⟩
+
+/-- Where a loop over the rows `rowPairs` names accepts, each of rows `row` through
+`row + count - 1` of every block has a pair among them whose step accepted: each read of
+`reads` holds on its second as on the row, and on its first as on row `row` of the block. -/
+theorem rowPairs_each {h : Certificate.Height} {cutBound : ℕ} {reads : List FixedRead}
+    {row count : ℕ} {rows : List (ℕ × ℕ)}
+    (hrows : rowPairs h cutBound reads row count = some rows)
+    {ε : Type} {f : ℕ × ℕ → Unit → Except ε (ForInStep Unit)}
+    (hy : ∀ a s s', f a s ≠ .ok (.done s')) (hb : forIn rows () f = .ok ())
+    {blk r : ℕ} (hblk : blk < h.blocks) (hr : r < count) :
+    ∃ e, f e () = .ok (.yield ()) ∧ ∀ F ∈ reads,
+      F.shape.valueAtRow (blk * h.block + (row + r)) F.numVars =
+          F.shape.valueAtRow e.2 F.numVars ∧
+        F.shape.valueAtRow (blk * h.block + row) F.numVars =
+          F.shape.valueAtRow e.1 F.numVars := by
+  obtain ⟨e, he, hbv⟩ := rowPairs_cover hrows hblk hr
+  exact ⟨e, forIn_each hy hb _ he, hbv⟩
+
 end Rows
 
 end Heka.Sound
