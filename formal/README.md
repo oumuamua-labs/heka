@@ -61,8 +61,9 @@ and no bound lets a wrong one through. `heka-check` sets the bound to the bytes 
    and each column has the type its use needs.
 3. Every group of roots is the constraint G demands, compared as polynomials in normal form over
    the cells and the nodes Π shares, within bounds past which the checker refuses the program.
-4. Every value G's run depends on is constrained on the rows where G computes it, and carried by
-   copies to the rows where it is read, every one of those rows inside its block.
+4. Every value G's run depends on is constrained on the rows where G computes it and is in place
+   on each row where it is read, carried there by copies or, where it is a fixed column of G, held
+   there by the columns Π fixes for it, every one of those rows inside its block.
 5. Buses tie each call to one block of its callee.
 6. A native's chiplet is the table its crate's `formal/` proves.
 7. The boundaries bind the public values to the cells that hold G's public vector.
@@ -131,7 +132,8 @@ rechecks each of them with the pinned build.
    bound on its cuts tightened below what the instance needs, with the refusal the change
    expects, accepts each change that breaks nothing within the bounds, and fails on a change no
    instance has. It runs first on tables built by hand, which give a site to the checks no
-   instance reaches, such as those of a fixed column of G placed as a word.
+   instance reaches, such as those of a fixed column of G placed as a word or read past the row
+   of its node.
 9. `tools/reproducible.sh`: two clean builds of `heka-check` are equal byte for byte and match the
    pin, built against the hekate model the pin names.
 10. `tools/versions.py`: heka's hekate dependencies are the releases the models transcribe, from
