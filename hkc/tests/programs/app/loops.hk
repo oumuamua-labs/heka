@@ -48,3 +48,9 @@
                (if (< i e)
                  (recur (inc i) (+% acc (ys i)))
                  acc)))))
+
+(defcircuit alternating [^:static n ^:secret ^u32 x]
+  (publish (loop [i 0, ^u32 a x]
+             (if (< i n)
+               (recur (inc i) (if (bit i 0) (+% a 1) a))
+               a))))

@@ -135,4 +135,9 @@ name = "repeated"
 circuit = "app.loops/repeated"
 statics = ["16"]
 
+[[package.metadata.heka.instance]]
+name = "alternating"
+circuit = "app.loops/alternating"
+statics = ["16"]
+
 [workspace]
