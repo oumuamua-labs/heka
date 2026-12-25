@@ -29,15 +29,17 @@ the cut of its blocks (`squeezed`) or of its emits (`clipped`) to no piece, and 
 must be refused in that bound's words. G with every node marked fixed (`phases`) must
 be accepted, because G's run reads no phase and the checker may not read one either.
 
-The suite's programs hold loops inside loops and a stream of listed elements but no fixed
-column of G placed as a word, and some departures come from no mutant of an instance. Tables of
-G built by hand give those a site and run first, each described by its own doc. Liveness must
-accept two of them (`caseLiveness`), in which the passes of loop `O` differ only in how
-a loop inside it runs, and refuse each, in the words of a guard that does not mark, once
-its cuts leave out the run conditions of the loops inside a loop, which shows that the cut
-reads them. Each other case must be refused in the words of one check, by the checks that
-read of Π only the columns their seat pins (`caseChecks`). Some state counts far past
-every instance, which the checks must refuse off their classes, within the run's budget.
+Some departures come from no mutant of an instance. The suite's programs hold loops inside loops,
+a stream of listed elements and fixed columns of G placed on one bit column or as one-hot bits, but
+none placed as a word and none read past its node's own row. Tables of G built by hand give those
+departures a site and run first, each described by its own doc. Liveness must accept two of them
+(`caseLiveness`), in which the passes of loop `O` differ only in how a loop inside it runs, and
+refuse each, in the words of a guard that does not mark, once its cuts leave out the run conditions
+of the loops inside a loop, which shows that the cut reads them. The checks that read of Π only
+the columns their seat pins (`caseChecks`) must accept one case, whose fixed column of G is read
+a row past its node's own, and refuse each other case in the words of one check. Some state counts
+far past every instance, which the checks must refuse off their classes, within the run's budget.
+One runs under a bound of its own, which the cut it tests exceeds and the cut made before it fits.
 
 Every expected phrase is printed by one check alone, and names the check that refused.
 Some refusals no run reaches, kept from firing by an earlier check that refuses
@@ -46,12 +48,15 @@ them are a pass no class holds (`Env.pointOf`, `columnReads`), a publish on a pa
 its scope lacks (`slots`), a class the sweep finds a node live in that its scope
 lacks, that the node does not run in or that a read of the node reaches unmarked
 (`classLiveness`), a recorded read the copies place on no pass (`copiesClasses`),
-a column a seat pins that Π does not fix (`valuesClasses`) and an entry with no
-lowering after G's typing found one (`nodeFaces`). A live read of a node no table
-holds, or of a fixed column G lacks, meets G's own checks first, and a gate on
-a selector C gives no control bit meets C's records first. `inBlockClasses` refuses
-no read past its block, as a read lands on its target's own row, which it checks
-first, or on a row its copies run to, which `carried` holds inside the block.
+a column a seat pins that Π does not fix (`valuesClasses`), a column that holds a fixed
+column of G read past its node's row and that its seat leaves unfixed (`steady`),
+which the values check refuses first, and an entry with no lowering after G's typing
+found one (`nodeFaces`). A live read of a node no table holds, or of a fixed column
+G lacks, meets G's own checks first, and a gate on a selector C gives no control bit
+meets C's records first. `inBlockClasses` refuses no read past its block, since every
+row a read lands on meets an earlier check of the block's bound. The target's own
+row meets the first check `inBlockClasses` makes, a row the target's copies run to
+meets `carried`, and a row the target's fixed column of G is read on meets `steady`.
 
 `heka-mutants [--seconds SECONDS] INSTANCE...` names each instance by the path its stage,
 preimage and certificate share without their extensions, and requires heka-check to accept
@@ -60,8 +65,9 @@ The run fails with exit code 1 on a case built by hand whose outcome departs, on
 or misplaced mutant, on a mutant no instance has a site for, and on the cases built by hand or
 an instance whose checks pass their budget of five minutes, or of the seconds `--seconds` names.
 
-A run that passes has seen each mutant and case refused in the words of the check it departs from,
-and the checker accept the one change that breaks nothing within its bounds and both liveness cases.
+A run that passes has seen each mutant and case refused in the words of the check it departs
+from, and the checker accept the one change that breaks nothing within its bounds, both liveness
+cases and the case whose fixed column of G is read past its node's row as the checks allow.
 -/
 
 @[expose] public section
@@ -361,9 +367,9 @@ def tight (c : Certificate) (π : Program) : Option (Certificate × Program) := 
   guard (1 < h.block)
   pure ({ c with seats := .placed 0 o { h with block := 1 } b :: rest }, π)
 
-/-- Main table's first node kept in no column that a live read names and that reads no node
-C commits, moved one row on. Its readers read it off its own row, and it reads its operands
-off theirs, every such read one the checker refuses in the same words. -/
+/-- Main table's first builtin kept in no column that a live read names, with no operand that C
+commits or that reads a fixed column of G, moved one row on. Its readers read it off its own row,
+and it reads its operands off theirs, every such read one the checker refuses in the same words. -/
 def drifted (g : Graph) (c : Certificate) (π : Program) (cutBound : ℕ) :
     Option (Certificate × Program) := do
   let .placed 0 o h b :: rest := c.seats | none
@@ -375,12 +381,14 @@ def drifted (g : Graph) (c : Certificate) (π : Program) (cutBound : ℕ) :
     (← (passClasses cx 0 t base b (seatReadsOf g π o h n b) cutBound).toOption)
   let cl ← (classLiveness env).toOption
   let committed (m : ℕ) : Bool := b.faces.any (·.index == m)
+  let readsColumn (m : ℕ) : Bool :=
+    (t.nodes[m - base.nodes]?).any fun operand => operand.op matches .column _
   let k ← cl.reads.toList.findSome? fun r => do
     let k := r.node - base.nodes
     let node ← t.nodes[k]?
     guard (!committed r.node && node.op matches .prim _)
     guard (node.args.all fun a => match a with
-      | .node m => !committed m
+      | .node m => !committed m && !readsColumn m
       | .const _ => true)
     pure k
   let row ← b.rows[k]?
@@ -409,6 +417,15 @@ def lifted (g : Graph) (c : Certificate) (π : Program) : Option (Certificate ×
   let st ← t.loops.findSome? (·.states.head?)
   guard (st.node < b.rows.length)
   pure ({ c with seats := .placed 0 o h { b with rows := b.rows.set st.node 1 } :: rest }, π)
+
+/-- Main table's first fixed column of G that C places on one bit column with no word, given
+that column as its word too, a word of one bit that the column's bits are then no views of. -/
+def worded (c : Certificate) (π : Program) : Option (Certificate × Program) := do
+  let .placed 0 o h b :: rest := c.seats | none
+  let (i, p) ← b.columns.zipIdx.findSome? fun (p, i) =>
+    if p.word.isNone && p.count == 1 then some (i, p) else none
+  let body := { b with columns := b.columns.set i { p with word := some p.first } }
+  pure ({ c with seats := .placed 0 o h body :: rest }, π)
 
 /-- Shape moved by one row, later where it places runs or entries and earlier where it
 repeats a pattern or lists each row's value, whose first value then wraps round to its end. -/
@@ -707,7 +724,11 @@ def expected : String → List String
   | "evicted" => ["live outside the column's loop"]
   | "drifted" => ["kept in no column, is read on row"]
   | "drifting" => ["kept in no column, drifts off its own row"]
-  | "spanned" => ["rows its checks read"]
+  | "spanned" | "edged" => ["rows its checks read"]
+  | "dropped" | "deferred" | "cleared" | "faded" => ["leaves what it holds on the node's own row"]
+  | "overhung" => ["fixed column of G it reads is another block's"]
+  | "stacked" => ["reads may take more classes over the blocks"]
+  | "worded" => ["neither fixed nor views"]
   | "raised" => ["its publishes run on"]
   | "copied" => ["copies may take more classes over the blocks"]
   | "pinned" => ["may fall into more classes than the checker's"]
@@ -731,7 +752,8 @@ def expected : String → List String
   | "equated" => ["no `=` it alone reads"]
   | "unrun" => ["where G's run runs the circuit's body once"]
   | "tight" => ["is read live on row", "is live on row", "where a copy's next row",
-      "which lies past its block", "whose next row is past its block"]
+      "fixed column of G it reads is another block's", "which lies past its block",
+      "whose next row is past its block"]
   | "overrun" => ["record gives its run"]
   | "renumbered" => ["reads a selector C does not place"]
   | "lifted" => ["before its own row"]
@@ -851,7 +873,7 @@ def checked (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ) :
     ([("short", short c π), ("loose", loose c π), ("equated", equated g c π cutBound),
       ("late", late g c π cutBound), ("drifted", drifted g c π cutBound),
       ("unrun", unrun c π), ("tight", tight c π), ("overrun", overrun c π),
-      ("renumbered", renumbered c π), ("lifted", lifted g c π)].map
+      ("renumbered", renumbered c π), ("lifted", lifted g c π), ("worded", worded c π)].map
         fun (name, m) => (name, m.map fun (c', π') (_ : Unit) => Check.check g π' c' cutBound))
 
 /-- Run on the instance whose files share the path `path`, giving the names of its mutants
@@ -958,23 +980,27 @@ def selectedCase : Graph × Certificate.Body :=
     [(1, .marked 1)] [] .assert 4 (some 2) (.marked 0),
     caseBody nestedLoops [0, 0, 0, 3, 0] [])
 
-/-- Case built by hand that the checks must refuse, G and C's records of its one table, with
+/-- Bound on each cut in the cases, far past the pieces they take, where a case names no other. -/
+def caseBound : ℕ := 1 <<< 16
+
+/-- Case built by hand for the checks of one seat, G and C's records of its one table, with
 the fixed columns its seat pins in Π, Π's layout of its columns, the rows of each block, where
-`none` takes the most rows its records reach, and the blocks the table runs. -/
-structure RefusedCase where
+`none` takes the most rows its records reach, the blocks the table runs and each cut's bound. -/
+structure SeatCase where
   graph : Graph
   body : Certificate.Body
   pins : List FixedColumn := []
   layout : List ColumnType := []
   block : Option ℕ := none
   blocks : ℕ := 1
+  bound : ℕ := caseBound
 
 /-- Tape of a case's stream, one slot on each of the `count` iterations of its loop. -/
 def caseTape (count : ℕ) : Graph.Tape := ⟨0, 0, 1, count⟩
 
 /-- Case whose node `P` of loop `T` reads the stream `X` of loop `O`, which C commits, three rows
 past the one row of each pass of `T` and beyond the rows the checks of a pass of `O` read. -/
-def spannedCase : RefusedCase :=
+def spannedCase : SeatCase :=
   { graph := caseGraph [] [caseNode .stream [], caseNode (.prim "+%".toList) [0, 0]]
       [caseLoop (0, 2) none 1 1, caseLoop (1, 1) (some 0) 0 2] [] [(0, caseTape 2)] .assert 1
       (some 1) .every
@@ -987,21 +1013,21 @@ def middlePasses : Graph.Column := ⟨.word 1, 1, .segments [(1, 2), (5, 2)] [1,
 /-- Case whose node `P` of loop `T` reads the stream `X` of loop `O`,
 which C keeps in no column, on the passes `middlePasses` marks, on
 the row of `X` on the first of them and a row later on the last. -/
-def driftingCase : RefusedCase :=
+def driftingCase : SeatCase :=
   { graph := caseGraph [middlePasses] [caseNode .stream [], caseNode (.prim "+%".toList) [0, 0]]
       [caseLoop (0, 2) none 1 1, caseLoop (1, 1) (some 0) 3 2] [] [(0, caseTape 2)] .assert 1
       (some 1) (.marked 0)
     body := caseBody [⟨0, 0, 4, 8⟩, ⟨1, 0, 1, 4⟩] [1, 0] [] }
 
 /-- Case whose stream `S` of loop `O` holds one element and is read on both passes of `O`. -/
-def listedCase : RefusedCase :=
+def listedCase : SeatCase :=
   { graph := caseGraph [] [caseNode (.input 0) [], caseNode .stream [0]]
       [caseLoop (1, 1) none 1 1] [] [] .assert 1 (some 0) .every
     body := caseBody [⟨0, 0, 1, 2⟩] [0, 0] [] }
 
 /-- Case whose stream `X` of loop `O` is published on every pass of `O`,
 which runs the most iterations a block of hekate's largest table holds. -/
-def raisedCase : RefusedCase :=
+def raisedCase : SeatCase :=
   let passes := 2 ^ maxTableVars
   { graph := caseGraph [] [caseNode .stream []] [caseLoop (0, 1) none (passes - 1) 1] []
       [(0, caseTape passes)] .publish 0 (some 0) .every
@@ -1012,7 +1038,7 @@ def widePeriod (col : ℕ) : FixedColumn := ⟨col, .periodic (2 ^ 17) (List.rep
 
 /-- Case whose input, which C commits, its table's top reads two rows on through copies
 under a selector whose control bit holds `widePeriod`, over as many blocks of three rows. -/
-def copiedCase : RefusedCase :=
+def copiedCase : SeatCase :=
   { graph := caseGraph [] [caseNode (.input 0) [], caseNode (.prim "+%".toList) [0, 0]] [] [] []
       .assert 1 none .every
     body := { caseBody [] [0, 2] [⟨0, some 0, 1, 32⟩] with
@@ -1022,7 +1048,7 @@ def copiedCase : RefusedCase :=
 
 /-- Case whose node of its table's top that nothing reads sits two rows past
 its block of three, where its group of roots under a selector is needed. -/
-def strandedCase : RefusedCase :=
+def strandedCase : SeatCase :=
   { graph := caseGraph [] [caseNode (.input 0) [], caseNode (.prim "+%".toList) [0, 0]] [] [] []
       .assert 0 none .every
     body := { caseBody [] [0, 4] [] with
@@ -1035,7 +1061,7 @@ def firstPass : Graph.Column := ⟨.word 1, 0, .sparse [0] [1]⟩
 
 /-- Case whose loop `O` carries its state `S` from its first pass to its exit in a block
 of one row, the transition's next row past the block, `S` read on the first pass alone. -/
-def oversteppedCase : RefusedCase :=
+def oversteppedCase : SeatCase :=
   { graph := caseGraph [firstPass] [caseNode .state []]
       [⟨(0, 1), none, .every, 1, 1, caseSpan, [⟨0, .const 0⟩], [⟨.every, [.node 0]⟩], []⟩] [] []
       .assert 0 (some 0) (.marked 0)
@@ -1061,62 +1087,119 @@ def valuesBody (columns : List Certificate.Place) (hots : List Certificate.Hot) 
 def passHots : Certificate.Hot := ⟨0, 40, [(1, 0), (2, 0)]⟩
 
 /-- Values case whose one-hot bits hold `widePeriod`, over as many blocks. -/
-def pinnedCase : RefusedCase :=
+def pinnedCase : SeatCase :=
   { graph := valuesGraph
     body := valuesBody [] [passHots]
     pins := [widePeriod 40, widePeriod 41]
     blocks := 2 ^ 17 }
 
 /-- Values case whose one-hot bits are zero on every row. -/
-def unmarkedCase : RefusedCase :=
+def unmarkedCase : SeatCase :=
   { graph := valuesGraph
     body := valuesBody [] [passHots]
     pins := [⟨40, .sparse []⟩, ⟨41, .sparse []⟩] }
 
 /-- Values case whose seat pins the first of the one-hot bits alone, as a C may leave
 the bits of a hot past its clock's offsets out of the columns its records fix. -/
-def unfixedCase : RefusedCase := { unmarkedCase with pins := [⟨40, .sparse []⟩] }
+def unfixedCase : SeatCase := { unmarkedCase with pins := [⟨40, .sparse []⟩] }
 
 /-- Values case placing `passValues` with a word column holding its values, in
 blocks of two rows, which the column's read on its second pass, row 2, lies past. -/
-def spilledCase : RefusedCase :=
+def spilledCase : SeatCase :=
   { graph := valuesGraph
     body := valuesBody [⟨0, some 40, 41, 0⟩] []
-    pins := [⟨40, .sparse [(1, 1), (2, 2)]⟩]
+    pins := [⟨40, .sparse [(1, 1), (2, Coords.ofNat 2)]⟩]
     block := some 2 }
 
 /-- Values case whose one-hot bits mark a value of three limbs. -/
-def overflowedCase : RefusedCase :=
+def overflowedCase : SeatCase :=
   { graph := valuesGraph
     body := valuesBody [] [⟨0, 40, [(2 ^ 128, 0), (2, 0)]⟩] }
 
 /-- Values case placing `passValues` with a word column and 5 bit columns. -/
-def miscountedCase : RefusedCase :=
+def miscountedCase : SeatCase :=
   { graph := valuesGraph
     body := valuesBody [⟨0, some 40, 41, 5⟩] [] }
 
 /-- Values case placing `passValues` with 32 bit columns beside a word column that
 Π lays out as a bit, neither fixed nor read off the word through the expander. -/
-def unviewedCase : RefusedCase :=
+def unviewedCase : SeatCase :=
   { graph := valuesGraph
     body := valuesBody [⟨0, some 40, 41, 32⟩] []
     layout := List.replicate 40 .b32 ++ [.bit] }
 
 /-- Values case placing `passValues` with a word column that is zero on every row. -/
-def unvaluedCase : RefusedCase :=
+def unvaluedCase : SeatCase :=
   { graph := valuesGraph
     body := valuesBody [⟨0, some 40, 41, 0⟩] []
     pins := [⟨40, .sparse []⟩] }
 
 /-- Values case placing `passValues` with a word column holding its
 values and 32 bit columns of its own that are zero on every row. -/
-def unbittenCase : RefusedCase :=
+def unbittenCase : SeatCase :=
   { graph := valuesGraph
     body := valuesBody [⟨0, some 40, 41, 32⟩] []
-    pins := ⟨40, .sparse [(1, 1), (2, 2)]⟩ :: (List.range 32).map fun k => ⟨41 + k, .sparse []⟩ }
+    pins := ⟨40, .sparse [(1, 1), (2, Coords.ofNat 2)]⟩ ::
+      (List.range 32).map fun k => ⟨41 + k, .sparse []⟩ }
 
-/-- Bound on each loop's cut in the cases, far past the pieces they take. -/
-def caseBound : ℕ := 1 <<< 16
+/-- Case the checks must accept, whose node `V` of loop `O` reads `passValues` on
+the first row of both passes and whose node `P` reads `V` on the second, a row past it. C
+places `passValues` with a word column that holds each value on both rows of its pass. -/
+def steadyCase : SeatCase :=
+  { graph := caseGraph [passValues]
+      [caseNode (.column 0) [], caseNode (.prim "+%".toList) [0, 0]] [caseLoop (0, 2) none 1 1] []
+      [] .assert 1 (some 0) .every
+    body := { caseBody [⟨0, 0, 2, 4⟩] [0, 1] [] with columns := [⟨0, some 40, 41, 0⟩] }
+    pins := [⟨40, .dense ([1, 1, 2, 2].map Coords.ofNat)⟩] }
+
+/-- Steady case whose word column holds each value on the first row of its pass alone. -/
+def droppedCase : SeatCase :=
+  { steadyCase with pins := [⟨40, .sparse [(0, 1), (2, Coords.ofNat 2)]⟩] }
+
+/-- Steady case over two blocks, whose word column drops its
+first value on the second row of the second block alone. -/
+def deferredCase : SeatCase :=
+  { steadyCase with
+    blocks := 2
+    pins := [⟨40, .dense ([1, 1, 2, 2, 1, 0, 2, 2].map Coords.ofNat)⟩] }
+
+/-- Steady case placing `passValues` with 32 bit columns of its own beside the word column,
+whose lowest bit column holds the first value's bit on the first row of its pass alone. -/
+def clearedCase : SeatCase :=
+  { steadyCase with
+    body := { steadyCase.body with columns := [⟨0, some 40, 41, 32⟩] }
+    pins := ⟨40, .dense ([1, 1, 2, 2].map Coords.ofNat)⟩ :: ⟨41, .sparse [(0, 1)]⟩ ::
+      ⟨42, .sparse [(2, 1), (3, 1)]⟩ :: (List.range 30).map fun k => ⟨43 + k, .sparse []⟩ }
+
+/-- Steady case placing `passValues` by its one-hot bits,
+the first of which is set on the first row of its pass alone. -/
+def fadedCase : SeatCase :=
+  { steadyCase with
+    body := { steadyCase.body with columns := [], hots := [passHots] }
+    pins := [⟨40, .sparse [(0, 1)]⟩, ⟨41, .sparse [(2, 1), (3, 1)]⟩] }
+
+/-- Steady case in blocks of three rows, which the read
+of `V` on its second pass, row 3, lies past. -/
+def overhungCase : SeatCase := { steadyCase with block := some 3 }
+
+/-- Steady case over eight blocks under a bound of 24. The cut of
+the blocks on the row of `V` may make 16 breaks, which fits, and the cut
+of that row and the row `P` reads `V` on may make 32, which does not. -/
+def stackedCase : SeatCase :=
+  { steadyCase with
+    blocks := 8
+    pins := [⟨40, .dense ((List.replicate 8 [1, 1, 2, 2]).flatten.map Coords.ofNat)⟩]
+    bound := 24 }
+
+/-- Case whose node `P` of loop `T` reads `V` of loop `O`, which reads `passValues`, three rows
+past the first of each pass of `O`, the first row the checks of a pass of `O` do not read. -/
+def edgedCase : SeatCase :=
+  { graph := caseGraph [passValues]
+      [caseNode (.column 0) [], caseNode (.prim "+%".toList) [0, 0]]
+      [caseLoop (0, 2) none 1 1, caseLoop (1, 1) (some 0) 0 2] [] [] .assert 1 (some 1) .every
+    body := { caseBody [⟨0, 0, 1, 2⟩, ⟨1, 0, 1, 1⟩] [0, 3] [] with
+      columns := [⟨0, some 40, 41, 0⟩] }
+    pins := [⟨40, .dense ([1, 2].map Coords.ofNat)⟩] }
 
 /-- Liveness of the one table of `g` from records `b`, its loops cut by `passClasses`, or, where
 `stripped`, by `loopClasses` on scopes holding no run conditions of the loops inside a loop. -/
@@ -1134,7 +1217,7 @@ def caseLiveness (g : Graph) (b : Certificate.Body) (stripped : Bool) : Except R
 /-- Checks of the one table of case `c` that read of Π only the columns its seat
 pins, in its blocks, its cuts, liveness, fixed columns' values, copies, rows in
 the block and gated groups, then its boundaries in a table of Π holding no boundary. -/
-def caseChecks (c : RefusedCase) : Except Refusal Unit := do
+def caseChecks (c : SeatCase) : Except Refusal Unit := do
   let cx := Context.of c.graph
   let some table := c.graph.tables.head? | throw (.graph "the case holds no table")
   let base : Base := ⟨0, 0, 0, 0⟩
@@ -1144,19 +1227,19 @@ def caseChecks (c : RefusedCase) : Except Refusal Unit := do
   let n := Nat.log2 (2 * (block * c.blocks) - 1)
   let h : Certificate.Height := ⟨block, c.blocks, 2 ^ n⟩
   let fixed := fixedRows c.pins h n
-  let env := Env.of cx 0 table base b (← passClasses cx 0 table base b fixed caseBound)
+  let env := Env.of cx 0 table base b (← passClasses cx 0 table base b fixed c.bound)
   let cl ← classLiveness env
   let origin : Certificate.Offsets := ⟨0, 0, 0, 0, 0⟩
   let t : Table := ⟨c.layout, c.layout, none, { arena := #[], roots := [] }, [], c.pins, []⟩
-  valuesClasses env cl t origin h n b fixed caseBound
-  copiesClasses env cl origin h n b fixed caseBound
+  valuesClasses env cl t origin h n b fixed c.bound
+  copiesClasses env cl t origin h n b fixed c.bound
   inBlockClasses env cl h
-  gated env origin h n b fixed caseBound
+  gated env origin h n b fixed c.bound
   boundaries env cl t origin origin 0 b []
 
-/-- Each liveness case accepted and refused in the words `expected` gives it once its cuts
-are made without the run conditions of the loops inside a loop, each other case refused in its
-words, all within `seconds`, printed as the mutants are printed, `false` where one departs. -/
+/-- Each liveness case accepted and refused in the words `expected` gives it once its cuts are
+made without the run conditions of the loops inside a loop, the steady case accepted, each other
+case refused in its words, all within `seconds`, printed as the mutants are, `false` on a miss. -/
 def runCases (seconds : ℕ) : IO Bool := do
   let start ← IO.monoMsNow
   let mut held := true
@@ -1167,12 +1250,19 @@ def runCases (seconds : ℕ) : IO Bool := do
       IO.println s!"[:refused :{name} \"{r.text}\"]"
       held := false
     held := (← printRefusal s!"{name}-stripped" (caseLiveness g b true)) && held
+  match caseChecks steadyCase with
+  | .ok () => IO.println "[:accepted :steady]"
+  | .error r =>
+    IO.println s!"[:refused :steady \"{r.text}\"]"
+    held := false
   for (name, c) in [("spanned", spannedCase), ("drifting", driftingCase), ("listed", listedCase),
       ("raised", raisedCase), ("copied", copiedCase), ("pinned", pinnedCase),
       ("unmarked", unmarkedCase), ("overflowed", overflowedCase), ("miscounted", miscountedCase),
       ("unviewed", unviewedCase), ("unvalued", unvaluedCase), ("unbitten", unbittenCase),
       ("stranded", strandedCase), ("overstepped", oversteppedCase), ("spilled", spilledCase),
-      ("unfixed", unfixedCase)] do
+      ("unfixed", unfixedCase), ("dropped", droppedCase), ("deferred", deferredCase),
+      ("cleared", clearedCase), ("faded", fadedCase), ("overhung", overhungCase),
+      ("stacked", stackedCase), ("edged", edgedCase)] do
     held := (← printRefusal name (caseChecks c)) && held
   if seconds * 1000 ≤ (← IO.monoMsNow) - start then
     IO.eprintln s!"heka-mutants: the cases built by hand passed their budget of {seconds} s"
