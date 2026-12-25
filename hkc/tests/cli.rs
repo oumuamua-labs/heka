@@ -45,6 +45,16 @@ const FREE_INSTANCES: &str = "[package]\nname = \"free\"\nversion = \"0.1.0\"\n\
                               edition = \"2024\"\n\n[[package.metadata.heka.instance]]\n\
                               name = \"free\"\ncircuit = \"app.free/free\"\n\n[workspace]\n";
 
+const PARITY: &str = "(ns app.parity)\n\
+                      (defcircuit parity [^:secret ^u32 x]\n\
+                        (loop [i 0, ^u32 a x]\n\
+                          (if (< i 8) (recur (inc i) (if (bit i 0) (+% a 1) a)) (publish a))))\n";
+
+const PARITY_INSTANCES: &str = "[package]\nname = \"parity\"\nversion = \"0.1.0\"\n\
+                                edition = \"2024\"\n\n[[package.metadata.heka.instance]]\n\
+                                name = \"parity\"\ncircuit = \"app.parity/parity\"\n\n\
+                                [workspace]\n";
+
 const MANIFEST: &str =
     "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
 
@@ -711,6 +721,32 @@ fn build_writes_preimage_lock_pins() {
     );
     assert!(artifact(&dir, "fib_10.stage").starts_with(b"[:version 1]\n"));
     assert!(!dir.path().join("src/heka/fib_10.stage").exists());
+}
+
+#[test]
+fn build_accepts_select_on_fixed_test() {
+    let dir = locked_project(&[
+        ("Cargo.toml", PARITY_INSTANCES),
+        ("src/lib.rs", ""),
+        ("hk/app/parity.hk", PARITY),
+    ]);
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let certificate = String::from_utf8(artifact(&dir, "parity.certificate")).unwrap();
+    let Some(column) = certificate
+        .lines()
+        .find(|line| line.starts_with("[:column 0 "))
+    else {
+        panic!("certificate places no fixed column 0:\n{certificate}");
+    };
+
+    assert!(
+        column.starts_with("[:column 0 nil ") && column.ends_with(" 1]"),
+        "{column}"
+    );
 }
 
 #[test]

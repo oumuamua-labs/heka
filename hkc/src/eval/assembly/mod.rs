@@ -758,7 +758,7 @@ impl Placed {
         match holder {
             Holder::Column { column: fixed } => {
                 self.fixed[fixed as usize] = Columns {
-                    word: Some(column),
+                    word: None,
                     bits: (column, 1),
                 }
             }
