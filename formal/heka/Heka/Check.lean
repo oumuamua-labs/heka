@@ -81,10 +81,13 @@ The checks run in order and refuse at the first departure, naming it (`Refusal`)
 
 - Every value read live where it is not computed is right there (`copiesClasses`):
   a committed value read on a later row than its own is carried there by its
-  copy roots, their gate set on each row between; a value kept in no column,
-  which each reader recomputes on its own row, is read live on its own row alone.
-  Where reader and target meet in a loop, the read must lie within the rows
-  the checks of the loop's pass read (`loopSpan`), or the checker refuses it.
+  copy roots, their gate set on each row between; a fixed column of G read
+  past its node's own row keeps there, in each column Π fixes for it, the value
+  it has on that row (`steady`); any other value, which no column keeps and
+  each reader recomputes on its own row, is read live on its own row alone.
+  Where reader and target meet in a loop, each row from the target's own up to
+  the one before the read, and for a fixed column of G the read's row too, must
+  be one the checks of the loop's pass read (`loopSpan`), or the checker refuses.
 
 - Every row a live value is held on, its own and each one it is read on, lies inside
   its block (`inBlockClasses`): a row past it is the next block's or past the trace.
@@ -264,21 +267,35 @@ def ownBits (t : Table) (first : ℕ) (word : Option ℕ) : Bool :=
   | none => true
   | some w => !isView t (first + w) && t.virtualLayout[first + w]? != some .bit
 
+/-- Columns of a table that hold a fixed column of G of type `ty` placed
+by `p`, counted from the table's first column `first` of `t`: its word
+limb by limb, then its bits where they are fixed too (`ownBits`). -/
+def placeCells (t : Table) (first : ℕ) (ty : Graph.Scalar) (p : Certificate.Place) : List ℕ :=
+  p.word.toList.flatMap (fun w => (List.range (limbs ty)).map (w + ·)) ++
+    if ownBits t first p.word then (List.range p.count).map (p.first + ·) else []
+
 /-- Columns of a table the placement fixes, counted from the table's first
 column `first` of `t`: each selector's control bit; a fixed column of G's
 word and, where it has bits of its own (`ownBits`), its bits; the one-hot
 bits of a column not riding its clock; every clock bit and every zero. -/
 def fixedColumns (cx : Context) (t : Table) (first : ℕ) (b : Certificate.Body) : List ℕ :=
   let ofColumn (p : Certificate.Place) : List ℕ :=
-    let ty := ((cx.columns[p.index]?).map (·.ty)).getD (.int 0)
-    let word := (p.word.map fun w => (List.range (limbs ty)).map (w + ·)).getD []
-    word ++ if ownBits t first p.word then (List.range p.count).map (p.first + ·) else []
+    placeCells t first (((cx.columns[p.index]?).map (·.ty)).getD (.int 0)) p
   b.gates.map (·.2) ++ b.columns.flatMap ofColumn ++
     (b.hots.filter fun h =>
       !rides b (((cx.columns[h.column]?).map (·.owner)).getD 0) h.first).flatMap
         (fun h => (List.range h.values.length).map (h.first + ·)) ++
     b.clocks.flatMap (fun c => (List.range c.offsets.length).map (c.first + ·)) ++
     b.zeros.flatMap fun z => (List.range z.2).map (z.1 + ·)
+
+/-- Columns of a table that hold fixed column `c` of G, counted from the table's
+first column `first` of `t`: the word limb by limb, the bits where they are fixed
+too (`ownBits`), and the one-hot bits where the placement gives those. -/
+def columnCells (cx : Context) (t : Table) (first : ℕ) (b : Certificate.Body) (c : ℕ) : List ℕ :=
+  let ty := ((cx.columns[c]?).map (·.ty)).getD (.int 0)
+  (b.columns.filter (·.index == c)).flatMap (placeCells t first ty) ++
+    (b.hots.filter (·.column == c)).flatMap fun hot =>
+      (List.range hot.values.length).map (hot.first + ·)
 
 /-- Fixed columns of Π's table `t` a seat with offsets `o` pins, the `count` from its first. -/
 def seatFixed (t : Table) (o : Certificate.Offsets) (count : ℕ) : List FixedColumn :=
@@ -548,9 +565,7 @@ def valuesClasses (env : Env) (cl : ClassLiveness) (t : Table) (o : Certificate.
         | _ => false
       require views
         (refuse s!"fixed column {p.index}'s bits are neither fixed nor views of its word's column")
-    let cols := p.word.toList.flatMap (fun w => (List.range (limbs ty)).map (w + ·)) ++
-      if own then (List.range p.count).map (p.first + ·) else []
-    each p.index cols fun v rows => do
+    each p.index (placeCells t o.columns ty p) fun v rows => do
       for row in rows do
         for w in p.word.toList do
           for k in List.range (limbs ty) do
@@ -607,16 +622,40 @@ def carried (env : Env) (o : Certificate.Offsets) (h : Certificate.Height) (n : 
           row {at_} off")
   | _ => throw (refuse s!"node {m} is read on row {read}, past its own row {own}, uncopied")
 
-/-- Every value read live where it is not computed is in place on the row read, on every
-pass of the read's box. The gap from the target's own row up to the row read only grows
-over those passes, and the check reads the box's first pass and its last. A value kept
-in no column must be read on its own row on both, and a committed value must be read
-no earlier than its own row on the first. A committed value read past its own row on
-the last is carried there by its copies (`carried`), checked on the last pass of each
-class of the scope where reader and target meet. Where that scope is a loop, the read
-must lie within the rows its pass's checks read (`loopSpan`), on which the loop's cut
-reads Π's fixed columns, which leaves the copies' gate one value on each class. -/
-def copiesClasses (env : Env) (cl : ClassLiveness) (o : Certificate.Offsets)
+/-- Columns `cols` of the table, counted from its first, each fixed and holding on every row
+from `own` through `read`, a row of the block, what it holds on row `own`, in every block. Node
+`k` reads them on row `own`, and its reader finds that row's value on each of those rows. -/
+def steady (env : Env) (o : Certificate.Offsets) (h : Certificate.Height) (n : ℕ)
+    (fixed : List FixedRead) (pins : Array (Option FixedRead)) (cutBound : ℕ) (cols : List ℕ)
+    (k own read : ℕ) : Checked := do
+  let refuse := Refusal.record env.index
+  let m := env.base.nodes + k
+  require (read < h.block)
+    (refuse s!"node {m} is read on row {read}, past its block of {h.block}, where the fixed \
+      column of G it reads is another block's or past the last block")
+  let reads ← cols.mapM fun c => fixedReadAt pins o.columns fixed (o.columns + c)
+    (refuse s!"column {c}, which holds a fixed column of G read past its node's own row, \
+      is one its seat leaves unfixed")
+  let some rows := rowPairs h cutBound reads own (read - own + 1)
+    | throw (refuse s!"rows {own} to {read} of the fixed column of G that node {m} reads may \
+        take more classes over the blocks than the checker's {cutBound}")
+  for (from_, at_) in rows do
+    for F in reads do
+      require (F.shape.valueAtRow at_ n == F.shape.valueAtRow from_ n)
+        (refuse s!"node {m} is read on row {at_ / h.block * h.block + read}, and on row {at_} \
+          column {F.col - o.columns}, which holds the fixed column of G the node reads, leaves \
+          what it holds on the node's own row {from_}")
+
+/-- Every value read live where it is not computed is in place on the row read, on every pass of
+the read's box. The gap from the target's own row to the row read only grows over those passes,
+and the check reads the first and the last. A committed value and a fixed column of G must be read
+no earlier than the target's own row on the first, and any other value, which no column keeps,
+on that row on both. Read past that row on the last, a committed value is carried by its copies
+(`carried`) and a fixed column of G keeps the value it has on that row (`steady`), each on the last
+pass of each class of the scope where reader and target meet. Where they meet in a loop, every row
+`carried` or `steady` reads, up to the row before the read or through it, must be one its pass's
+checks read (`loopSpan`), where the cut leaves each fixed column of Π one value on each class. -/
+def copiesClasses (env : Env) (cl : ClassLiveness) (t : Table) (o : Certificate.Offsets)
     (h : Certificate.Height) (n : ℕ) (b : Certificate.Body) (fixed : List FixedRead)
     (cutBound : ℕ) : Checked := do
   let refuse := Refusal.record env.index
@@ -636,19 +675,18 @@ def copiesClasses (env : Env) (cl : ClassLiveness) (o : Certificate.Offsets)
     let some meet := env.meet r.scope here | throw unrun
     let own (y : List ℕ) : ℕ := passRow env.lcs y fuel here + env.row k
     let read (x : List ℕ) : ℕ := passRow env.lcs x fuel r.scope + r.off
-    if (committed[k]?).getD false then
+    let served (within : ℕ → ℕ → Bool) (held : ℕ → ℕ → Checked) : Checked := do
       require (own (first box) ≤ read (first r.box))
         (refuse s!"node {r.node} is read on row {read (first r.box)}, before its own row \
           {own (first box)}")
       if own (last box) < read (last r.box) then
-        let gate := (gates[k]?).join
         match meet with
-        | none => carried env o h n fixed pins cutBound gate k (own (last box)) (read (last r.box))
+        | none => held (own (last box)) (read (last r.box))
         | some l =>
           let outer := passRow env.lcs (last r.box) fuel meet
           let past := read (last r.box) - outer
           let span := ((env.lcs[l]?).map (·.span)).getD 0
-          require (past ≤ span)
+          require (within past span)
             (refuse s!"node {r.node} is read on row {read (last r.box)}, {past} rows past the \
               first of its pass of loop {env.base.loops + l}, beyond the {span} rows its checks \
               read")
@@ -657,16 +695,23 @@ def copiesClasses (env : Env) (cl : ClassLiveness) (o : Certificate.Offsets)
             match boxInter C (r.box.take C.length) with
             | some I =>
               let at_ := passRow env.lcs (last I) fuel meet
-              carried env o h n fixed pins cutBound gate k (at_ + (own (last box) - outer))
-                (at_ + past)
+              held (at_ + (own (last box) - outer)) (at_ + past)
             | none => pure ()
+    if (committed[k]?).getD false then
+      served (fun past span => past ≤ span)
+        (carried env o h n fixed pins cutBound (gates[k]?).join k)
     else
-      require (read (first r.box) == own (first box))
-        (refuse s!"node {r.node}, kept in no column, is read on row {read (first r.box)}, off \
-          its own row {own (first box)}")
-      require (read (last r.box) == own (last box))
-        (refuse s!"node {r.node}, kept in no column, drifts off its own row {own (last box)} to \
-          row {read (last r.box)} over the passes of its read")
+      match (env.nodes[k]?).map (·.op) with
+      | some (Graph.Op.column c) =>
+        served (fun past span => past < span)
+          (steady env o h n fixed pins cutBound (columnCells env.cx t o.columns b c) k)
+      | _ =>
+        require (read (first r.box) == own (first box))
+          (refuse s!"node {r.node}, kept in no column, is read on row {read (first r.box)}, off \
+            its own row {own (first box)}")
+        require (read (last r.box) == own (last box))
+          (refuse s!"node {r.node}, kept in no column, drifts off its own row {own (last box)} \
+            to row {read (last r.box)} over the passes of its read")
 
 /-- Every row a live value is held on lies inside its block, a class at a time. Each live
 node's own row is checked on the last pass of each class it is live in, and each live read's
@@ -1640,7 +1685,7 @@ def checkSeat (cx : Context) (declared p : ℕ) (t : Table) (ar : Arena)
   env.guarded
   let cl ← classLiveness env
   valuesClasses env cl t o h n s.body reads cutBound
-  copiesClasses env cl o h n s.body reads cutBound
+  copiesClasses env cl t o h n s.body reads cutBound
   inBlockClasses env cl h
   gated env o h n s.body reads cutBound
   let opens ← pairOpened env
@@ -1761,8 +1806,8 @@ holds to its run's typing; G names each table once, which keeps each table's bus
 each table of G in Π, a native's in the tables its model gives, the main table in one block, as G's
 run runs the circuit's body once; every column, root, fixed column, boundary and endpoint of each
 other table hkc builds is the one G demands under C's placement; G's fixed columns hold their values
-where read live, every value read off its own row is carried there, every gated group holds on
-the rows G needs, and every table function and native runs one block per time a call reaches it.
+where read live, every value read off its own row is carried or held there, every gated group holds
+on the rows G needs, and every table function and native runs one block per time a call reaches it.
 No cut a check makes takes more than `cutBound` pieces, set by `verdict` to the input's bytes. -/
 def check (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ) : Checked := do
   fueled g

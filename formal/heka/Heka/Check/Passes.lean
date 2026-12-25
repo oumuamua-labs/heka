@@ -441,6 +441,19 @@ def rowClasses (h : Certificate.Height) (cutBound : ℕ) (reads : List FixedRead
       fun boxes => boxes.map fun B =>
         row + (List.zipWith (· * ·) [h.block, 1] (pointAt B (B.map fun _ => 0))).sum
 
+/-- Rows `row` through `row + count - 1` of every block of height `h`, in
+classes on which each fixed column of `reads` takes one value on the row and
+one on row `row` of the row's block, each class by row `row` of its first
+block and by its first row, `none` where its cut would pass `cutBound`. -/
+def rowPairs (h : Certificate.Height) (cutBound : ℕ) (reads : List FixedRead) (row count : ℕ) :
+    Option (List (ℕ × ℕ)) :=
+  (cutBoxWithin cutBound [h.blocks, count] (reads.flatMap fun f =>
+    [⟨f.all, f.all_eq ▸ rising_lt _, fixedPeriod f.shape, row, [h.block, 1], 1, []⟩,
+      ⟨f.all, f.all_eq ▸ rising_lt _, fixedPeriod f.shape, row, [h.block, 0], 1, []⟩])).map
+      fun boxes => boxes.map fun B =>
+        (row + (List.zipWith (· * ·) [h.block, 0] (pointAt B (B.map fun _ => 0))).sum,
+          row + (List.zipWith (· * ·) [h.block, 1] (pointAt B (B.map fun _ => 0))).sum)
+
 /-- Reads over the counters of loop `here`, `k` of the table, on whose classes a run
 condition of loop `owner` inside it takes one value on all of `owner`'s passes below
 each pass of `here`. The condition, a column or a stream's bounds, reads the global

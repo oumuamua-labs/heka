@@ -1225,8 +1225,8 @@ def zeroShape : FixedShape → Bool
   | .lastRow | .firstRow => false
 
 /-- Every committed value's faces are its value, the premise of `Heka.Face`: never a node
-reading a fixed column, whose readers read the column's cells on their own row and which
-`copiesClasses` then keeps on that row; no bits or every bit of the value; a word read
+reading a fixed column, whose readers read the column's cells on their own row, where
+`copiesClasses` checks them against the node's row; no bits or every bit of the value; a word read
 alone on a column as wide as the value; and a word with bits either tied to them by
 `packed` roots, or read off the very column whose low bits they are, the column's bits
 above them held at zero by tail roots or zero columns, a word on a bit tied to a bit face by

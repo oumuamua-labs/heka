@@ -57,7 +57,8 @@ the row its constraint reads it on (`ClassLiveness.reads`):
 - a chiplet's results, on the row they are all ready on; a table function's inputs, on the row
   its `args` answer reads them.
 
-Where such a row is not the value's own, `copiesClasses` must carry the value there.
+Where such a row is not the value's own, `copiesClasses` must find the value there, a committed
+one carried by its copies and a fixed column of G held in the columns Π fixes for it.
 -/
 
 @[expose] public section
