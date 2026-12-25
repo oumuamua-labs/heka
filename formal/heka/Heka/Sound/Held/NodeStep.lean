@@ -4,6 +4,7 @@
 
 module
 
+public import Heka.Sound.Held.Builtins
 public import Heka.Sound.Held.Gathers
 public import Heka.Sound.Held.Streams
 

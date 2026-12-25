@@ -4,7 +4,7 @@
 
 module
 
-public import Heka.Sound.Held
+public import Heka.Sound.Held.Columns
 
 /-!
 # Streams and inputs on a held seat
@@ -441,7 +441,7 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       have hlt := (hord m hmem).2
       obtain ⟨u, hu, -, hgu⟩ := ha (m - H.env.base.nodes) (by omega) qa hloc hla
       obtain ⟨u', hu', -, -, hh⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
+        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf)
         (agrees_reads ha) rfl rfl htg (by omega) hla hreca
       have hu2 : r.value pl (H.env.base.nodes + (m - H.env.base.nodes)) = some u := hu
       rw [hu2, Option.some.injEq] at hu'

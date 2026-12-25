@@ -43,6 +43,7 @@ public import Heka.Sound.Fits
 public import Heka.Sound.Frames
 public import Heka.Sound.Gated
 public import Heka.Sound.Held
+public import Heka.Sound.Held.Builtins
 public import Heka.Sound.Held.Callees
 public import Heka.Sound.Held.Calls
 public import Heka.Sound.Held.Columns

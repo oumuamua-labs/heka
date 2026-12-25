@@ -204,7 +204,7 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     obtain ⟨k, p, ht, hkn, hlive, hrec⟩ := hread m rfl
     obtain ⟨v, hv, hvs, hfit, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
       (Held.copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
-      (Held.agrees_reads ha)
+      (Held.fixed_hold hf) (Held.agrees_reads ha)
       (rd := ⟨sc, q, row, .node m⟩) rfl rfl ht hkn hlive hrec
     obtain ⟨mm, hmm, hkm, hlo, hhi, hloc, hruns⟩ := target_spec ht
     simp only [Graph.Arg.node.injEq] at hmm
@@ -257,20 +257,7 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
         obtain ⟨col', hcol', owner, counter, hfit_, hnum, -⟩ := column_some hcolv
         rw [hgcol, Option.some.injEq] at hcol'
         subst hcol'
-        have hnoface : ∀ pf ∈ H.env.body.faces, pf.index - H.env.base.nodes ≠ k := by
-          intro pf hpf hpk
-          obtain ⟨node, hnode, hnc, -⟩ := facesHold_face hf.facesOk hpf
-          rw [hpk, List.getElem?_eq_getElem hk, Option.some.injEq] at hnode
-          subst hnode
-          exact hnc c hop
-        have hrow := (Held.copied hf hrec).2 hnoface
-        have hfr : H.env.frameRow ((H.env.scopes[k]?).getD none) p = it.row := by
-          simp [Env.frameRow, hit]
-        have hR : H.blk * H.h.block + row < 2 ^ H.nv := by
-          have := Held.row_lt hf hlive
-          unfold Held.row at this
-          rw [hrow]
-          exact this
+        obtain ⟨hin, hsteady⟩ := Held.column_read hf hk hop hit hlive hrec
         obtain ⟨owner', counter', hfind', hcr⟩ := valuesClasses_column hf.pinsOk hf.classesOk
           hf.loopsLen
           (fun _ hk => Held.scopes hf hk) hf.valuesOk hpc (by rw [hpci]; exact hcxcol) hk
@@ -279,10 +266,9 @@ theorem arg_keyed {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
         obtain ⟨-, rfl⟩ := hfind'
         have hvs' : v'.scalar = col.ty := by rw [hcty, hnty]; exact hvty
         have hplaced := Held.column_placed hf hpc (by rw [hpci]; exact hcxcol)
-          (by
-            rw [hrow, hfr, hnum]
-            simp only [Env.row, Env.rows_getElem?]
-            exact hcr H.blk hf.inside) hR hvs' hfit
+          (columnRead_steady hpc (by rw [hpci]; exact hcxcol) (by rw [hpci]; exact hsteady)
+            hf.inside (by rw [hnum]; exact hcr H.blk hf.inside))
+          (Held.block_lt hf hin) hvs' hfit
         rw [← hcty] at hcs
         rw [← hnty, ← hcty]
         exact hold_keyed hplaced hvs' hfit hcs

@@ -982,7 +982,7 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       have hv2 : r.value pl (H.env.base.nodes + km) = some v := hv
       have hbm : H.env.base.nodes + km = m := by omega
       obtain ⟨v', hv', -, -, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
+        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf)
         (agrees_reads ha) rfl rfl ht hkn hlivem hrecm
       rw [hv2, Option.some.injEq] at hv'
       subst hv'
@@ -1264,7 +1264,7 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       have hv2 : r.value pl (H.env.base.nodes + km) = some v := hv
       have hbm : H.env.base.nodes + km = m := by omega
       obtain ⟨v', hv', -, -, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
+        (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf)
         (agrees_reads ha) rfl rfl ht hkn hlivem hrecm
       rw [hv2, Option.some.injEq] at hv'
       subst hv'

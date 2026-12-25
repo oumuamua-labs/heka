@@ -386,8 +386,7 @@ theorem Held.read_lt {H : Held} (hf : H.Facts) {k p row : ℕ} (hl : H.cl.Live H
     · have := (hcar hlt).1
       omega
     · omega
-  · have := hnone fun p hp h => hfc ⟨p, hp, h⟩
-    omega
+  · rcases hnone fun p hp h => hfc ⟨p, hp, h⟩ with h | ⟨c, -, h, -⟩ <;> omega
 
 /-- A value that a committed node's faces hold on a row reads off the node's whole columns there as
 its limbs, as the public vector binds them. -/
@@ -510,7 +509,8 @@ theorem Held.pubSpec_holds {H : Held} (hf : H.Facts) {tape : List (Option Graph.
         have hfind := List.find?_eq_none.mp hnoface p' hp'
         simp only [beq_iff_eq] at hfind
         exact hfind (by omega)
-      have hrow := (Held.copied hf hrec).2 hnone
+      have hrow := ((Held.copied hf hrec).2 hnone).resolve_right fun ⟨c, hopc, _⟩ => by
+        simp [hnode, hop] at hopc
       have hR : H.blk * H.h.block + (H.env.frameRow sc q + rd) =
           H.row (m - H.env.base.nodes) p := by
         unfold Held.row

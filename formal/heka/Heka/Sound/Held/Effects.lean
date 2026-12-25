@@ -4,7 +4,7 @@
 
 module
 
-public import Heka.Sound.Held
+public import Heka.Sound.Held.Columns
 
 /-!
 # The effect step of a held seat
@@ -538,8 +538,8 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     have hv2 : r.value pl (H.env.base.nodes + k) = some v := hv
     have hbm : H.env.base.nodes + k = m := by omega
     obtain ⟨v', hv', -, -, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
-      (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside (agrees_reads ha)
-      rfl rfl ht' hkn hlive hrec
+      (copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf)
+      (agrees_reads ha) rfl rfl ht' hkn hlive hrec
     rw [hv2, Option.some.injEq] at hv'
     subst hv'
     rw [hbm] at hv2
@@ -714,9 +714,13 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
                 omega
               have := List.find?_eq_none.mp hasserted.2 p' hp'
               simp [hidx] at this
-            have hrowk := (copied hf hrec).2 hnone
-            simp only [Held.row]
-            rw [← hrowk]
+            rcases (copied hf hrec).2 hnone with hrowk | ⟨c, hopc, -⟩
+            · simp only [Held.row]
+              rw [← hrowk]
+            · obtain ⟨node, hnode, hnop⟩ := Option.map_eq_some_iff.mp hopc
+              obtain ⟨name, hname⟩ := asserted_prim hnode hasserted'
+              rw [hname] at hnop
+              cases hnop
           rw [hRrow] at heq
           have hv1 := htrue heq
           simp only [Graph.Value.ofBool, Graph.Value.word.injEq, heq_iff_eq, true_and] at hv1

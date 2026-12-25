@@ -102,7 +102,8 @@ theorem arg_worded {H : Held} (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     obtain ⟨k, p, ht, hkn, hlive, hrec⟩ := hread m rfl
     obtain ⟨v, hv, hvs, hfit, hhold⟩ := read_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk
       (Held.copied hf) hf.rootsOk hf.inc hf.range hf.count hf.placedSome hf.inside
-      (Held.agrees_reads ha) (rd := ⟨sc, q, row, .node m⟩) rfl rfl ht hkn hlive hrec
+      (Held.fixed_hold hf) (Held.agrees_reads ha) (rd := ⟨sc, q, row, .node m⟩) rfl rfl ht hkn
+      hlive hrec
     obtain ⟨mm, hmm, hkm, hlo, hhi, -, -⟩ := target_spec ht
     simp only [Graph.Arg.node.injEq] at hmm
     subst mm

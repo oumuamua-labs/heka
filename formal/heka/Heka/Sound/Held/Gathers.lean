@@ -14,9 +14,10 @@ index is a node that reads a fixed column with one-hot bits. The gather's faces 
 the bit times the gap from the first element to the element the bit's value names (`select_sum`).
 On a row where the bits are each 0 or 1 and at most one is set, the sums are the word and bits of
 the element the set bit names, or of the first element where none is set (`gather_word`,
-`gather_bit`, `gather_hold`). C commits no node that reads a fixed column, which puts the index's
-read on its own row, the gather's, where the bits carry the index's value. This gives the gather
-its step (`computes_gather`).
+`gather_bit`, `gather_hold`). C commits no node that reads a fixed column,
+which leaves the index read on its own row or on a later one where Π holds
+the column's bits as on that row (`column_read`). On the gather's row the bits
+then carry the index's value, which gives the gather its step (`computes_gather`).
 -/
 
 @[expose] public section
@@ -499,8 +500,8 @@ theorem computes_gather (hf : H.Facts)
   have hc : H.env.cx.consts = g.consts.toArray := by rw [consts_of hf, hgr]
   have hord := ordered_args hf.orderedOk hk
   have hargs := args_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk (copied hf) hf.rootsOk
-    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside hk (.inr (.inr (.inl hop')))
-    hord (agrees_reads ha) hl
+    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf) hk
+    (.inr (.inr (.inl hop'))) hord (agrees_reads ha) hl
   have hR := row_lt hf hl
   obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hf.pass
   obtain ⟨face, hstep, hview⟩ := hsteps k (by omega) (by omega) hk
@@ -554,20 +555,12 @@ theorem computes_gather (hf : H.Facts)
       (by rw [hhc]; exact hopi) hiti hli
     rw [hfind, Option.some.injEq, Prod.mk.injEq] at hfind'
     obtain ⟨-, rfl⟩ := hfind'
-    have hrow : it.row + H.env.row k =
-        iti.row + (H.env.body.rows[i - H.env.base.nodes]?).getD 0 := by
-      obtain ⟨-, hnone⟩ := copied hf hrec
-      have := hnone fun p hp hpk => by
-        obtain ⟨nd, hnd, hcolp, -⟩ := facesHold_face hf.facesOk hp
-        rw [hpk, List.getElem?_eq_getElem hki, Option.some.injEq] at hnd
-        exact hcolp c (hnd ▸ hopi)
-      simp only at this
-      rw [this]
-      simp [Env.frameRow, hiti, Env.row]
+    obtain ⟨-, hsteady⟩ := column_read hf hki hopi hiti hli hrec
     have hrowk : H.row k q = H.blk * H.h.block + (it.row + H.env.row k) := by
       simp only [row, Env.frameRow, hit, Option.map_some, Option.getD_some]
-    rw [hun, hrowk, hrow]
-    exact hot_on hf (by rw [← hrow, ← hrowk]; exact hR) (hhr H.blk hf.inside)
+    rw [hun, hrowk]
+    exact hot_on hf (by rw [← hrowk]; exact hR)
+      (hotRead_steady hh (by rw [hhc]; exact hsteady) hf.inside (hhr H.blk hf.inside))
   have htypes := types_gather hf.typesOk hf.tableAt hk hop'
   rw [← hf.context, hnk] at htypes
   have htail : ∀ a ∈ node.args.tail, a ∈ H.env.table.nodes[k].args := fun a ha' => by
