@@ -79,6 +79,10 @@ impl fmt::Display for Text<'_> {
                                 write!(f, "{} {} {}]", band.rows, band.from, band.to)?;
                             }
 
+                            if let Some(run) = selection.blocks[selector as usize] {
+                                write!(f, " :blocks {} {} {}", run.first, run.step, run.count)?;
+                            }
+
                             f.write_str("]")?
                         }
                         Holder::OneHot { column, count } => {
@@ -90,6 +94,7 @@ impl fmt::Display for Text<'_> {
                         Holder::Packed { node } => write!(f, " [{node} :packed]")?,
                         Holder::Tail { count } => write!(f, " [:tail {count}]")?,
                         Holder::Zero { count } => write!(f, " [:zero {count}]")?,
+                        Holder::Link { column } => write!(f, " [:link {column}]")?,
                     }
                 }
 

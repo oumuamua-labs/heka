@@ -1283,9 +1283,9 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
     Ok(wants)
 }
 
-/// Finds each stream in loop at table top whose items are secret
-/// inputs of its own binding, read nowhere else, at slots in progression,
-/// and unmarks those inputs, which its slots of the tape replace.
+/// Tapes each stream in loop at table top whose items are secret inputs of
+/// its own binding at slots in progression, each slot left two readers at
+/// most and some input read by taped streams alone. Unmarks every such input.
 pub(super) fn tapes(
     checked: &Checked,
     plan: &Plan,
@@ -1316,7 +1316,23 @@ pub(super) fn tapes(
         read(&mut reads, arg);
     }
 
-    let mut strided = Vec::new();
+    let picked = |id: TermId| {
+        let args = graph.args(id);
+
+        wants
+            .picks(checked, plan, requests, id)
+            .into_iter()
+            .flat_map(|picks| picks.items().flatten())
+            .filter_map(move |item| match args[item as usize + 1] {
+                Arg::Term(term) => Some(term),
+                Arg::Const(_) => None,
+            })
+    };
+
+    let mut streams = Vec::new();
+    let mut readers = vec![[NONE; 2]; graph.len()];
+    let mut streamed = vec![0u32; graph.len()];
+
     for id in graph.ids() {
         let data = graph.data(id);
         let stream =
@@ -1330,9 +1346,9 @@ pub(super) fn tapes(
             continue;
         };
 
-        let (args, items) = (graph.args(id), picks.items());
+        let args = graph.args(id);
 
-        let slots = items.clone().map(|item| {
+        let slots = picks.items().map(|item| {
             let Some(item) = item else {
                 return Some(None);
             };
@@ -1342,13 +1358,12 @@ pub(super) fn tapes(
             };
 
             let input = graph.data(term);
-            let alone = reads[term.index()] == 1
-                && plan.table_of[term.index()] == plan.table_of[id.index()]
+            let own = plan.table_of[term.index()] == plan.table_of[id.index()]
                 && input.seed.kind == SeedKind::Secret
                 && input.span == data.seed.span;
 
             match input.op {
-                Op::Input(slot) if alone => Some(Some(slot)),
+                Op::Input(slot) if own => Some(Some(slot)),
                 _ => None,
             }
         });
@@ -1357,10 +1372,44 @@ pub(super) fn tapes(
             continue;
         };
 
-        for item in items.flatten() {
-            if let Arg::Term(term) = args[item as usize + 1] {
-                kept[term.index()] = false;
+        for term in picked(id) {
+            streamed[term.index()] += 1;
+
+            if let Some(free) = readers[term.index()].iter_mut().find(|at| **at == NONE) {
+                *free = streams.len() as u32;
             }
+        }
+
+        streams.push((id, tape));
+    }
+
+    let fits: Vec<bool> = streams
+        .iter()
+        .map(|&(id, _)| {
+            picked(id).all(|term| match streamed[term.index()] {
+                1 => true,
+                by => by == 2 && reads[term.index()] == 2,
+            })
+        })
+        .collect();
+
+    let alone = |term: TermId| {
+        let by = readers[term.index()]
+            .iter()
+            .filter(|&&at| at != NONE && fits[at as usize])
+            .count();
+
+        reads[term.index()] as usize == by
+    };
+
+    let mut strided = Vec::new();
+    for (&(id, tape), _) in streams.iter().zip(&fits).filter(|&(_, &fits)| fits) {
+        if !picked(id).any(alone) {
+            continue;
+        }
+
+        for term in picked(id).filter(|&term| alone(term)) {
+            kept[term.index()] = false;
         }
 
         strided.push((id.index() as u32, tape));

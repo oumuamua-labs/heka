@@ -14,8 +14,8 @@ use crate::eval::check::{EffectKind, Protocol};
 use crate::eval::fault::{Error, Fault, Result};
 use crate::eval::layout::fault::LayoutFault;
 use crate::eval::layout::{
-    BUDGET, Band, Budget, Gate, Gates, Lives, Override, Ports, Selection, Start, Storage,
-    TERMS_PER_CELL, entry_fault, form,
+    BUDGET, Band, Blocks, Budget, Gate, Gates, Lives, Override, Ports, Selection, Start, Storage,
+    TERMS_PER_CELL, bind, entry_fault, form,
 };
 use crate::eval::prim::{self, Entry, Faces, Gating, Input, Need, Out, Roots, TermCount, Terms};
 use crate::eval::schedule::Schedule;
@@ -112,6 +112,10 @@ impl Demand {
             beyond: Vec::new(),
         };
 
+        (demand.selection.binds, demand.selection.links) = bind::plan(schedule)?;
+
+        let mut selected = vec![None; demand.selection.binds.len()];
+
         for (at, table) in staged.tables().iter().enumerate() {
             let worth = budgets
                 .iter()
@@ -127,8 +131,22 @@ impl Demand {
             demand.budget(staged, table, worth)?;
             demand.widen(staged, table);
             demand.view(staged, table);
-            demand.select(schedule, at, table)?;
+            demand.select(schedule, at, table, &mut selected)?;
         }
+
+        demand.selection.bound = demand
+            .selection
+            .binds
+            .iter()
+            .zip(selected)
+            .map(|(bind, selector)| {
+                selector.ok_or_else(|| {
+                    let span = staged.nodes()[bind.node as usize].span;
+
+                    Error::from(LayoutFault::Unselected).at(span)
+                })
+            })
+            .collect::<Result<_>>()?;
 
         Ok(demand)
     }
@@ -256,8 +274,10 @@ impl Demand {
         }
 
         for call in &staged.calls()[range(table.calls)] {
-            for &arg in &args[range(call.args)] {
-                self.take_whole(arg);
+            for (at, &arg) in args[range(call.args)].iter().enumerate() {
+                if schedule.keyed(call.table, at) {
+                    self.take_whole(arg);
+                }
             }
 
             for result in range(call.results) {
@@ -269,6 +289,15 @@ impl Demand {
         if table_at > 0 {
             for &result in &args[range(table.results)] {
                 self.take_whole(result);
+            }
+        }
+
+        for at in 0..self.selection.binds.len() {
+            let bind = self.selection.binds[at];
+
+            if bind.table as usize == table_at {
+                self.needs[bind.cell as usize].word = true;
+                self.whole[bind.cell as usize] = true;
             }
         }
 
@@ -589,7 +618,12 @@ impl Demand {
         for (offset, call) in staged.calls()[range(table.calls)].iter().enumerate() {
             let site = (call.owner, schedule.call_row(table.calls.0 + offset as u32));
 
-            readers.extend(args[range(call.args)].iter().map(|&arg| (site, arg)));
+            let keyed = args[range(call.args)]
+                .iter()
+                .enumerate()
+                .filter(|&(at, _)| schedule.keyed(call.table, at));
+
+            readers.extend(keyed.map(|(_, &arg)| (site, arg)));
         }
 
         if table_at > 0 && table.protocol == Protocol::Args {
@@ -597,7 +631,10 @@ impl Demand {
 
             if let Some(row) = inputs {
                 for at in range(table.nodes) {
-                    if matches!(staged.nodes()[at].op, Op::Input(_)) {
+                    let keyed = matches!(staged.nodes()[at].op, Op::Input(_))
+                        && !schedule.by_tape(at as u32);
+
+                    if keyed {
                         readers.push(((None, row), Arg::Term(TermId::new(at as u32))));
                     }
                 }
@@ -907,7 +944,13 @@ impl Demand {
         }
     }
 
-    fn select(&mut self, schedule: &Schedule, table_at: usize, table: &Table) -> Result<()> {
+    fn select(
+        &mut self,
+        schedule: &Schedule,
+        table_at: usize,
+        table: &Table,
+        selected: &mut [Option<u32>],
+    ) -> Result<()> {
         let staged = schedule.staged();
         let args = staged.args();
         let height = schedule.height(table_at);
@@ -985,7 +1028,24 @@ impl Demand {
             self.selection.openings.push(gate);
         }
 
+        let mut published = Vec::new();
         for effect in &staged.effects()[range(table.effects)] {
+            if matches!(effect.kind, EffectKind::Publish) {
+                let ready = args[range(effect.args)]
+                    .iter()
+                    .filter_map(|&arg| match arg {
+                        Arg::Term(leaf) => schedule.ready_in(leaf.index() as u32, effect.owner),
+                        Arg::Const(_) => None,
+                    });
+
+                published.extend(ready.map(|row| Band {
+                    scope: effect.owner,
+                    rows: effect.selector,
+                    from: row,
+                    to: row,
+                }));
+            }
+
             let gate = match (effect.kind, args[range(effect.args)].first()) {
                 (EffectKind::Assert, Some(&Arg::Term(term))) => {
                     let row = schedule
@@ -1029,9 +1089,11 @@ impl Demand {
 
             let ports = match staged.tables()[call.table as usize].protocol {
                 Protocol::Args => {
-                    let args = match call.args.1 {
-                        0 => None,
-                        _ => cover.port(&mut self.selection, &[band])?,
+                    let keyed = (0..call.args.1 as usize).any(|at| schedule.keyed(call.table, at));
+
+                    let args = match keyed {
+                        true => cover.port(&mut self.selection, &[band])?,
+                        false => None,
                     };
 
                     let ret = match call.results.1 {
@@ -1065,6 +1127,16 @@ impl Demand {
 
         let (mut live, mut copy) = (Vec::new(), Vec::new());
         let (mut planned, mut lived) = (Vec::new(), Vec::new());
+
+        let mut bound: Vec<_> = self
+            .selection
+            .binds
+            .iter()
+            .copied()
+            .filter(|bind| table_at == 0 && bind.table == 0)
+            .collect();
+
+        bound.sort_by_key(|bind| bind.node);
 
         for at in range(table.nodes) {
             let node = &staged.nodes()[at];
@@ -1124,6 +1196,15 @@ impl Demand {
                     };
 
                     self.carried(index, band, &mut live, &mut copy);
+
+                    let from = bound.partition_point(|bind| bind.node < index);
+
+                    for bind in bound[from..].iter().take_while(|bind| bind.node == index) {
+                        let unmarked = (0..bind.count)
+                            .filter(|&emit| !staged.marks(arises, bind.first + emit * bind.step));
+
+                        live.extend(unmarked.map(|emit| top(bind.row + emit * bind.rows)));
+                    }
 
                     if let Op::Returned(call) = node.op
                         && staged.tables()[staged.calls()[call as usize].table as usize].protocol
@@ -1228,6 +1309,35 @@ impl Demand {
 
         self.selection.answers.push(answered);
 
+        let block = height.block;
+
+        let mut bands = Vec::new();
+        for (at, selector) in selected.iter_mut().enumerate() {
+            let bind = self.selection.binds[at];
+
+            if bind.table as usize != table_at {
+                continue;
+            }
+
+            *selector = match table_at {
+                0 => {
+                    bands.clear();
+                    bands.extend((0..bind.count).map(|emit| top(bind.row + emit * bind.rows)));
+
+                    cover.port(&mut self.selection, &bands)?
+                }
+                _ => {
+                    let run = Blocks {
+                        first: bind.row / block,
+                        step: (bind.rows / block).max(1),
+                        count: bind.count,
+                    };
+
+                    cover.lane(&mut self.selection, top(bind.row % block), run)?
+                }
+            };
+        }
+
         let cubic = peak >= BUDGET;
 
         for (check, define, copy, lives) in planned {
@@ -1244,6 +1354,21 @@ impl Demand {
                 copy,
                 live,
             });
+        }
+
+        let rows = height.blocks * block;
+        let kept = cover.reach(&self.selection, first, &published);
+        let admits = kept.map_or(1, |row| (row + 1).next_power_of_two());
+
+        if admits < rows {
+            let every = Band {
+                scope: None,
+                rows: Rows::Every,
+                from: 0,
+                to: block - 1,
+            };
+
+            cover.port(&mut self.selection, &[every])?;
         }
 
         let count = self.selection.selectors.len() as u32 - first;
@@ -1684,7 +1809,7 @@ impl<'a> Cover<'a> {
         let rows = self.mark()?;
         let height = u64::from(self.grid.height.height);
 
-        let lives = match (rows, self.known(selection)) {
+        let lives = match (rows, self.known(selection, None)) {
             (0, _) => Lives::Gate(Gate::Never),
             (rows, _) if rows >= height => Lives::Gate(Gate::Always),
             (_, Some(selector)) => Lives::Gate(Gate::Bit(selector)),
@@ -1704,9 +1829,14 @@ impl<'a> Cover<'a> {
         let count = selection.selectors.len() as u32;
         let spans = |at: u32| &selection.spans[range(selection.covers[at as usize])];
 
+        let inside: Vec<u32> = (first..count)
+            .filter(|&at| selection.blocks[at as usize].is_none())
+            .filter(|&at| within(spans(at), &self.spans))
+            .collect();
+
         let mut overlapping = None;
-        for a in first..count {
-            for b in a + 1..count {
+        for (at, &a) in inside.iter().enumerate() {
+            for &b in &inside[at + 1..] {
                 let disjoint = union(spans(a), spans(b), &mut self.merged);
 
                 if self.merged != self.spans {
@@ -1760,7 +1890,7 @@ impl<'a> Cover<'a> {
 
         let rows = self.mark()?;
         let selector = match held(rows) {
-            true => Some(self.find(selection)),
+            true => Some(self.find(selection, None)),
             false => None,
         };
 
@@ -1769,10 +1899,37 @@ impl<'a> Cover<'a> {
         Ok((rows, selector))
     }
 
-    /// Finds the selector holding 1 on the runs `mark` left, in every
-    /// block, or makes one, printed in the layout text as the kept bands.
-    fn find(&mut self, selection: &mut Selection) -> u32 {
-        if let Some(selector) = self.known(selection) {
+    /// Picks the selector the bus counts emits over on the rows
+    /// `band` marks in the blocks of `run` and in no other block.
+    fn lane(&mut self, selection: &mut Selection, band: Band, run: Blocks) -> Result<Option<u32>> {
+        let every = Blocks {
+            first: 0,
+            step: 1,
+            count: self.grid.height.blocks,
+        };
+
+        if run == every {
+            return self.port(selection, &[band]);
+        }
+
+        keep(&[band], &mut self.kept);
+
+        let selector = match self.mark()? {
+            0 => None,
+            _ => Some(self.find(selection, Some(run))),
+        };
+
+        if let Some(selector) = selector {
+            selection.ordered[selector as usize] = true;
+        }
+
+        Ok(selector)
+    }
+
+    /// Finds the selector holding 1 on the runs `mark` left in `blocks`, or in
+    /// every block where it names none, or makes one, printed as the kept bands.
+    fn find(&mut self, selection: &mut Selection, blocks: Option<Blocks>) -> u32 {
+        if let Some(selector) = self.known(selection, blocks) {
             return selector;
         }
 
@@ -1792,21 +1949,49 @@ impl<'a> Cover<'a> {
             .push((selection.spans.len() as u32, self.spans.len() as u32));
         selection.spans.extend_from_slice(&self.spans);
         selection.ordered.push(false);
+        selection.blocks.push(blocks);
 
         bucket.push(selector);
 
         selector
     }
 
-    /// Finds the selector holding 1 on the runs `mark` left, in every block.
-    fn known(&self, selection: &Selection) -> Option<u32> {
+    /// Finds the selector holding 1 on the runs `mark` left in
+    /// `blocks` alone, or in every block where it names none.
+    fn known(&self, selection: &Selection, blocks: Option<Blocks>) -> Option<u32> {
         let bucket = self
             .keys
             .get(&self.hasher.hash_one(self.spans.as_slice()))?;
 
         bucket.iter().copied().find(|&selector| {
-            selection.spans[range(selection.covers[selector as usize])] == self.spans[..]
+            selection.blocks[selector as usize] == blocks
+                && selection.spans[range(selection.covers[selector as usize])] == self.spans[..]
         })
+    }
+
+    /// Finds the highest row hekate must keep in the table, which a selector
+    /// from `first` on marks or `published` binds. A result below that row
+    /// is safe, where one above it would leave the table free to be cut.
+    fn reach(&self, selection: &Selection, first: u32, published: &[Band]) -> Option<u32> {
+        let height = self.grid.height;
+
+        let marked = (first as usize..selection.selectors.len()).filter_map(|selector| {
+            let last = match selection.blocks[selector] {
+                Some(run) => run.first + run.count.saturating_sub(1) * run.step,
+                None => height.blocks.saturating_sub(1),
+            };
+
+            let &(_, to) = selection.spans[range(selection.covers[selector])].last()?;
+
+            Some(last * height.block + to)
+        });
+
+        let mut bound = Vec::new();
+        for &band in published {
+            self.grid.spans(self.staged, band, &mut bound);
+        }
+
+        marked.chain(bound.iter().map(|&(_, to)| to)).max()
     }
 
     /// Collects the rows the kept bands mark into sorted disjoint runs of
@@ -1934,6 +2119,7 @@ fn answers(schedule: &Schedule, table: &Table) -> (Option<u32>, Option<u32>) {
 
     let inputs = range(table.nodes)
         .filter(|&at| matches!(staged.nodes()[at].op, Op::Input(_)))
+        .filter(|&at| !schedule.by_tape(at as u32))
         .map(|at| schedule.row(at as u32))
         .max();
 
@@ -1955,6 +2141,21 @@ fn top(row: u32) -> Band {
         from: row,
         to: row,
     }
+}
+
+/// Whether every row of sorted runs `inner` lies in sorted runs `outer`.
+fn within(inner: &[(u32, u32)], outer: &[(u32, u32)]) -> bool {
+    let mut at = 0;
+
+    inner.iter().all(|&(from, to)| {
+        while outer.get(at).is_some_and(|&(_, end)| end < from) {
+            at += 1;
+        }
+
+        outer
+            .get(at)
+            .is_some_and(|&(start, end)| start <= from && to <= end)
+    })
 }
 
 /// Joins two sorted runs of rows into `merged`,

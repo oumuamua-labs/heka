@@ -481,6 +481,52 @@ fn full_table_keeps_cadence() {
 }
 
 #[test]
+fn main_ending_on_empty_row_holds_its_height() {
+    let mut session = Session::new(&[(
+        "quiet.hk",
+        "(ns quiet)\n\
+         (defcircuit c [^:secret ^[[u8 2] 8] m]\n\
+           (loop [i 0, ^u32 done (as u32 0)]\n\
+             (if (< i 8)\n\
+               (do (assert= ((m i) 0) ((m i) 1)) (recur (inc i) (+% done 1)))\n\
+               done)))",
+    )]);
+
+    let report = session.assembled("quiet/c", &[]);
+
+    assert!(report.contains("[:table quiet/c 9 1 16]"), "{report}");
+    assert!(report.contains("(cadence 1 9 0 [1])]"), "{report}");
+}
+
+#[test]
+fn table_function_on_no_bus_holds_its_height() {
+    let mut session = Session::new(&[(
+        "lone.hk",
+        "(ns lone)\n\
+         (defn ^:table matched [^[u8 2] pair]\n\
+           (assert= (nth pair 0) (nth pair 1))\n\
+           (as u32 1))\n\
+         (defcircuit c [^:secret ^[[u8 2] 8] m]\n\
+           (loop [i 0, ^u32 done (as u32 0)]\n\
+             (if (< i 8) (recur (inc i) (+% done (matched (nth m i)))) (publish done))))",
+    )]);
+
+    let report = session.assembled("lone/c", &[]);
+    let table = report
+        .split("[:table lone/matched 1 8 8]")
+        .nth(1)
+        .and_then(|rest| rest.split("[:table ").next());
+
+    // `matched` takes both inputs by tape and returns no node, which leaves it
+    // no bus. Its 8 one-row blocks fill its table, where no gate keeps a bit.
+    assert!(!report.contains("[:bus "), "{report}");
+    assert!(
+        table.is_some_and(|rows| rows.contains("(cadence 1 8 0 [1])]")),
+        "{report}"
+    );
+}
+
+#[test]
 fn vectors_read_back() {
     let mut session = Session::new(&[(
         "vectors.hk",

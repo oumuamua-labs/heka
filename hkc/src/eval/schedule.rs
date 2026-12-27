@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::fmt;
+use std::{fmt, slice};
 
 use heka_rt::shape::range;
 use hekate_core::config::MAX_FOLD_ARITY_LOG;
@@ -61,6 +61,7 @@ impl From<ScheduleFault> for Error {
 pub struct Schedule {
     staged: Staged,
     timeline: Timeline,
+    passing: Passing,
 }
 
 impl Schedule {
@@ -129,6 +130,29 @@ impl Schedule {
         let rows = caller_rows(self.staged.tables()[callee as usize].protocol);
 
         (first / u64::from(rows)) as u32
+    }
+
+    /// Tells whether calls to `table` key their argument `at`,
+    /// which they leave out where its input is passed by tape.
+    pub(super) fn keyed(&self, table: u32, at: usize) -> bool {
+        let inputs = &self.passing.inputs[range(self.passing.ranges[table as usize])];
+
+        inputs
+            .get(at)
+            .is_none_or(|&input| !self.passing.by_tape[input as usize])
+    }
+
+    /// Tells whether input `input` of table function is passed by tape.
+    pub(super) fn by_tape(&self, input: u32) -> bool {
+        self.passing.by_tape[input as usize]
+    }
+
+    /// Finds the call taking tape stream `stream` and the input it is passed at.
+    pub(super) fn passed(&self, stream: u32) -> Option<Passed> {
+        let streams = &self.passing.streams;
+        let at = streams.binary_search_by_key(&stream, |&(at, _)| at).ok()?;
+
+        Some(streams[at].1)
     }
 
     /// Innermost loop holding node `node`, `None` at table top.
@@ -511,6 +535,27 @@ struct Site {
     count: u64,
 }
 
+/// Call that takes tape stream of the main table as its argument, and
+/// the input of the call's table whose cell holds the stream's value.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Passed {
+    pub(super) call: u32,
+    pub(super) input: u32,
+}
+
+/// Inputs of table functions passed by tape. Stream passed at one takes
+/// no column in the main table, and the input's cell holds its value.
+#[derive(Debug)]
+struct Passing {
+    /// Inputs of every table in slot order, each table's by `ranges`.
+    inputs: Vec<u32>,
+    ranges: Vec<(u32, u32)>,
+    by_tape: Vec<bool>,
+
+    /// Streams passed, rising, each with its call and its input.
+    streams: Vec<(u32, Passed)>,
+}
+
 /// Buffers the pass reuses over tables, the loops
 /// and calls of each scope, grouped by scope.
 struct Scratch {
@@ -576,7 +621,9 @@ impl Text<'_> {
 
 impl fmt::Display for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Schedule { staged, timeline } = self.schedule;
+        let Schedule {
+            staged, timeline, ..
+        } = self.schedule;
         let (tables, calls) = (staged.tables(), staged.calls());
 
         for (at, table) in tables.iter().enumerate() {
@@ -658,7 +705,140 @@ pub(crate) fn schedule(staged: Staged) -> Result<Schedule> {
     timeline.mount(&staged)?;
     timeline.rank(&staged);
 
-    Ok(Schedule { staged, timeline })
+    let passing = passing(&staged, &timeline.scopes);
+
+    Ok(Schedule {
+        staged,
+        timeline,
+        passing,
+    })
+}
+
+/// Finds the inputs passed by tape, by the rule that heka-check reads off
+/// the graph. Every call of such an input's table runs in a loop at the main
+/// table's top and passes it a tape stream of that loop nothing else reads.
+fn passing(staged: &Staged, scopes: &[u32]) -> Passing {
+    let (tables, calls, args) = (staged.tables(), staged.calls(), staged.args());
+    let main = tables[0];
+
+    let mut slots = Vec::new();
+    let mut ranges = Vec::with_capacity(tables.len());
+
+    for table in tables {
+        let first = slots.len();
+
+        slots.extend(
+            range(table.nodes).filter_map(|at| match staged.nodes()[at].op {
+                Op::Input(slot) => Some((slot, at as u32)),
+                _ => None,
+            }),
+        );
+        slots[first..].sort_unstable();
+
+        ranges.push((first as u32, (slots.len() - first) as u32));
+    }
+
+    let inputs: Vec<u32> = slots.into_iter().map(|(_, input)| input).collect();
+
+    let mut reads = vec![0u32; staged.nodes().len()];
+    let mut read = |operands: &[Arg]| {
+        for &arg in operands {
+            if let Arg::Term(term) = arg {
+                reads[term.index()] += 1;
+            }
+        }
+    };
+
+    for node in &staged.nodes()[range(main.nodes)] {
+        read(&args[range(node.args)]);
+    }
+
+    for looped in &staged.loops()[range(main.loops)] {
+        for state in &staged.states()[range(looped.states)] {
+            read(slice::from_ref(&state.start));
+        }
+
+        for path in &staged.paths()[range(looped.paths)] {
+            read(&args[range(path.next)]);
+        }
+
+        read(&args[range(looped.exit)]);
+    }
+
+    for effect in &staged.effects()[range(main.effects)] {
+        read(&args[range(effect.args)]);
+    }
+
+    for call in &calls[range(main.calls)] {
+        read(&args[range(call.args)]);
+    }
+
+    read(&args[range(main.results)]);
+
+    let mut sites = vec![Vec::new(); tables.len()];
+    let mut outside = vec![false; tables.len()];
+
+    for (at, table) in tables.iter().enumerate() {
+        for call in range(table.calls) {
+            let callee = calls[call].table as usize;
+
+            match at {
+                0 => sites[callee].push(call as u32),
+                _ => outside[callee] = true,
+            }
+        }
+    }
+
+    let offered = |call: u32, at: usize| {
+        let call = &calls[call as usize];
+        let looped = call.owner?;
+        let Arg::Term(term) = *args[range(call.args)].get(at)? else {
+            return None;
+        };
+
+        let stream = term.index() as u32;
+        let alone = staged.loops()[looped as usize].parent.is_none()
+            && scopes[term.index()] == looped
+            && staged.strided(stream).is_some()
+            && reads[term.index()] == 1;
+
+        alone.then_some(stream)
+    };
+
+    let mut by_tape = vec![false; staged.nodes().len()];
+    let mut streams = Vec::new();
+
+    for (at, table) in tables.iter().enumerate() {
+        let called = !sites[at].is_empty() && !outside[at];
+
+        if !called || table.protocol != Protocol::Args || table.native.is_some() {
+            continue;
+        }
+
+        for (slot, &input) in inputs[range(ranges[at])].iter().enumerate() {
+            let first = streams.len();
+
+            streams.extend(sites[at].iter().map_while(|&call| {
+                let passed = Passed { call, input };
+
+                offered(call, slot).map(|stream| (stream, passed))
+            }));
+
+            match streams.len() - first == sites[at].len() {
+                true => by_tape[input as usize] = true,
+                false => streams.truncate(first),
+            }
+        }
+    }
+
+    streams.sort_unstable_by_key(|&(stream, _)| stream);
+
+    Passing {
+        inputs,
+        ranges,
+        by_tape,
+        streams,
+    }
 }
 
 fn paired(staged: &Staged, table: &Table) -> bool {

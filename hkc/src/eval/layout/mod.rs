@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod bind;
 mod demand;
 mod place;
 mod text;
@@ -9,6 +10,8 @@ mod text;
 pub(super) mod fault;
 
 pub use text::Text;
+
+use std::collections::BTreeMap;
 
 use fault::LayoutFault;
 use heka_rt::field::Limbs;
@@ -192,6 +195,72 @@ pub(super) enum Start {
     Opened,
 }
 
+/// Side of one of the two readers of one tape slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    /// Reader whose cell the tape takes the slot's value from.
+    Holder,
+
+    /// Reader whose cell the bus holds equal to the holder's.
+    Follower,
+}
+
+/// Number that one of the three opening slots
+/// of bind's key holds on each of its emits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Number {
+    /// Row of the emit.
+    Row,
+
+    /// One constant on every emit.
+    Constant(u128),
+
+    /// Value that link column of the bind's table, named by its
+    /// place among those of every table, holds on the emit's row.
+    Link(u32),
+}
+
+/// Endpoint of table `table` binding `node` of the main table, stream or
+/// input, by the cell of `cell` on tape slots another reader reads too.
+/// Stream emits on `count` iterations from `first` in steps of `step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Bind {
+    pub(super) node: u32,
+    pub(super) table: u32,
+    pub(super) cell: u32,
+    pub(super) role: Role,
+    pub(super) first: u32,
+    pub(super) step: u32,
+    pub(super) count: u32,
+
+    /// Row of its first emit.
+    pub(super) row: u32,
+
+    /// Rows from each emit to the next.
+    pub(super) rows: u32,
+
+    /// Holder's row, follower's row and channel its key
+    /// opens with on each emit, before the node's value.
+    pub(super) key: [Number; 3],
+}
+
+/// Link column of table `table`. It is fixed, on the row of every emit
+/// that reads it, to the row the other reader reads the same slot on.
+#[derive(Clone, Debug)]
+pub(super) struct Link {
+    pub(super) table: u32,
+    pub(super) rows: BTreeMap<u32, u32>,
+}
+
+/// Blocks of table that one selector holds its rows in,
+/// `count` of them from `first` in steps of `step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Blocks {
+    pub(super) first: u32,
+    pub(super) step: u32,
+    pub(super) count: u32,
+}
+
 /// Selectors of every table, each one range of bands,
 /// and the gate every gated root of the schedule holds on.
 #[derive(Debug, Default)]
@@ -228,6 +297,18 @@ pub(super) struct Selection {
     /// Stream node, element and the gate of the root
     /// tying them on the row of the element's iteration.
     pub(super) ties: Vec<(u32, u32, Gate)>,
+
+    /// Blocks each selector holds its rows in, none for every block.
+    pub(super) blocks: Vec<Option<Blocks>>,
+
+    /// Binds of every table, each table's in the order of its endpoints.
+    pub(super) binds: Vec<Bind>,
+
+    /// Selector of the rows each bind emits on.
+    pub(super) bound: Vec<u32>,
+
+    /// Link columns of every table, which `Number::Link` names by place.
+    pub(super) links: Vec<Link>,
 }
 
 /// Coefficients of each fixed column tables read, one per bit of
@@ -330,6 +411,10 @@ pub(super) enum Holder {
 
     /// Bits of fixed arena or fixed word that no value uses, fixed at zero.
     Zero { count: u32 },
+
+    /// Link column `column` of the table, fixed on the row of each emit
+    /// that reads it to the row the other reader reads the slot on.
+    Link { column: u32 },
 }
 
 impl Holder {
@@ -346,7 +431,8 @@ impl Holder {
             | Self::OneHot { .. }
             | Self::Clock { .. }
             | Self::Tail { .. }
-            | Self::Zero { .. } => 1,
+            | Self::Zero { .. }
+            | Self::Link { .. } => 1,
         }
     }
 }
@@ -527,6 +613,7 @@ pub(super) fn entry_fault(op: &'static str, refusal: Refusal) -> LayoutFault {
             LayoutFault::Miscount(op)
         }
         Refusal::Face { .. } | Refusal::Need => LayoutFault::Faces(op),
+        Refusal::Shape(error) => LayoutFault::Shape { op, error },
     }
 }
 

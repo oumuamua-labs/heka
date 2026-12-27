@@ -805,7 +805,7 @@ fn public_leaf_read_through_stream_makes_stream_whole() {
 }
 
 #[test]
-fn input_held_on_several_stream_rows_commits_its_own_column() {
+fn input_read_by_two_sibling_streams_commits_no_column() {
     let siblings = laid_out(
         "(defcircuit c [^:secret ^[u32 2] xs]\n\
            (let [p (loop [i 0, ^u32 acc 0] (if (< i 2) (recur (inc i) (+% acc (nth xs i))) acc))\n\
@@ -814,6 +814,19 @@ fn input_held_on_several_stream_rows_commits_its_own_column() {
         "c",
     );
 
+    assert_eq!(
+        siblings,
+        "[:table user/c 30 9 167]\n\
+         [:expand-bits 3 b32 [0 u32 :both] [1 u32 :both] [3 u32 :both]]\n\
+         [:expand-bits 2 b32 [2 :cells 31] [6 :cells 31] [:tail 2]]\n\
+         [:pass-through 2 b32 [4 u32 :word] [6 u32 :word]]\n\
+         [:reuse-pass-through 0 3]\n\
+         [:control-bits 2 [:gate [0 (marked 0) 0 0]] [:gate [0 :every 0 0]]]\n"
+    );
+}
+
+#[test]
+fn input_held_on_several_stream_rows_commits_its_own_column() {
     let nested = laid_out(
         "(defcircuit c [^:secret ^[u32 2] xs ^:secret ^u32 x]\n\
            (loop [i 0, ^u32 acc x]\n\
@@ -823,12 +836,6 @@ fn input_held_on_several_stream_rows_commits_its_own_column() {
         "c",
     );
 
-    assert!(
-        siblings.contains(
-            "[:pass-through 4 b32 [0 u32 :word] [1 u32 :word] [6 u32 :word] [8 u32 :word]]\n"
-        ),
-        "{siblings}"
-    );
     assert!(
         nested.contains(
             "[:pass-through 4 b32 [0 u32 :word] [1 u32 :word] [2 u32 :word] [3 u32 :word]]\n"

@@ -455,6 +455,18 @@ fn sort(
         });
     }
 
+    let links = demand
+        .selection
+        .links
+        .iter()
+        .enumerate()
+        .filter(|(_, link)| link.table as usize == table_at)
+        .map(|(column, _)| Holder::Link {
+            column: column as u32,
+        });
+
+    groups.whole[above(u32::BITS)].extend(links);
+
     groups
 }
 

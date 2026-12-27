@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use hekate_core::errors;
+
 use crate::eval::fault::{Error, Fault};
 
 /// Tells why layout stopped, or why a later
@@ -18,6 +20,13 @@ pub(crate) enum LayoutFault {
     /// Entry of witness op that refuses the faces layout planned.
     Faces(&'static str),
 
+    /// Entry of witness op whose operands or cells
+    /// an atom of hekate refuses, compiler fault.
+    Shape {
+        op: &'static str,
+        error: errors::Error,
+    },
+
     /// Table whose bytes per row pass the `:budget` of its
     /// definition, `cuts` of its values cut for the terms they save.
     Budget { bytes: u32, budget: u32, cuts: u32 },
@@ -27,6 +36,15 @@ pub(crate) enum LayoutFault {
 
     /// Fixed column whose rows come out of order or past their block.
     Rows,
+
+    /// Tape slot of the main table that three readers read, compiler fault.
+    Crowded(usize),
+
+    /// Tape slot of the main table that one reader reads twice, compiler fault.
+    Reread(usize),
+
+    /// Bind of tape reader that layout found no selector for, compiler fault.
+    Unselected,
 }
 
 impl LayoutFault {
@@ -39,6 +57,9 @@ impl LayoutFault {
             }
             Self::Faces(op) => {
                 format!("internal: entry of `{op}` refuses the faces layout planned")
+            }
+            Self::Shape { op, error } => {
+                format!("internal: hekate refuses what entry of `{op}` hands it: {error}")
             }
             Self::Budget {
                 bytes,
@@ -58,6 +79,15 @@ impl LayoutFault {
             }
             Self::Rows => {
                 String::from("internal: fixed column fills rows out of order or past their block")
+            }
+            Self::Crowded(slot) => {
+                format!("internal: three readers read slot {slot} of main table's tape")
+            }
+            Self::Reread(slot) => {
+                format!("internal: one reader reads slot {slot} of main table's tape twice")
+            }
+            Self::Unselected => {
+                String::from("internal: layout found no selector for rows of tape bind")
             }
         }
     }
