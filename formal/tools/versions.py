@@ -12,9 +12,9 @@ model the workspace's core crates, hekate-keccak's model the chiplet. heka's Car
 resolve each crate a model transcribes to exactly that model's version, and hekate-math to the
 version hekate's own tree resolves.
 
-A version is only a label, and each crate must also come from where that release lives: crates.io,
-or a crate of the checkout the model sits in with no uncommitted change, the one a local patch
-points heka at.
+A version is only a label, and each crate must also come from where that release lives. That is
+crates.io, a crate of the checkout the model sits in with no uncommitted change, which a local
+patch points heka at, or the commit that checkout stands at, which a git patch pins heka to.
 """
 
 import json
@@ -74,6 +74,21 @@ def patched(package: dict, model: pathlib.Path) -> str | None:
     return None
 
 
+def pinned(crate: str, source: str, model: pathlib.Path) -> str | None:
+    """Why heka's `source` of `crate` is neither crates.io nor the commit
+    its model's checkout stands at, or `None` where it is that commit."""
+    origin, _, commit = source.rpartition("#")
+    if not origin.startswith("git+"):
+        return (f"heka links {crate} from {source}, neither crates.io nor a commit of its "
+                f"model's checkout")
+
+    head = run("git", "-C", str(model), "rev-parse", "HEAD").strip()
+    if commit != head:
+        return f"heka links {crate} from commit {commit}, its model's checkout stands at {head}"
+
+    return None
+
+
 def locked(lock: pathlib.Path, crate: str) -> tuple[str, str | None]:
     """The one version of `crate` that `lock` resolves, and the source it records, `None` for a
     path package."""
@@ -130,8 +145,8 @@ def main() -> int:
                     paths = paths if paths is not None else resolved(formal.parent)
                     failures += [why for package in paths.get(crate, [])
                                  if (why := patched(package, model)) is not None]
-                elif source != REGISTRY:
-                    failures.append(f"heka links {crate} from {source}, not crates.io")
+                elif source != REGISTRY and (why := pinned(crate, source, model)) is not None:
+                    failures.append(why)
         hekate_lock = model_package(formal, "hekate").parent / "Cargo.lock"
         linked_math, _ = locked(heka_lock, "hekate-math")
         model_math, _ = locked(hekate_lock, "hekate-math")

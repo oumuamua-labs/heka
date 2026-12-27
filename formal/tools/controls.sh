@@ -404,7 +404,24 @@ refused "version tie on a hekate-keccak behind its model" \
   "heka links hekate-keccak 0.12.0, the hekate-keccak model transcribes 0.13.0" "${tie_check[@]}"
 tie_source=git+https://example.invalid/hekate tie_layout 0.40.0 0.40.0 0.13.0 0.13.0 0.13.0 0.13.0
 refused "version tie on a hekate of the model's version from elsewhere" \
-  "heka links hekate-core from git+https://example.invalid/hekate, not crates.io" "${tie_check[@]}"
+  "heka links hekate-core from git+https://example.invalid/hekate, neither crates.io nor a commit" \
+  "${tie_check[@]}"
+
+# The layout's hekate becomes a git checkout of one commit, which heka's lock then names.
+tie_layout 0.40.0 0.40.0 0.13.0 0.13.0 0.13.0 0.13.0
+git -C "$tie/hekate" init -q
+git -C "$tie/hekate" -c user.name=control -c user.email=control@example.invalid \
+  commit -q --allow-empty -m control
+tie_head=$(git -C "$tie/hekate" rev-parse HEAD)
+tie_other=0000000000000000000000000000000000000000
+tie_source="git+https://example.invalid/hekate?rev=$tie_head#$tie_head" \
+  lock 0.40.0 0.13.0 0.13.0 > "$tie/heka/Cargo.lock"
+accepted "version tie on the commit the model's checkout stands at" "${tie_check[@]}"
+tie_source="git+https://example.invalid/hekate?rev=$tie_other#$tie_other" \
+  lock 0.40.0 0.13.0 0.13.0 > "$tie/heka/Cargo.lock"
+refused "version tie on another commit than the model's checkout stands at" \
+  "heka links hekate-core from commit $tie_other, its model's checkout stands at $tie_head" \
+  "${tie_check[@]}"
 
 # A crate whose library is $1, a configuration naming it, and a Lean file citing $2.
 pins_layout() {

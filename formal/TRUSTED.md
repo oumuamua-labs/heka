@@ -48,7 +48,8 @@ The kernel gate checks the build twice more. The toolchain's exporter writes eve
 all it rests on; Lean's kernel replays it into an empty environment, and nanoda checks it admitting
 only the three axioms. A fault in the exporter could weaken these checks, never the build's own.
 
-The version tie makes the theorems speak of the circuits heka builds. It refuses a `Cargo.lock`
-that links a hekate or hekate-keccak other than the release the models transcribe, or links one
-from anywhere but crates.io and a clean checkout of the model's own tree. `hkc/checker.txt` pins a
-digest of the model's files, and the reproducible-build check refuses a model that differs from it.
+The version tie makes the theorems speak of the circuits heka builds. It refuses
+a `Cargo.lock` that links a hekate or hekate-keccak other than the release the models
+transcribe, or links one from anywhere but crates.io, a clean checkout of the model's
+own tree and the commit that checkout stands at. `hkc/checker.txt` pins a digest of
+the model's files, and the reproducible-build check refuses a model that differs from it.
