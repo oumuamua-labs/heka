@@ -327,10 +327,18 @@ impl Filler<'_> {
 
                 self.free(table, node, row, place, own)
             }
-            Op::Stream | Op::Tape(_) => {
+            Op::Stream => {
                 let own = self.element(table, node, place)?;
 
                 self.free(table, node, row, place, own)
+            }
+            Op::Tape(at) => {
+                let own = self.element(table, node, place)?;
+
+                match plan.bound(at, row) {
+                    true => own,
+                    false => self.free(table, node, row, place, own),
+                }
             }
             Op::Returned(call) => self.returned(table, node, call, row, place)?,
             Op::Entry(kernel) => {
@@ -481,6 +489,7 @@ impl Filler<'_> {
             base,
             stride,
             count,
+            ..
         } = plan.strided[at as usize];
 
         let Some(read) = step.checked_sub(first).filter(|&read| read < count) else {

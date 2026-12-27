@@ -65,6 +65,10 @@ pub struct Plan<'p> {
     /// Slots of the tape each stream of `Op::Tape` reads.
     pub strided: Cow<'p, [Strided]>,
 
+    /// Rows on which each stream of `Op::Tape` is bound to
+    /// the other reader of its slot, which `Strided::binds` ranges.
+    pub binds: Cow<'p, [Gate]>,
+
     /// Values the shapes of `series` read, field elements flat.
     pub staged: Values<'p>,
 
@@ -102,6 +106,13 @@ impl Plan<'_> {
             Rows::Marked(series) => self.value(series, iteration) != [0, 0],
             Rows::Never => false,
         }
+    }
+
+    /// Tells whether stream `tape` of `strided` is bound on `row` of its table.
+    pub fn bound(&self, tape: u32, row: u32) -> bool {
+        self.binds[range(self.strided[tape as usize].binds)]
+            .iter()
+            .any(|&gate| self.on(gate, row))
     }
 
     /// Reads the value `series` holds on `row` of `table`,
@@ -145,20 +156,26 @@ impl Plan<'_> {
         (step <= data.trip).then_some(run as u32 * (data.trip + 1) + step)
     }
 
-    /// Counts the slots of the tape of `table`, those its input
-    /// nodes take and those each of its tape streams reads.
+    /// Gives the length of the tape of `table`, one past the last
+    /// slot its input nodes take or its tape streams read.
     pub fn inputs(&self, table: usize) -> usize {
         self.nodes[range(self.tables[table].nodes)]
             .iter()
             .map(|node| {
                 let limbs = node.field.map_or(1, Tower::limbs) as usize;
                 match node.op {
-                    Op::Input(_) => limbs,
-                    Op::Tape(at) => self.strided[at as usize].count as usize * limbs,
+                    Op::Input(slot) => slot as usize + limbs,
+                    Op::Tape(at) => {
+                        let tape = self.strided[at as usize];
+                        let steps = tape.count.saturating_sub(1) as usize;
+
+                        tape.base as usize + tape.stride.max(0) as usize * steps + limbs
+                    }
                     _ => 0,
                 }
             })
-            .sum()
+            .max()
+            .unwrap_or(0)
     }
 
     /// Gives the row of one block `iteration` of loop `looped` starts on.
@@ -475,6 +492,9 @@ pub struct Strided {
 
     /// Iterations of each run that read the tape.
     pub count: u32,
+
+    /// Rows it is bound on, in `Plan::binds`.
+    pub binds: (u32, u32),
 }
 
 /// Values one array of shapes reads through each shape's ranges.
