@@ -40,7 +40,7 @@ once its SHA-256 matches the pin. The download comes from
 `HEKA_CHECK` names a checker built from the same checkout instead, for a machine without network,
 and it too must hash to the pin: hkc hashes the file and keeps its bytes in `~/.cache/hkc`, where
 it runs them. Two clean builds of one checkout are equal byte for byte. Building it takes [elan]
-and Hekate's repository at commit `9f5ae40eba9ed1ac70672c2206b81e57b8513df5`, cloned beside Heka's.
+and Hekate's repository at commit `1e1f918743141a19f6d2d3c0a99b2df954b95492`, cloned beside Heka's.
 
 ```sh
 cd heka/formal
@@ -108,15 +108,15 @@ hekate-verifier = { version = "=0.40.0", default-features = false, features = ["
 
 # hkc is built against Hekate at this commit, past 0.40.0 on crates.io.
 [patch.crates-io]
-hekate-crypto = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
-hekate-core = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
-hekate-program = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
-hekate-keccak = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
-hekate-sdk = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
-hekate-scribble = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
-hekate-verifier = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
-hekate-prover-sys = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
-hekate-testkit = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-crypto = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
+hekate-core = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
+hekate-program = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
+hekate-keccak = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
+hekate-sdk = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
+hekate-scribble = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
+hekate-verifier = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
+hekate-prover-sys = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
+hekate-testkit = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
 ```
 
 The dev-dependencies serve the tests `hkc test` writes, and `public` gives them

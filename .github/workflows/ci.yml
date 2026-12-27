@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: oumuamua-labs/hekate
-          ref: 9f5ae40eba9ed1ac70672c2206b81e57b8513df5
+          ref: 1e1f918743141a19f6d2d3c0a99b2df954b95492
           path: hekate
       - name: Install elan
         run: |
@@ -100,7 +100,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: oumuamua-labs/hekate
-          ref: 9f5ae40eba9ed1ac70672c2206b81e57b8513df5
+          ref: 1e1f918743141a19f6d2d3c0a99b2df954b95492
           path: hekate
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -147,7 +147,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: oumuamua-labs/hekate
-          ref: 9f5ae40eba9ed1ac70672c2206b81e57b8513df5
+          ref: 1e1f918743141a19f6d2d3c0a99b2df954b95492
           path: hekate
       - name: Install elan
         run: |

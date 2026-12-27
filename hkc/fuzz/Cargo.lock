@@ -184,7 +184,7 @@ dependencies = [
 [[package]]
 name = "hekate-core"
 version = "0.40.0"
-source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=1e1f918743141a19f6d2d3c0a99b2df954b95492#1e1f918743141a19f6d2d3c0a99b2df954b95492"
 dependencies = [
  "hekate-crypto",
  "hekate-math",
@@ -196,7 +196,7 @@ dependencies = [
 [[package]]
 name = "hekate-crypto"
 version = "0.40.0"
-source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=1e1f918743141a19f6d2d3c0a99b2df954b95492#1e1f918743141a19f6d2d3c0a99b2df954b95492"
 dependencies = [
  "blake3",
  "hekate-math",
@@ -206,7 +206,7 @@ dependencies = [
 [[package]]
 name = "hekate-gadgets"
 version = "0.40.0"
-source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=1e1f918743141a19f6d2d3c0a99b2df954b95492#1e1f918743141a19f6d2d3c0a99b2df954b95492"
 dependencies = [
  "hekate-core",
  "hekate-math",
@@ -219,7 +219,7 @@ dependencies = [
 [[package]]
 name = "hekate-keccak"
 version = "0.13.0"
-source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=1e1f918743141a19f6d2d3c0a99b2df954b95492#1e1f918743141a19f6d2d3c0a99b2df954b95492"
 dependencies = [
  "hekate-core",
  "hekate-math",
@@ -241,7 +241,7 @@ dependencies = [
 [[package]]
 name = "hekate-program"
 version = "0.40.0"
-source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=1e1f918743141a19f6d2d3c0a99b2df954b95492#1e1f918743141a19f6d2d3c0a99b2df954b95492"
 dependencies = [
  "hashbrown",
  "hekate-core",

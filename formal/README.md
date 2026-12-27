@@ -148,7 +148,7 @@ rechecks each of them with the pinned build.
     crates.io, a clean checkout of the model's own tree or the commit that checkout stands at.
 
 Step 8 reads the instances `hkc build` writes. From a clone of heka with hekate at
-commit `9f5ae40eba9ed1ac70672c2206b81e57b8513df5` beside it, run from `heka/formal`:
+commit `1e1f918743141a19f6d2d3c0a99b2df954b95492` beside it, run from `heka/formal`:
 
 ```sh
 lake exe cache get
