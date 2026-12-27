@@ -37,6 +37,7 @@ struct Lowering<'a> {
     args: Vec<plan::Arg>,
     consts: Vec<plan::Const>,
     strided: Vec<plan::Strided>,
+    bound: Vec<(u32, plan::Gate)>,
     known: HashMap<(Limbs, u16, Option<Tower>), u32>,
 }
 
@@ -57,11 +58,15 @@ impl Lowering<'_> {
             Op::Hint => (plan::Op::Hint, self.args(args, |_| field, None)?),
             Op::Stream => match staged.strided(node) {
                 Some(tape) => {
+                    let from = self.bound.partition_point(|&(stream, _)| stream < node);
+                    let to = self.bound.partition_point(|&(stream, _)| stream <= node);
+
                     self.strided.push(plan::Strided {
                         first: tape.first,
                         base: tape.base,
                         stride: tape.stride,
                         count: tape.count,
+                        binds: since(from, to),
                     });
 
                     (plan::Op::Tape(self.strided.len() as u32 - 1), (0, 0))
@@ -247,8 +252,21 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
         args: Vec::new(),
         consts: Vec::new(),
         strided: Vec::new(),
+        bound: Vec::new(),
         known: HashMap::new(),
     };
+
+    let selection = assembly.layout.selection();
+
+    lowering.bound = selection
+        .binds
+        .iter()
+        .zip(&selection.bound)
+        .filter(|(bind, _)| bind.table == 0 && staged.strided(bind.node).is_some())
+        .map(|(bind, &selector)| (bind.node, lowering.gate(0, layout::Gate::Bit(selector))))
+        .collect();
+
+    lowering.bound.sort_by_key(|&(stream, _)| stream);
 
     let mut node_tables = vec![0; staged.nodes().len()];
     let mut loop_tables = vec![0; staged.loops().len()];
@@ -440,6 +458,7 @@ pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
         series: Cow::Owned(series),
         clocks: Cow::Borrowed(clocks),
         strided: Cow::Owned(lowering.strided),
+        binds: Cow::Owned(lowering.bound.into_iter().map(|(_, gate)| gate).collect()),
         staged: Values {
             store: store.view(),
             runs: Cow::Borrowed(runs),
@@ -584,6 +603,7 @@ fn leaves(staged: &Staged, inputs: &[Value]) -> Result<Zeroizing<Vec<u128>>> {
     }
 
     slots.sort_unstable_by_key(|&(slot, _)| slot);
+    slots.dedup_by_key(|&mut (slot, _)| slot);
 
     let mut flat = Vec::new();
     for input in inputs {

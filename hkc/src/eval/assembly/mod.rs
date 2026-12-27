@@ -705,6 +705,7 @@ struct Placed {
     hot: Vec<(u32, u32)>,
     clocks: Vec<(u32, u32)>,
     gates: Vec<u32>,
+    links: Vec<u32>,
     packs: Vec<(u32, u32)>,
     tails: Vec<(u32, u32)>,
     zeros: Vec<(u32, u32)>,
@@ -725,6 +726,7 @@ impl Placed {
                 self.values[node as usize].word = Some(column);
                 self.packs.push((node, column));
             }
+            Holder::Link { column: link } => self.links[link as usize] = column,
             Holder::Gate { .. }
             | Holder::OneHot { .. }
             | Holder::Clock { .. }
@@ -742,7 +744,7 @@ impl Placed {
             Holder::Clock { owner, .. } => self.clocks[owner as usize] = bits,
             Holder::Tail { .. } => self.tails.push(bits),
             Holder::Zero { .. } => self.zeros.push(bits),
-            Holder::Gate { .. } | Holder::Packed { .. } => {}
+            Holder::Gate { .. } | Holder::Packed { .. } | Holder::Link { .. } => {}
         }
     }
 
@@ -926,6 +928,7 @@ pub(crate) fn assemble(
     let (nodes, columns) = (staged.nodes().len(), staged.columns().len());
     let (tables, loops) = (staged.tables().len(), staged.loops().len());
     let selectors = layout.selection().selectors.len();
+    let links = layout.selection().links.len();
     let positions = positions(staged, sources);
 
     let mut assembly = Assembly {
@@ -940,6 +943,7 @@ pub(crate) fn assemble(
             hot: vec![(0, 0); columns],
             clocks: vec![(0, 0); loops],
             gates: vec![0; selectors],
+            links: vec![0; links],
             packs: Vec::new(),
             tails: Vec::new(),
             zeros: Vec::new(),
@@ -1101,14 +1105,25 @@ fn fix(
 
     for selector in range(selection.tables[table]) {
         let spans = &selection.spans[range(selection.covers[selector])];
-        let shape = grid.selector(spans, selection.ordered[selector], &mut pins.values)?;
+        let (run, counted) = (selection.blocks[selector], selection.ordered[selector]);
 
         pins.shapes.push(Pin {
             column: placed.gates[selector],
             ty: Scalar::Word(1),
-            shape,
+            shape: grid.selector(spans, run, counted, &mut pins.values)?,
             span: None,
         });
+    }
+
+    for (link, &column) in selection.links.iter().zip(&placed.links) {
+        if link.table as usize == table {
+            pins.shapes.push(Pin {
+                column,
+                ty: Scalar::Word(32),
+                shape: grid.link(&link.rows, &mut pins.values)?,
+                span: None,
+            });
+        }
     }
 
     for (at, column) in staged.columns().iter().enumerate() {
@@ -1485,7 +1500,7 @@ fn taken(staged: &Staged, holder: Holder) -> u32 {
         | Holder::Clock { count, .. }
         | Holder::Tail { count }
         | Holder::Zero { count } => count,
-        Holder::Gate { .. } | Holder::Packed { .. } => 0,
+        Holder::Gate { .. } | Holder::Packed { .. } | Holder::Link { .. } => 0,
     }
 }
 

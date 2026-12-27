@@ -12,7 +12,7 @@ use heka_rt::kernel::{Gate, Index, Kernel, Lowering};
 use heka_rt::plan::{self, Plan};
 use heka_rt::shape::{Pack, Settled, Shape, range};
 use hekate_core::trace::ColumnType;
-use hekate_program::permutation::Side;
+use hekate_program::permutation::{MAX_ROW_INDEX_BYTES, Side};
 
 use crate::eval::Interpreter;
 use crate::eval::fault::{Error, Result};
@@ -338,10 +338,12 @@ impl<'a> Rust<'a> {
         list(w, "strided", &plan.strided, |w, strided| {
             write!(
                 w,
-                "plan::Strided {{ first: {}, base: {}, stride: {}, count: {} }}",
-                strided.first, strided.base, strided.stride, strided.count
+                "plan::Strided {{ first: {}, base: {}, stride: {}, count: {}, binds: {:?} }}",
+                strided.first, strided.base, strided.stride, strided.count, strided.binds
             )
         })?;
+
+        list(w, "binds", &plan.binds, |w, &gate| gate_literal(w, gate))?;
 
         values_literal(w, "staged", &plan.staged)?;
         list(w, "slots", &plan.slots, |w, slot| write!(w, "{slot:?}"))?;
@@ -693,18 +695,25 @@ impl<'a> Rust<'a> {
                     Key::Constant(value) => {
                         write!(w, "(Source::Const({value}), {label:?}.as_bytes()), ")?
                     }
+                    Key::Row => write!(
+                        w,
+                        "(Source::RowIndexLeBytes({MAX_ROW_INDEX_BYTES}), {label:?}.as_bytes()), "
+                    )?,
                 }
             }
 
-            let side = match endpoint.side {
-                Side::Request => "Request",
-                Side::Response => "Response",
-            };
+            if endpoint.bus.ranked() {
+                let side = match endpoint.side {
+                    Side::Request => "Request",
+                    Side::Response => "Response",
+                };
 
-            write!(
-                w,
-                "(Source::EmitRank(Side::{side}), EMIT_RANK_LABEL)], Some("
-            )?;
+                uses.ranks = true;
+
+                write!(w, "(Source::EmitRank(Side::{side}), EMIT_RANK_LABEL)")?;
+            }
+
+            w.write_str("], Some(")?;
             circuit.col(w, endpoint.selector)?;
             w.write_str(".index())));\n")?;
         }
@@ -982,10 +991,14 @@ impl<'a> Rust<'a> {
 
         f.write_str("};\n")?;
 
-        if uses.buses {
-            f.write_str(
+        match (uses.buses, uses.ranks) {
+            (false, _) => {}
+            (true, false) => {
+                f.write_str("use hekate_program::permutation::{PermutationCheckSpec, Source};\n")?;
+            }
+            (true, true) => f.write_str(
                 "use hekate_program::permutation::{EMIT_RANK_LABEL, PermutationCheckSpec, Side, Source};\n",
-            )?;
+            )?,
         }
 
         f.write_str("use hekate_program::{")?;
@@ -1087,6 +1100,7 @@ struct Uses {
     blocks: [bool; 6],
     chiplets: bool,
     buses: bool,
+    ranks: bool,
     fixed: bool,
     segments: bool,
     reuse: bool,

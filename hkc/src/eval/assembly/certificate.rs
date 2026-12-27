@@ -7,7 +7,7 @@ use std::{array, fmt};
 use heka_rt::plan::Columns;
 use heka_rt::shape::range;
 
-use crate::eval::layout::{Gate, Lives};
+use crate::eval::layout::{Gate, Lives, Role};
 
 use super::{Assembly, Demand, Kind, tower};
 
@@ -45,6 +45,7 @@ impl fmt::Display for Certificate<'_> {
                     schedule(f, assembly, table)?;
                     placement(f, assembly, table)?;
                     provenance(f, assembly, table)?;
+                    binds(f, assembly, table)?;
                 }
             }
         }
@@ -252,6 +253,24 @@ fn provenance(f: &mut fmt::Formatter<'_>, assembly: &Assembly, table: usize) -> 
         }
 
         writeln!(f, " {count}]")?;
+    }
+
+    Ok(())
+}
+
+fn binds(f: &mut fmt::Formatter<'_>, assembly: &Assembly, table: usize) -> fmt::Result {
+    let binds = &assembly.layout.selection().binds;
+    for bind in binds.iter().filter(|bind| bind.table as usize == table) {
+        let role = match bind.role {
+            Role::Holder => "holder",
+            Role::Follower => "follower",
+        };
+
+        writeln!(
+            f,
+            "[:bind {} :{role} {} {} {}]",
+            bind.node, bind.first, bind.step, bind.count
+        )?;
     }
 
     Ok(())

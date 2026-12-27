@@ -96,6 +96,7 @@ impl fmt::Display for Text<'_> {
                     match key {
                         Key::Column(column) => write!(f, "{column}")?,
                         Key::Constant(value) => write!(f, "(constant {value})")?,
+                        Key::Row => f.write_str(":row")?,
                     }
                 }
 

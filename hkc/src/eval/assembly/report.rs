@@ -49,6 +49,7 @@ impl Report<'_> {
             }
             Holder::Tail { count } => write!(f, "tail {count}"),
             Holder::Zero { count } => write!(f, "zero {count}"),
+            Holder::Link { column } => write!(f, "link {column}"),
         }
     }
 

@@ -2,13 +2,15 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::BTreeMap;
+
 use heka_rt::field::Limbs;
 use heka_rt::shape::{Settled, range};
 
 use crate::eval::check::EffectKind;
 use crate::eval::fault::Result;
-use crate::eval::layout::Band;
 use crate::eval::layout::fault::LayoutFault;
+use crate::eval::layout::{Band, Blocks};
 use crate::eval::schedule::{Height, Schedule};
 use crate::eval::stage::shape::Encoder;
 use crate::eval::stage::{Rows, Staged, Table};
@@ -96,12 +98,13 @@ impl Grid {
         }
     }
 
-    /// Settles the bit column holding 1 on the rows of sorted `spans`
-    /// in every block and 0 elsewhere, its values written to `values`.
-    /// `counted` keeps the shape one bus counts at any height.
+    /// Settles the bit column holding 1 only on the rows of sorted `spans` in
+    /// each block of `run`, or of every block where `run` is none, its values
+    /// written to `values`. `counted` keeps the shape one bus counts at any height.
     pub(super) fn selector(
         &self,
         spans: &[(u32, u32)],
+        run: Option<Blocks>,
         counted: bool,
         values: &mut Values,
     ) -> Result<Settled> {
@@ -111,8 +114,14 @@ impl Grid {
             height,
         } = self.height;
 
+        let run = run.unwrap_or(Blocks {
+            first: 0,
+            step: 1,
+            count: blocks,
+        });
+
         let mut fill = Fill::new(Scalar::Word(1), height);
-        for at in 0..blocks {
+        for at in (0..run.count).map(|k| run.first + k * run.step) {
             for &(from, to) in spans {
                 fill.put(at * block + from, at * block + to, [1, 0])?;
             }
@@ -146,6 +155,17 @@ impl Grid {
 
                 fill.put(row, row + length - 1, value)?;
             }
+        }
+
+        Ok(fill.settle(false, values))
+    }
+
+    /// Settles the column holding each row of `rows` on the row it
+    /// is keyed by and 0 elsewhere, its values written to `values`.
+    pub(super) fn link(&self, rows: &BTreeMap<u32, u32>, values: &mut Values) -> Result<Settled> {
+        let mut fill = Fill::new(Scalar::Word(32), self.height.height);
+        for (&at, &row) in rows {
+            fill.put(at, at, [u128::from(row), 0])?;
         }
 
         Ok(fill.settle(false, values))
