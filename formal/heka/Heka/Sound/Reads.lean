@@ -24,8 +24,10 @@ An uncommitted node is read on its own row alone, unless it reads a fixed column
 of G. Π holds such a column on the row read as on the node's own (`ColumnSteady`),
 and the node's faces then hold G's value on that row. `read_hold` takes this last
 fact as a hypothesis, `hfixed`, which `Held.fixed_hold` proves on a held seat from
-the values check. Every node argument of a live builtin, select, gather or commit
-then holds on the node's own row (`args_hold`), as each node's step takes it.
+the values check. Every node operand the step of a live builtin, select, gather
+or commit reads then holds on the node's own row (`args_hold`). A select's
+step reads its test and, where the test is a fixed column of G, the one
+arm its bit picks, which is the arm G's run evaluates (`frameBit_value`).
 -/
 
 @[expose] public section
@@ -250,17 +252,43 @@ theorem read_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
       exact hold
     · exact hfixed hlive hop hin hsteady hvs hvf fun it => hcolumn c it hop
 
-/-- The reads a builtin, a select, a gather or a commit makes live in a frame: each argument on
-the node's own row of the frame. -/
+/-- Reads a builtin, a gather or a commit makes live
+in a frame, each operand on its own row there. -/
 theorem stepReads_args {env : Env} {k p : ℕ} (hk : k < env.table.nodes.length)
-    (hop : (∃ name, env.table.nodes[k].op = .prim name) ∨ env.table.nodes[k].op = .select ∨
-      env.table.nodes[k].op = .gather ∨ env.table.nodes[k].op = .commit)
+    (hop : (∃ name, env.table.nodes[k].op = .prim name) ∨ env.table.nodes[k].op = .gather ∨
+      env.table.nodes[k].op = .commit)
     {it : Iteration} (hit : env.frames.at ((env.scopes[k]?).getD none) p = some it) :
     env.stepReads k p = .ok (env.table.nodes[k].args.map fun a =>
       ⟨(env.scopes[k]?).getD none, p, it.row + env.row k, a⟩) := by
   unfold Env.stepReads
   simp only [List.getElem?_eq_getElem hk, hit]
-  rcases hop with ⟨name, h⟩ | h | h | h <;> simp only [h] <;> rfl
+  rcases hop with ⟨name, h⟩ | h | h <;> simp only [h] <;> rfl
+
+/-- Reads a select makes live in a frame, each operand
+`Env.selectReads` gives on its own row there. -/
+theorem stepReads_select {env : Env} {k p : ℕ} (hk : k < env.table.nodes.length)
+    (hop : env.table.nodes[k].op = .select)
+    {it : Iteration} (hit : env.frames.at ((env.scopes[k]?).getD none) p = some it) :
+    env.stepReads k p = .ok ((env.selectReads ((env.scopes[k]?).getD none) p
+      env.table.nodes[k].args).map fun a =>
+        ⟨(env.scopes[k]?).getD none, p, it.row + env.row k, a⟩) := by
+  unfold Env.stepReads
+  simp only [List.getElem?_eq_getElem hk, hit, hop]
+  rfl
+
+/-- Operands that `Env.selectReads` gives a select are among the select's own. -/
+theorem selectReads_subset {env : Env} {here : Option ℕ} {p : ℕ} {args : List Graph.Arg}
+    {a : Graph.Arg} (ha : a ∈ env.selectReads here p args) : a ∈ args := by
+  unfold Env.selectReads at ha
+  split at ha
+  · split at ha
+    · rename_i bit _
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at ha
+      rcases ha with rfl | rfl
+      · exact List.mem_cons_self
+      · cases bit <;> simp
+    · exact ha
+  · exact ha
 
 /-- State `k` makes one read on its run's opening pass `p`, of its
 start, in the frame of its loop's parent on the pass's first row. -/
@@ -276,9 +304,9 @@ theorem stepReads_start {env : Env} {k p : ℕ} (hk : k < env.table.nodes.length
     ↓reduceIte, List.getElem?_eq_getElem hsi]
   rfl
 
-/-- Every node argument of a builtin, a select, a gather or a commit live in a frame where G's
-run agrees with the trace: G's run holds a value of the argument's type, fitting it, which its
-faces hold on the node's own row of the frame. -/
+/-- Every node among the operands `as` that the step of a builtin, a select, a gather or a commit
+reads live in a frame, where G's run agrees with the trace. G's run holds a value of the operand's
+type, fitting it, which its faces hold on the reading node's own row of the frame. -/
 theorem args_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
     {h : Certificate.Height} {n : ℕ} {P : ℕ → ℕ → GF256} {nv : ℕ} {pub : List GF256}
     {faces : Array Faces} {entries : Array (Option Lowered)} (hP : t.Holds P nv pub)
@@ -306,16 +334,15 @@ theorem args_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
         Graph.column env.cx.graph it.inside c = some v) →
       Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) (blk * h.block + row))
         (faces.getD k default) v)
-    {pl : Graph.Placed} {r : Graph.Run} {k q : ℕ}
-    (hk : k < env.table.nodes.length)
-    (hop : (∃ name, env.table.nodes[k].op = .prim name) ∨ env.table.nodes[k].op = .select ∨
-      env.table.nodes[k].op = .gather ∨ env.table.nodes[k].op = .commit)
-    (hord : ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args →
-      env.base.nodes ≤ m ∧ m < env.base.nodes + k)
+    {pl : Graph.Placed} {r : Graph.Run} {k q : ℕ} {as : List Graph.Arg}
+    (hrs : ∀ it, env.frames.at ((env.scopes[k]?).getD none) q = some it →
+      env.stepReads k q = .ok (as.map fun a =>
+        ⟨(env.scopes[k]?).getD none, q, it.row + env.row k, a⟩))
+    (hord : ∀ m, Graph.Arg.node m ∈ as → env.base.nodes ≤ m ∧ m < env.base.nodes + k)
     (hag : Agrees env cl faces t.ast (t.virtualTrace P) (2 ^ nv) h.block blk pl r
       ((env.scopes[k]?).getD none) q k)
     (hlive : cl.Live env k q) :
-    ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args → ∃ v, r.value pl m = some v ∧
+    ∀ m, Graph.Arg.node m ∈ as → ∃ v, r.value pl m = some v ∧
       v.scalar = ((env.table.nodes[m - env.base.nodes]?).map (·.ty)).getD (.int 0) ∧ Fits v ∧
       Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv)
         (blk * h.block + (env.frameRow ((env.scopes[k]?).getD none) q + env.row k)))
@@ -329,9 +356,9 @@ theorem args_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
     · rename_i it hit
       exact ⟨it, hit⟩
     · cases hrk
-  obtain ⟨rs, hrs, hall⟩ := hreads k q hlive
-  rw [stepReads_args hk hop hit, Except.ok.injEq] at hrs
-  subst hrs
+  obtain ⟨rs, hrs', hall⟩ := hreads k q hlive
+  rw [hrs it hit, Except.ok.injEq] at hrs'
+  subst hrs'
   obtain ⟨t', ht', hrec⟩ := hall _ (List.mem_map_of_mem hm)
   obtain ⟨h1, h2⟩ := hord m hm
   cases t' with
@@ -356,6 +383,70 @@ theorem args_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.
     refine ⟨v, hv, hvs, hvf, ?_⟩
     simp only [Env.frameRow, hit, Option.map_some, Option.getD_some]
     exact hhold
+
+/-- Bit that `Env.frameBit` gives the test of a select live in a frame, where G's run agrees
+with the trace. The test is a node, and the value G's run holds for it is that bit. -/
+theorem frameBit_value {env : Env} {cl : ClassLiveness} {faces : Array Faces}
+    {ast : ConstraintAst GF256} {VT : ℕ → ℕ → GF256} {height B blk : ℕ} (hcl : cl.Closed env)
+    {pl : Graph.Placed} {r : Graph.Run} {k q : ℕ} {as : List Graph.Arg}
+    (hrs : ∀ it, env.frames.at ((env.scopes[k]?).getD none) q = some it →
+      env.stepReads k q = .ok (as.map fun a =>
+        ⟨(env.scopes[k]?).getD none, q, it.row + env.row k, a⟩))
+    (hord : ∀ m, Graph.Arg.node m ∈ as → env.base.nodes ≤ m ∧ m < env.base.nodes + k)
+    (hag : Agrees env cl faces ast VT height B blk pl r ((env.scopes[k]?).getD none) q k)
+    (hlive : cl.Live env k q) {test : Graph.Arg} (htest : test ∈ as) {bit : Bool}
+    (hbit : env.frameBit ((env.scopes[k]?).getD none) q test = some bit) :
+    ∃ t b, test = .node t ∧ r.value pl t = some (.word 1 b) ∧ b.getLsbD 0 = bit := by
+  obtain ⟨_, -, hruns, -, hreads⟩ := hcl
+  have hrk := hruns k q hlive
+  obtain ⟨it, hit⟩ : ∃ it, env.frames.at ((env.scopes[k]?).getD none) q = some it := by
+    unfold Env.runs at hrk
+    split at hrk
+    · rename_i it hit
+      exact ⟨it, hit⟩
+    · cases hrk
+  obtain ⟨rs, hrs', hall⟩ := hreads k q hlive
+  rw [hrs it hit, Except.ok.injEq] at hrs'
+  subst hrs'
+  obtain ⟨t', ht', hrec⟩ := hall _ (List.mem_map_of_mem htest)
+  unfold Env.frameBit at hbit
+  cases test with
+  | const c => simp at hbit
+  | node t =>
+    obtain ⟨h1, h2⟩ := hord t htest
+    cases t' with
+    | none =>
+      unfold Env.target at ht'
+      obtain ⟨⟨⟩, -, ht'⟩ := bind_ok.mp ht'
+      simp only at ht'
+      split at ht'
+      · obtain ⟨⟨⟩, -, ht'⟩ := bind_ok.mp ht'
+        cases ht'
+      · cases ht'
+    | some kq =>
+      obtain ⟨k', q'⟩ := kq
+      obtain ⟨hl', -⟩ := hrec k' q' rfl
+      obtain ⟨mm, hmm, hk', -, -, hloc, -⟩ := target_spec ht'
+      simp only [Graph.Arg.node.injEq] at hmm
+      subst hmm
+      subst hk'
+      obtain ⟨v, hv, -, -, -, hcolumn⟩ := hag (t - env.base.nodes) (by omega) q' hloc hl'
+      rw [Nat.add_sub_cancel' h1] at hv
+      simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at hbit
+      obtain ⟨_, -, op, hop, hbit⟩ := hbit
+      rw [Env.nodes_getElem?] at hop
+      cases op
+      case column col =>
+        simp only [Option.bind_eq_some_iff] at hbit
+        obtain ⟨q0, hq0, it0, hit0, hm⟩ := hbit
+        obtain rfl : q0 = q' := Option.some.inj (hq0.symm.trans hloc)
+        rw [hcolumn col it0 hop hit0] at hm
+        split at hm
+        · rename_i b heq
+          cases heq
+          exact ⟨t, b, rfl, hv, Option.some.inj hm⟩
+        · cases hm
+      all_goals cases hbit
 
 end Reads
 

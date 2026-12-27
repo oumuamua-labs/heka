@@ -532,17 +532,16 @@ keeps the read's box on the counters of the scope where reader and target meet
 and adds the exit of each loop entered below it, and the point keeps `x` alike. -/
 theorem locate_box {env : Env}
     (h : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
-    (hlen : env.body.loops.length = env.table.loops.length) {r : LiveRead}
-    {target : Option ℕ} (hvalid : ∀ t, target = some t → t < env.table.loops.length)
-    {box : List Progression} (hb : env.readBox r target = some box) {q : ℕ} {x : List ℕ}
-    (hq : (passList env.lcs env.table.loops.length r.scope)[q]? = some x)
-    (hx : x ∈ points r.box) :
-    ∃ m T, env.meet r.scope target = some m ∧
-      box = r.box.take (((m.bind fun l => env.lcs[l]?).map (·.dims.length)).getD 0) ++
+    (hlen : env.body.loops.length = env.table.loops.length) {scope target : Option ℕ}
+    {B : List Progression} (hvalid : ∀ t, target = some t → t < env.table.loops.length)
+    {box : List Progression} (hb : env.readBox scope B target = some box) {q : ℕ} {x : List ℕ}
+    (hq : (passList env.lcs env.table.loops.length scope)[q]? = some x) (hx : x ∈ points B) :
+    ∃ m T, env.meet scope target = some m ∧
+      box = B.take (((m.bind fun l => env.lcs[l]?).map (·.dims.length)).getD 0) ++
         T.map (fun v => ⟨v, 1, 1⟩) ∧
       ∃ y ∈ points box, y = x.take (((m.bind fun l => env.lcs[l]?).map (·.dims.length)).getD 0) ++
         T ∧ y ∈ ipoints (((target.bind fun l => env.lcs[l]?).map (·.dims)).getD []) ∧
-      ∀ q', env.frames.locate env.table env.base r.scope q target = some q' ↔
+      ∀ q', env.frames.locate env.table env.base scope q target = some q' ↔
         (passList env.lcs env.table.loops.length target)[q']? = some y := by
   unfold Env.readBox at hb
   simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
@@ -551,7 +550,7 @@ theorem locate_box {env : Env}
   rw [outwardIn_eq env.parents_eq] at hEm
   have hfind := hm
   rw [Env.meet_eq] at hfind
-  obtain ⟨qm, z, hz, hpre, hloc⟩ := locate_out h hlen target r.scope hfind hq
+  obtain ⟨qm, z, hz, hpre, hloc⟩ := locate_out h hlen target scope hfind hq
   have hmem : m ∈ outward env.table env.base env.table.loops.length target := by
     simpa using List.find?_some hfind
   have hkept := passList_length h hlen hz

@@ -104,11 +104,39 @@ def Env.target (env : Env) (r : Read) : Except Refusal (Option (ℕ × ℕ)) :=
         not mark")
     pure (some (k, q))
 
-/-- Reads node `k` makes live in frame `p`, each on the row its constraint reads it:
-a node's operands on its own row, a state's start on its run's opening row, the value a path
-passes on the last row of the iteration before, and a stream's element of the iteration's
-index. A stream live outside every loop or in an iteration G's run streams it nothing
-in, past its elements or its tape, and a node reading a fixed column live in a frame
+/-- Bit the test of a select holds in frame `p` of scope `here`, where the test is
+a node reading a fixed column of G. The column is read in the frame of the node's scope
+whose value G's run leaves the select (`Frames.locate`). `none` for any other test. -/
+def Env.frameBit (env : Env) (here : Option ℕ) (p : ℕ) (test : Graph.Arg) : Option Bool := do
+  let .node t := test | none
+  guard (inRange env.base.nodes env.nodes.size t)
+  let k := t - env.base.nodes
+  let .column col ← (env.nodes[k]?).map (·.op) | none
+  let target := (env.scopes[k]?).getD none
+  let q ← env.frames.locate env.table env.base here p target
+  let it ← env.frames.at target q
+  match Graph.column env.cx.graph it.inside col with
+  | some (.word 1 b) => some (b.getLsbD 0)
+  | _ => none
+
+/-- Operands a select of operands `args` reads in frame `p` of scope `here`.
+They are its test and the arm the test's bit picks where the test reads
+a fixed column of G (`Env.frameBit`), and all of `args` for any other test. -/
+def Env.selectReads (env : Env) (here : Option ℕ) (p : ℕ) (args : List Graph.Arg) :
+    List Graph.Arg :=
+  match args with
+  | [test, x, y] =>
+    match env.frameBit here p test with
+    | some bit => [test, if bit then x else y]
+    | none => args
+  | args => args
+
+/-- Reads node `k` makes live in frame `p`, each on the row its constraint reads it: a node's
+operands on its own row, a state's start on its run's opening row, the value a path passes
+on the last row of the iteration before, and a stream's element of the iteration's index.
+A select reads the operands `Env.selectReads` gives, its test and the arm picked where
+the test is fixed. A stream live outside every loop or in an iteration G's run streams it
+nothing in, past its elements or its tape, and a node reading a fixed column live in a frame
 outside the column's loop are refused: G's run gives them no value there. A placeholder
 and a recurrence's mark are refused live anywhere, G's run giving them no value at all. -/
 def Env.stepReads (env : Env) (k p : ℕ) : Except Refusal (List Read) := do
@@ -135,8 +163,10 @@ def Env.stepReads (env : Env) (k p : ℕ) : Except Refusal (List Read) := do
         | some a => pure [⟨here, p - 1, prev.row + block - 1, a⟩]
         | none => throw (refuse s!"a path of loop {env.base.loops + l} passes state {n} nothing")
       | none => throw (refuse s!"no path of loop {env.base.loops + l} takes an iteration")
-  | .prim _ | .select | .gather | .commit =>
+  | .prim _ | .gather | .commit =>
     pure (node.args.map fun a => ⟨here, p, it.row + env.row k, a⟩)
+  | .select =>
+    pure ((env.selectReads here p node.args).map fun a => ⟨here, p, it.row + env.row k, a⟩)
   | .stream =>
     let nothing := refuse s!"stream {n} is live in iteration {it.index}, where G's run streams \
       it nothing"
@@ -162,10 +192,11 @@ def Env.stepReads (env : Env) (k p : ℕ) : Except Refusal (List Read) := do
   | _ => pure []
 
 /-- Reads of the table's observable events, each on the row its constraint reads it:
-an effect's on the row its operand is ready on, a call's on the call's row, a builtin
-that can refuse itself on its own row, a table function's results on the row they are
-all ready on, and the inputs of one called by `args` on the row its answer keys them
-all on. Refused where G's run would refuse to decide where an effect or a call runs, and
+an effect's on the row its operand is ready on, a call's on the call's row, or on its
+own row where the call passes it by tape (`Context.passes`), a builtin that can refuse
+itself on its own row, a table function's results on the row they are all ready on,
+and the inputs its callers key (`Env.keyed`) on the row its `args` answer keys them all
+on. Refused where G's run would refuse to decide where an effect or a call runs, and
 where an effect reads a value of a loop outside its own, which no row of its holds. -/
 def Env.seeds (env : Env) : Except Refusal (List Read) := do
   let refuse := Refusal.record env.index
@@ -185,7 +216,11 @@ def Env.seeds (env : Env) : Except Refusal (List Read) := do
     let owner := c.owner.map (· - env.base.loops)
     let row := ((env.body.calls[i]?).map (·.row)).getD 0
     for q in ← env.runsOn owner c.selector s!"call {env.base.calls + i}" do
-      reads := reads ++ c.args.map fun a => ⟨owner, q, env.frameRow owner q + row, a⟩
+      reads := reads ++ c.args.zipIdx.map fun (a, j) =>
+        let off := match a with
+          | .node m => if env.cx.passes c.table j then env.row (m - env.base.nodes) else row
+          | .const _ => row
+        ⟨owner, q, env.frameRow owner q + off, a⟩
   for (node, k) in env.table.nodes.zipIdx do
     if refuses node then
       let here := (env.scopes[k]?).getD none
@@ -199,7 +234,7 @@ def Env.seeds (env : Env) : Except Refusal (List Read) := do
     let row := ready.foldl max 0
     reads := reads ++ env.table.results.map fun a => ⟨none, 0, row, a⟩
     if env.table.protocol matches .args then
-      let inputs := inputsBySlot env.table env.base.nodes
+      let inputs := env.keyed
       let keyed := (inputs.map fun m => env.row (m - env.base.nodes)).foldl max 0
       reads := reads ++ inputs.map fun m => ⟨none, 0, keyed, .node m⟩
   pure reads
@@ -251,12 +286,14 @@ def walk (env : Env) : ℕ → Option ℕ → ℕ → ℕ → ℕ →
       if ← runs e then out := out ++ [(e, owner, q)]
     pure out
 
-/-- Endpoint G demands of a table over all its rows. It holds its bus, its side, the slots
-its key holds before its rank slot, and the rows of the table it emits on, in order. -/
+/-- Endpoint G demands of a table over all its rows. It holds its bus, its side,
+the slots its key holds before its rank slot, the count of the arguments passed by
+tape that the key leaves out, and the rows of the table it emits on, in order. -/
 structure Wanted where
   bus : String
   side : Side
   slots : List Slot
+  left : ℕ
   rows : List ℕ
 
 /-- Rows `rows` of one block, in each of the table's blocks in turn. -/
@@ -273,14 +310,15 @@ def requests (env : Env) (b : Certificate.Body) (o : Certificate.Offsets) (h : C
   let ends ← callEnds env b o c i
   let starts := frames.map (env.frameRow owner ·)
   let wanted : List Wanted := ends.map fun e =>
-    ⟨e.bus, e.side, e.slots, everyBlock h (starts.flatMap fun r => e.rows.map (r + ·))⟩
+    ⟨e.bus, e.side, e.slots, e.left, everyBlock h (starts.flatMap fun r => e.rows.map (r + ·))⟩
   pure (wanted.filter (!·.rows.isEmpty), h.blocks * frames.length)
 
 /-- Answers table function `index` of G gives its callers (`answerEnds`), each
 emitting on its rows in every block. `answerDemands` reads them in boxes. -/
 def answers (env : Env) (b : Certificate.Body) (o : Certificate.Offsets) (h : Certificate.Height)
     (opens : List ℕ) : Except Refusal (List Wanted) := do
-  return (← answerEnds env b o h opens).map fun e => ⟨e.bus, e.side, e.slots, everyBlock h e.rows⟩
+  return (← answerEnds env b o h opens).map fun e =>
+    ⟨e.bus, e.side, e.slots, e.left, everyBlock h e.rows⟩
 
 /-- Π's endpoint `(bus, spec)` is the one `w` G demands (`endpointShape`),
 its selector's emits at the table's height `w`'s rows, in order. -/
@@ -288,7 +326,7 @@ def endpoint (index : ℕ) (t : Table) (o next : Certificate.Offsets) (n : ℕ) 
     (bus : String) (spec : BusSpec) : Checked := do
   let refuse := Refusal.record index
   let what := s!"its endpoint on {w.bus}"
-  let shape ← endpointShape index t o next n w.bus w.side w.slots bus spec
+  let shape ← endpointShape index t o next n w.bus w.side w.slots w.left bus spec
   require (increasing w.rows) (refuse s!"{what} would emit twice on one row G's run needs")
   let emits := emitRows n (some shape)
   match (emits.zip w.rows).find? fun (x, y) => x != y with

@@ -17,8 +17,9 @@ are the frames `iterations` builds wherever the classes are built (`iterations_e
 `iterations_classes`). The frames `iterations` gives a loop are the frames of its
 passes in lexicographic order, each at its global index (`frames_passes`). On each
 class the selectors and guards G decides take one value (`marks_stable`), as does
-a pass's place in its run (`ends_stable`). A check's proof takes a frame to its
-class with `frame_class` and carries the check's verdict there from the class's
+a pass's place in its run (`ends_stable`). A fixed column a node of the loop reads
+takes one value there too (`read_column_stable`). A check's proof takes a frame to
+its class with `frame_class` and carries the check's verdict there from the class's
 first pass through these values, as `paths_frames` and `guarded_frames` do.
 -/
 
@@ -41,13 +42,15 @@ theorem cx_columns {cx : Context} (hcx : cx = Context.of cx.graph) (c : ℕ) :
     rfl
   rw [hc, List.getElem?_toArray]
 
-/-- Column a `.marked` selector of loop `p` reads (`marksOn`)
-takes one value on every pass of a class of `p`. -/
-theorem marked_column_stable {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
+/-- Column that loop `p` reads, by a `.marked` selector (`marksOn`) or by
+a node of its own, takes one value on every pass of a class of `p`. -/
+theorem read_column_stable {cx : Context} {index : ℕ} {table : Graph.Table} {base : Base}
     {b : Certificate.Body} {lcs : Array LoopClasses} (hcx : cx = Context.of cx.graph)
     (h : passClasses cx index table base b fixed cutBound = .ok lcs)
-    (hlen : b.loops.length = table.loops.length) {p : ℕ} (hp : p < lcs.size)
-    {rows : Graph.Rows} (hrows : rows ∈ marksOn cx table base p) {c : ℕ} (hr : rows = .marked c)
+    (hlen : b.loops.length = table.loops.length) {p : ℕ} (hp : p < lcs.size) {c : ℕ}
+    (hread : (∃ rows ∈ marksOn cx table base p, rows = .marked c) ∨
+      ∃ m, scope table (base.nodes + m) = some p ∧
+        (table.nodes[m]?).map (·.op) = some (.column c))
     {C : PassClass} (hC : C ∈ lcs[p].classes) (hm : C.member = true) {z z' : List ℕ}
     (hz : z ∈ points C.box) (hz' : z' ∈ points C.box) :
     Graph.column cx.graph (passInside lcs z table.loops.length (some p)) c =
@@ -64,7 +67,7 @@ theorem marked_column_stable {cx : Context} {index : ℕ} {table : Graph.Table} 
     | none => rfl
     | some o =>
       obtain ⟨rs, hrs, hcr⟩ :=
-        hchild c col o (by rw [cx_columns hcx]; exact hcol) ho (.inl ⟨rows, hrows, hr⟩)
+        hchild c col o (by rw [cx_columns hcx]; exact hcol) ho hread
       have hin : ∀ r ∈ rs, r ∈ lcs[p].reads := fun r hr' => by
         rw [hreads]
         exact List.mem_append_left _ (List.mem_append_right _ (List.mem_flatten.mpr ⟨rs, hrs, hr'⟩))
@@ -85,7 +88,8 @@ theorem marks_stable {cx : Context} {index : ℕ} {table : Graph.Table} {base : 
   | every => rfl
   | never => rfl
   | marked c =>
-    simp only [Graph.marks, marked_column_stable hcx h hlen hp hrows hr hC hm hz hz']
+    simp only [Graph.marks,
+      read_column_stable hcx h hlen hp (.inl ⟨rows, hrows, hr⟩) hC hm hz hz']
 
 /-- Path `firstPath` picks depends on how G marks the paths' selectors alone. -/
 theorem firstPath_congr (g : Graph) {i i' : List (ℕ × ℕ)} :

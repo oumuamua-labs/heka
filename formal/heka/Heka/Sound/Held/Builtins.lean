@@ -19,6 +19,11 @@ assertion is true where its operands agree (`asserted_true`), and a `bit` of a n
 in bits is that bit's column (`bit_held`). A select gets the arm its condition picks
 (`computes_select`), and a commit its argument's value (`computes_commit`). Each of these
 values is good for its node (`Held.good`), which is what the node step needs (`computes`).
+
+A select's step reads its test and, where the test is a fixed column of G, the one
+arm the test's bit picks, which is the arm G's run evaluates (`frameBit_value`).
+The faces of the other arm still enter the select's constraint, in normal
+form alone, and that form rests on what the seat's checks give (`shaped`).
 -/
 
 @[expose] public section
@@ -30,6 +35,39 @@ open Statement Hekate Heka.Check
 namespace Held
 
 variable {H : Held}
+
+/-- What the normal form of a held seat's faces rests on
+(`Shaped`), each part read off a check the seat passed. -/
+theorem shaped (hf : H.Facts) : Shaped H.env where
+  faces := hf.count
+  columns := fun p hp => by
+    rcases (valuesClasses_record hf.valuesOk hp).1 with h0 | hb
+    · omega
+    · rw [hb]
+      cases hcol : H.env.cx.columns[p.index]? with
+      | none => simp [scalarBits]
+      | some col =>
+        rw [cx_columns hf.context] at hcol
+        exact arith_bits_le (types_column_values hf.typesOk hcol).1
+  hots := fun h hh v hv => by
+    have := List.all_eq_true.mp (valuesClasses_limbs hf.valuesOk hh) v hv
+    simpa using this
+  consts := fun k hk => by
+    rw [consts_of hf, List.mem_toArray] at hk
+    obtain ⟨c, hc⟩ := List.getElem?_of_mem hk
+    exact types_consts hf.typesOk hc
+  types := hf.arith
+  gathers := fun node hnode hop a ha => by
+    obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hnode
+    have hreads := types_gather hf.typesOk hf.tableAt hk hop a ha
+    rw [← hf.context] at hreads
+    exact hreads
+  commits := fun node hnode hop a ha => by
+    obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hnode
+    obtain ⟨a', hargs, hreads⟩ := types_commit hf.typesOk hf.tableAt hk hop
+    rw [hargs, List.mem_singleton] at ha
+    rw [← hf.context, ← ha] at hreads
+    exact hreads
 
 /-- Folded `=`, on a run that agrees before it, its operands read as `os`: its operands'
 words are proper, and the value G's `=` gives is true where they agree on its row. -/
@@ -50,8 +88,8 @@ theorem asserted_true (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hc : H.env.cx.consts = g.consts.toArray := by rw [consts_of hf, hgr]
   have hord := ordered_args hf.orderedOk hk
   have hargs := args_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk (copied hf) hf.rootsOk
-    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf) hk
-    (.inl ⟨name, hop⟩) hord (agrees_reads ha) hl
+    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf)
+    (fun _ hit => stepReads_args hk (.inl ⟨name, hop⟩) hit) hord (agrees_reads ha) hl
   have side : ∀ (a : Graph.Arg) (o : Graph.Operand) (w : Poly), a ∈ H.env.table.nodes[k].args →
       Graph.operand g.consts pl r a = some o → (∀ u, o = .value u → Fits u) →
       (∀ n, o = .int n → n < 2 ^ 256) → argWord H.env H.faces a = .ok w →
@@ -159,8 +197,8 @@ theorem computes_prim (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hc : H.env.cx.consts = g.consts.toArray := by rw [consts_of hf, hgr]
   have hord := ordered_args hf.orderedOk hk
   have hargs := args_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk (copied hf) hf.rootsOk
-    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf) hk
-    (.inl ⟨name, hop'⟩) hord (agrees_reads ha) hl
+    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf)
+    (fun _ hit => stepReads_args hk (.inl ⟨name, hop'⟩) hit) hord (agrees_reads ha) hl
   obtain ⟨inputs, hinputs, hentry⟩ := types_entry hf.typesOk hf.tableAt hk (.inl ⟨name, hop'⟩)
   rw [← hf.context] at hinputs
   have hvalid : ∀ (c : ℕ) (kc : Graph.Constant), g.consts[c]? = some kc →
@@ -200,6 +238,7 @@ theorem computes_prim (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     rw [hnk] at hprim hsc
     refine ⟨out, compute_prim hop hos' hprim, hsc, hfit, hfit, hhold,
       fun c _ h => by simp [hnode, hop] at h, fun slot h => by simp [hnode, hop] at h,
+      fun _ _ _ h => by simp [hnode, hop] at h,
       fun _ _ _ _ hna' => absurd (hna'.symm.trans hna) (by simp),
       fun s cc place pf hbit hargs2 hcc hfo hpc => ?_⟩
     simp only [hnode, Option.map_some, hop, Option.some.injEq, Graph.Op.prim.injEq] at hbit
@@ -228,6 +267,7 @@ theorem computes_prim (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     rw [hnk] at hprim hty
     refine ⟨out, compute_prim hop hos' hprim, by rw [hsc, hty], hfit, hfit, ?_,
       fun c _ h => by simp [hnode, hop] at h, fun slot h => by simp [hnode, hop] at h,
+      fun _ _ _ h => by simp [hnode, hop] at h,
       fun x y wx wy _ hxy hwx hwy => asserted_true hf wf hk hop' ha hl hos hfits
         (by rw [hnk]; exact hprim) (by simpa [List.getElem?_eq_getElem hk] using hxy) hwx hwy,
       fun _ _ _ _ h => by simp [hnode, hop] at h⟩
@@ -251,9 +291,20 @@ theorem computes_select (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hgr : H.env.cx.graph = g := wf.graph
   have hc : H.env.cx.consts = g.consts.toArray := by rw [consts_of hf, hgr]
   have hord := ordered_args hf.orderedOk hk
+  obtain ⟨as, has⟩ : ∃ as, as = H.env.selectReads ((H.env.scopes[k]?).getD none) q
+      H.env.table.nodes[k].args := ⟨_, rfl⟩
+  have hrs : ∀ it, H.env.frames.at ((H.env.scopes[k]?).getD none) q = some it →
+      H.env.stepReads k q = .ok (as.map fun a =>
+        ⟨(H.env.scopes[k]?).getD none, q, it.row + H.env.row k, a⟩) := fun _ hit => by
+    rw [has]
+    exact stepReads_select hk hop' hit
+  have hsub : ∀ m, Graph.Arg.node m ∈ as →
+      H.env.base.nodes ≤ m ∧ m < H.env.base.nodes + k := fun m hm => by
+    rw [has] at hm
+    exact hord m (selectReads_subset hm)
   have hargs := args_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk (copied hf) hf.rootsOk
-    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf) hk
-    (.inr (.inl hop')) hord (agrees_reads ha) hl
+    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf) hrs hsub
+    (agrees_reads ha) hl
   obtain ⟨inputs, hinputs, hentry⟩ := types_entry hf.typesOk hf.tableAt hk (.inr hop')
   rw [← hf.context] at hinputs
   obtain ⟨e, he⟩ := Option.isSome_iff_exists.mp hentry
@@ -266,28 +317,61 @@ theorem computes_select (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
     intro c kc hkc
     rw [← hgr] at hkc
     exact types_consts hf.typesOk hkc
-  obtain ⟨os, hos⟩ := operands_some (pl := pl) (r := r) hc hvalid hinputs (fun m hm => by
-    obtain ⟨v, hv, -⟩ := hargs m hm
-    exact Option.isSome_iff_exists.mpr ⟨v, hv⟩)
-  have hmatch := matches_of_run hc (typed_context hf wf ht) hinputs hos
-  obtain ⟨oc, oa, ob, rfl⟩ :=
-    List.length_eq_three.mp ((mapM_length hos).trans (by rw [hargs3]; rfl))
-  have hop3 : ∀ (j : ℕ) (arg : Graph.Arg) (o : Graph.Operand), [c, a, b][j]? = some arg →
-      [oc, oa, ob][j]? = some o → Graph.operand g.consts pl r arg = some o := by
-    intro j arg o harg ho
-    obtain ⟨o', ho', hf'⟩ := mapM_getElem? hos j arg (by rw [hargs3]; exact harg)
-    rw [ho, Option.some.injEq] at ho'
-    rw [ho']
+  have hsel : as = match H.env.frameBit ((H.env.scopes[k]?).getD none) q c with
+      | some bit => [c, if bit then a else b]
+      | none => [c, a, b] := by
+    rw [has, hargs3]
+    rfl
+  have hin : ∀ (j : ℕ) (arg : Graph.Arg) (i : Input), [c, a, b][j]? = some arg →
+      [Input.term (.word 1), x, y][j]? = some i → inputOf H.env.cx arg = some i := by
+    intro j arg i harg hi
+    obtain ⟨i', hi', hf'⟩ := mapM_getElem? hinputs j arg (by rw [hargs3]; exact harg)
+    rw [hi, Option.some.injEq] at hi'
+    rw [hi']
     exact hf'
-  have hoc := hop3 0 c oc rfl rfl
-  have hoa := hop3 1 a oa rfl rfl
-  have hob := hop3 2 b ob rfl rfl
-  simp only [List.forall₂_cons] at hmatch
-  obtain ⟨hmc, hma, hmb, -⟩ := hmatch
+  have one : ∀ (arg : Graph.Arg) (i : Input), inputOf H.env.cx arg = some i → arg ∈ as →
+      ∃ o, Graph.operand g.consts pl r arg = some o ∧ Matches i o := by
+    intro arg i hi harg
+    have h1 : [arg].mapM (inputOf H.env.cx) = some [i] := by
+      simp [List.mapM_cons, List.mapM_nil, hi]
+    obtain ⟨os, hos⟩ := operands_some (pl := pl) (r := r) hc hvalid h1 (fun m hm => by
+      rw [List.mem_singleton] at hm
+      subst hm
+      obtain ⟨v, hv, -⟩ := hargs m harg
+      exact Option.isSome_iff_exists.mpr ⟨v, hv⟩)
+    have hm := matches_of_run hc (typed_context hf wf ht) h1 hos
+    cases hm with
+    | cons hmo hrest =>
+      cases hrest
+      obtain ⟨o', ho', hf'⟩ := mapM_getElem? hos 0 arg rfl
+      rw [List.getElem?_cons_zero, Option.some.injEq] at ho'
+      subst ho'
+      exact ⟨_, hf', hmo⟩
+  have hcin : c ∈ as := by
+    rw [hsel]
+    split <;> exact List.mem_cons_self
+  obtain ⟨oc, hoc, hmc⟩ := one c _ (hin 0 c _ rfl rfl) hcin
   obtain ⟨cv, rfl, hcs⟩ := hmc
   obtain ⟨cb, rfl⟩ := scalar_word hcs
   have hcond : Graph.argOf g.consts pl r (.word 1) c = some (.word 1 cb) := by
     simp [Graph.argOf, hoc, Graph.Operand.typed, Graph.Value.scalar]
+  have hpin : (if cb.getLsbD 0 then a else b) ∈ as := by
+    rw [hsel]
+    cases hfb : H.env.frameBit ((H.env.scopes[k]?).getD none) q c with
+    | none =>
+      show (if cb.getLsbD 0 then a else b) ∈ [c, a, b]
+      split <;> simp
+    | some bit =>
+      obtain ⟨t, b', rfl, hvt, hb'⟩ :=
+        frameBit_value (closed hf) hrs hsub (agrees_reads ha) hl hcin hfb
+      have hcb : Graph.Value.word 1 b' = .word 1 cb := by
+        simp only [Graph.operand, hvt, Option.map_some, Option.some.injEq,
+          Graph.Operand.value.injEq] at hoc
+        exact hoc
+      cases hcb
+      rw [hb']
+      show (if bit then a else b) ∈ [Graph.Arg.node t, if bit then a else b]
+      exact List.mem_cons_of_mem _ List.mem_cons_self
   have hint : ∀ (j : ℕ) (i : Input), j < 3 → [Input.term (.word 1), x, y][j]? = some i →
       ∀ n, i = .int n → (Graph.Value.ofNumber H.env.table.nodes[k].ty n).isSome := by
     intro j i hj hi n hn
@@ -306,10 +390,17 @@ theorem computes_select (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
         simpa [Input.scalar] using hb
       | 0, hi => simp at hi)
     simp [hval]
-  obtain ⟨va, hva⟩ := argOf_some hoa hma hsx (hint 1 x (by omega) rfl)
-  obtain ⟨vb, hvb⟩ := argOf_some hob hmb hsy (hint 2 y (by omega) rfl)
+  obtain ⟨val, hval⟩ : ∃ val, Graph.argOf g.consts pl r H.env.table.nodes[k].ty
+      (if cb.getLsbD 0 then a else b) = some val := by
+    by_cases hb : cb.getLsbD 0 = true
+    · simp only [hb, ↓reduceIte] at hpin ⊢
+      obtain ⟨o, ho, hm⟩ := one a x (hin 1 a x rfl rfl) hpin
+      exact argOf_some ho hm hsx (hint 1 x (by omega) rfl)
+    · simp only [hb] at hpin ⊢
+      obtain ⟨o, ho, hm⟩ := one b y (hin 2 b y rfl rfl) hpin
+      exact argOf_some ho hm hsy (hint 2 y (by omega) rfl)
   obtain ⟨hvanish, hgroups, hdem⟩ := rooted hf
-  obtain ⟨hfit, hhold⟩ := select_node_hold hf.pass hgroups hdem hf.count hc hk hop'
+  obtain ⟨hfit, hhold⟩ := select_node_hold (shaped hf) hf.pass hgroups hdem hc hk hop'
     (Bool.eq_false_iff.mpr fun hna => absurd (asserted_prim hnode hna) (by simp [hop])) hord
     (runs_somewhere hf hk hl) (row_lt hf hl) (define_on hf hl)
     (fun p hfind => by
@@ -322,21 +413,23 @@ theorem computes_select (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
         rw [hidx, Nat.add_sub_cancel_left]
         exact List.getElem?_eq_getElem hk
       exact hf.placedSome p hp _ hpn _ (row_lt hf hl))
-    hargs3 hcond hva hvb
+    hargs3 hcond hval
     (fun m hm => by
-      obtain ⟨v, hv, -, hfv, hh⟩ := hargs m hm
+      have hmem : Graph.Arg.node m ∈ as := by
+        rcases List.mem_cons.mp hm with h | h
+        · rw [h]
+          exact hcin
+        · rw [List.mem_singleton.mp h]
+          exact hpin
+      obtain ⟨v, hv, -, hfv, hh⟩ := hargs m hmem
       exact ⟨v, hv, hfv, hh⟩)
-  have harm : Graph.argOf g.consts pl r H.env.table.nodes[k].ty
-      (if cb.getLsbD 0 then a else b) = some (if cb.getLsbD 0 then va else vb) := by
-    split
-    · exact hva
-    · exact hvb
-  rw [hnk] at harm hargs3
-  refine ⟨_, compute_select hop hargs3 hcond harm, ?_, hfit, hfit, hhold,
+  rw [hnk] at hval hargs3
+  refine ⟨_, compute_select hop hargs3 hcond hval, ?_, hfit, hfit, hhold,
     fun c _ h => by simp [hnode, hop] at h, fun slot h => by simp [hnode, hop] at h,
+    fun _ _ _ h => by simp [hnode, hop] at h,
     fun _ _ _ _ hna => absurd (asserted_prim hnode hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [hnode, hop] at h⟩
-  obtain ⟨o, -, ho⟩ := argOf_operand harm
+  obtain ⟨o, -, ho⟩ := argOf_operand hval
   exact typed_scalar ho
 
 /-- Live commit, on a run that agrees before it: G's run gives it
@@ -356,8 +449,8 @@ theorem computes_commit (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have hc : H.env.cx.consts = g.consts.toArray := by rw [consts_of hf, hgr]
   have hord := ordered_args hf.orderedOk hk
   have hargs := args_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk (copied hf) hf.rootsOk
-    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf) hk
-    (.inr (.inr (.inr hop'))) hord (agrees_reads ha) hl
+    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf)
+    (fun _ hit => stepReads_args hk (.inr (.inr hop')) hit) hord (agrees_reads ha) hl
   obtain ⟨a, hargs1, hreads⟩ := types_commit hf.typesOk hf.tableAt hk hop'
   rw [← hf.context] at hreads
   obtain ⟨v, hv⟩ := readsAs_argOf (pl := pl) (r := r) hc
@@ -388,6 +481,7 @@ theorem computes_commit (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   rw [hnk] at hargs1 hv
   refine ⟨v, compute_commit hop hargs1 hv, ?_, hfit, hfit, hhold,
     fun c _ h => by simp [hnode, hop] at h, fun slot h => by simp [hnode, hop] at h,
+    fun _ _ _ h => by simp [hnode, hop] at h,
     fun _ _ _ _ hna => absurd (asserted_prim hnode hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [hnode, hop] at h⟩
   obtain ⟨o, -, ho⟩ := argOf_operand hv

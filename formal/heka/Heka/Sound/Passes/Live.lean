@@ -43,43 +43,59 @@ holding a pass `r` reaches. Refused where `r` reaches a pass its loop does not r
 a class whose passes its guard, or the call it is a result of, does not mark. -/
 def _root_.Heka.Check.Env.liveTargets (env : Env) (r : LiveRead) :
     Except Refusal (ℕ × List ℕ) := do
-  let refuse := Refusal.record env.index
-  require (inRange env.base.nodes env.table.nodes.length r.node)
-    (refuse s!"node {r.node}, read live, is no node of the table")
-  let k := r.node - env.base.nodes
-  let here := (env.scopes[k]?).getD none
-  let some box := env.readBox r here
-    | throw (refuse s!"node {r.node}, read live, reaches no pass of its own scope")
-  require (here.all fun l => !env.meetsOutside l box)
-    (refuse s!"node {r.node} is read live on a pass its loop does not run")
-  let hits := env.meeting here box
-  require (hits.all fun (C, _) => env.runsAt k (passFrame env.lcs env.table.loops.length here
-      (pointAt C (C.map fun _ => 0))))
-    (refuse s!"node {r.node} is read live on a pass its guard, or the call it is a result of, \
-      does not mark")
-  pure (k, hits.map (·.2))
+  let (k, box) ← env.readKey r
+  let cs ← env.boxTargets r k box
+  pure (k, cs)
 
-/-- `liveTargets` finds the read's node and box
-(`Env.readKey`), then its classes there (`Env.boxTargets`). -/
-theorem liveTargets_keys (env : Env) (r : LiveRead) :
-    env.liveTargets r = (do
-      let (k, box) ← env.readKey r
-      let cs ← env.boxTargets k box
-      pure (k, cs)) := by
-  unfold Env.liveTargets Env.readKey Env.boxTargets
-  rw [Env.nodes_size]
-  by_cases hin : inRange env.base.nodes env.table.nodes.length r.node = true
-  · have hr : env.base.nodes + (r.node - env.base.nodes) = r.node := by
-      simp only [inRange, Bool.and_eq_true, decide_eq_true_eq] at hin
-      omega
-    simp only [require, hin, ↓reduceIte]
-    cases env.readBox r ((env.scopes[r.node - env.base.nodes]?).getD none) with
-    | none => rfl
-    | some box =>
-      simp only [bind, Except.bind, pure, Except.pure, hr]
-      split_ifs <;> rfl
-  · simp only [require, hin, Bool.false_eq_true, ↓reduceIte]
-    rfl
+/-- Classes `boxTargets` gives a node and a box are the same whichever read names the node. -/
+theorem boxTargets_read {env : Env} {r r' : LiveRead} {k : ℕ} {box : List Progression}
+    {cs : List ℕ} (h : env.boxTargets r k box = .ok cs) : env.boxTargets r' k box = .ok cs := by
+  unfold Env.boxTargets at h ⊢
+  simp only at h ⊢
+  obtain ⟨⟨⟩, hout, h⟩ := bind_ok.mp h
+  rw [require_ok.mp hout, require_true_bind]
+  split at h
+  · cases h
+  · exact h
+
+/-- Where `liveTargets` accepts a read, the read names a node of the table, its
+box reaches only passes the node's loop runs, and the node runs on the first
+pass of each class of its scope the box meets, which are the classes given. -/
+theorem liveTargets_ok {env : Env} {r : LiveRead} {k : ℕ} {cs : List ℕ}
+    (h : env.liveTargets r = .ok (k, cs)) :
+    inRange env.base.nodes env.table.nodes.length r.node = true ∧ k = r.node - env.base.nodes ∧
+      ∃ box, env.readBox r.scope r.box ((env.scopes[k]?).getD none) = some box ∧
+        (((env.scopes[k]?).getD none).all fun l => !env.meetsOutside l box) = true ∧
+        (∀ x ∈ env.meeting ((env.scopes[k]?).getD none) box, env.runsAt k
+          (passFrame env.lcs env.table.loops.length ((env.scopes[k]?).getD none)
+            (pointAt x.1 (x.1.map fun _ => 0))) = true) ∧
+        cs = (env.meeting ((env.scopes[k]?).getD none) box).map (·.2) := by
+  unfold Env.liveTargets at h
+  obtain ⟨⟨k', box⟩, hkey, h⟩ := bind_ok.mp h
+  simp only at h
+  obtain ⟨cs', hcs, h⟩ := bind_ok.mp h
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  unfold Env.readKey at hkey
+  simp only at hkey
+  obtain ⟨⟨⟩, hin, hkey⟩ := bind_ok.mp hkey
+  rw [require_ok, Env.nodes_size] at hin
+  split at hkey
+  · rename_i box' hb
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hkey
+    obtain ⟨rfl, rfl⟩ := hkey
+    unfold Env.boxTargets at hcs
+    simp only at hcs
+    obtain ⟨⟨⟩, hout, hcs⟩ := bind_ok.mp hcs
+    rw [require_ok] at hout
+    split at hcs
+    · cases hcs
+    · rename_i hfind
+      simp only [pure, Except.pure, Except.ok.injEq] at hcs
+      refine ⟨hin, rfl, _, hb, hout, ?_, hcs.symm⟩
+      rintro ⟨C, c⟩ hx
+      simpa using List.find?_eq_none.mp hfind (C, c) hx
+  · cases hkey
 
 /-- Byte `i` of `bs` is byte `i` of its data. -/
 theorem bytes_getElem? (bs : ByteArray) (i : ℕ) : bs[i]? = bs.data[i]? := by
@@ -300,6 +316,36 @@ theorem class_of_point
   rw [hcls]
   exact ⟨_, List.mem_map.mpr ⟨B, hB, rfl⟩, hyB⟩
 
+/-- Point of loop `l`'s counters in a box meeting no pass the loop does not run is a pass
+of the loop, in a class the loop runs on, which holds its own first point as well. -/
+theorem member_pass
+    (hp : passClasses cx index table (base cx.graph index) b fixed cutBound = .ok lcs)
+    (hlen : b.loops.length = table.loops.length) {l : ℕ} (hl : l < lcs.size)
+    {box : List Progression}
+    (hout : (Env.of cx index table (base cx.graph index) b lcs).meetsOutside l box = false)
+    {y : List ℕ} (hyd : y ∈ ipoints lcs[l].dims) (hyb : y ∈ points box) :
+    ∃ C ∈ lcs[l].classes, C.member = true ∧ y ∈ points C.box ∧
+      pointAt C.box (C.box.map fun _ => 0) ∈ points C.box ∧
+      ∃ p c : ℕ, (passList lcs table.loops.length (some l))[p]? = some y ∧
+        (frameBoxes lcs (some l))[c]? = some C.box := by
+  obtain ⟨C, hC, hyC⟩ := class_of_point hp hlen hl hyd
+  have hm : C.member = true := by
+    by_contra hm
+    have hnone := meetsOutside_false (env := Env.of cx index table (base cx.graph index) b lcs)
+      rfl hp hlen hl hout hC (by simpa using hm)
+    obtain ⟨I, hI, -⟩ := mem_boxInter.mpr ⟨hyC, hyb⟩
+    rw [hI] at hnone
+    cases hnone
+  have hpass : y ∈ passList lcs table.loops.length (some l) :=
+    ((passList_spec hp hlen l hl).1 y).mpr ⟨C, hC, hm, hyC⟩
+  obtain ⟨p, hpl, hpy⟩ := List.getElem_of_mem hpass
+  obtain ⟨c, hcl, hcD⟩ := List.getElem_of_mem (box_frame hl hC hm)
+  obtain ⟨tt, htt, -⟩ := points_pointAt hyC
+  have hfirst := pointAt_mem (zeros_mem htt)
+  rw [List.map_map] at hfirst
+  exact ⟨C, hC, hm, hyC, hfirst, p, c, by rw [List.getElem?_eq_getElem hpl, hpy],
+    by rw [List.getElem?_eq_getElem hcl, hcD]⟩
+
 /-- Node runs in no frame of its scope exactly where it runs on the first pass of no class of it. -/
 theorem runsNowhere_classes (hcx : cx = Context.of cx.graph)
     (hp : passClasses cx index table (base cx.graph index) b fixed cutBound = .ok lcs)
@@ -416,12 +462,10 @@ theorem liveTargets_frame (hcx : cx = Context.of cx.graph)
   have elcs : env.lcs = lcs := rfl
   have etab : env.table = table := rfl
   have hsize := (passClasses_at hp hlen).1
-  unfold Env.liveTargets at ht
+  obtain ⟨hinb, rfl, box, hb, hout, hhit, rfl⟩ := liveTargets_ok ht
   unfold Env.target
-  generalize hm : r.node = m at ht ⊢
-  simp only at ht ⊢
-  obtain ⟨⟨⟩, hin, ht⟩ := bind_ok.mp ht
-  have hinb := require_ok.mp hin
+  generalize hm : r.node = m at hinb hb hout hhit ⊢
+  simp only at ⊢
   have hin' : (base cx.graph index).nodes ≤ m ∧
       m < (base cx.graph index).nodes + table.nodes.length := by
     have := hinb
@@ -433,74 +477,140 @@ theorem liveTargets_frame (hcx : cx = Context.of cx.graph)
   have hsc : (env.scopes[m - env.base.nodes]?).getD none =
       scope table ((base cx.graph index).nodes + (m - env.base.nodes)) := scopes_of hk
   rw [hinb, require_true_bind]
-  simp only [hsc] at ht ⊢
+  simp only [hsc] at hb hout hhit ⊢
   generalize hhere : scope table ((base cx.graph index).nodes + (m - env.base.nodes)) = here
-    at ht hsc ⊢
+    at hb hout hhit hsc ⊢
   have hvalid : ∀ l, here = some l → l < table.loops.length := by
     intro l hl
     rw [← hhere] at hl
     obtain ⟨L, hL, -⟩ := scope_some hl
     exact (List.getElem?_eq_some_iff.mp hL).1
-  split at ht
-  · rename_i box hb
-    obtain ⟨-, -, -, -, y, hyb, -, hyd, hloc⟩ :=
-      locate_box (env := env) hp hlen hvalid hb hq hx
-    obtain ⟨⟨⟩, hout, ht⟩ := bind_ok.mp ht
-    obtain ⟨⟨⟩, hhit, ht⟩ := bind_ok.mp ht
-    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at ht
-    obtain ⟨rfl, rfl⟩ := ht
-    rw [require_ok] at hout
-    rw [require_ok, List.all_eq_true] at hhit
-    rw [elcs] at hyd hhit
-    obtain ⟨p, c, D, hp', hcD, hyD, hrun⟩ : ∃ p c D,
-        (passList lcs table.loops.length here)[p]? = some y ∧
-        (frameBoxes lcs here)[c]? = some D ∧ y ∈ points D ∧
-        env.runsAt (m - env.base.nodes) (passFrame lcs table.loops.length here y) =
-          env.runsAt (m - env.base.nodes)
-            (passFrame lcs table.loops.length here (pointAt D (D.map fun _ => 0))) := by
-      cases here with
+  obtain ⟨-, -, -, -, y, hyb, -, hyd, hloc⟩ :=
+    locate_box (env := env) hp hlen hvalid hb hq hx
+  rw [elcs] at hyd hhit
+  obtain ⟨p, c, D, hp', hcD, hyD, hrun⟩ : ∃ p c D,
+      (passList lcs table.loops.length here)[p]? = some y ∧
+      (frameBoxes lcs here)[c]? = some D ∧ y ∈ points D ∧
+      env.runsAt (m - env.base.nodes) (passFrame lcs table.loops.length here y) =
+        env.runsAt (m - env.base.nodes)
+          (passFrame lcs table.loops.length here (pointAt D (D.map fun _ => 0))) := by
+    cases here with
+    | none =>
+      simp only [Option.bind_none, Option.map_none, Option.getD_none, ipoints,
+        List.mem_singleton] at hyd
+      subst hyd
+      exact ⟨0, 0, [], by simp only [passList]; rfl, rfl, by simp [points], rfl⟩
+    | some l =>
+      have hl : l < lcs.size := by have := hvalid l rfl; omega
+      simp only [Option.bind_some, Array.getElem?_eq_getElem hl, Option.map_some,
+        Option.getD_some] at hyd
+      obtain ⟨C, hC, hm, hyC, hfirst, p, c, hpy, hcD⟩ :=
+        member_pass hp hlen hl (by simpa using hout) hyd hyb
+      exact ⟨p, c, C.box, hpy, hcD, hyC,
+        runsAt_class hcx hp hlen hk hhere hl hC hm hyC hfirst⟩
+  have hmem : (D, c) ∈ env.meeting here box := by
+    refine (mem_meeting (env := env) rfl hp hlen).mpr ⟨hcD, ?_⟩
+    obtain ⟨I, hI, -⟩ := mem_boxInter.mpr ⟨hyD, hyb⟩
+    simp [hI]
+  have hruns : env.runs (m - env.base.nodes) p = true := by
+    unfold Env.runs
+    rw [hsc, at_eq (env := env), elcs, etab, hp', Option.map_some]
+    simp only
+    rw [hrun]
+    exact hhit _ hmem
+  rw [(hloc p).mpr (by rw [elcs, etab]; exact hp')]
+  simp only [hruns, require_true_bind, pure, Except.pure]
+  exact ⟨p, rfl, c, List.mem_map.mpr ⟨(D, c), hmem, rfl⟩, D, y, hcD, hp', hyD⟩
+
+/-- Bit that `Env.testBit` gives a test on box `D` is the bit `Env.frameBit` gives it in
+the frame of each pass of `D`, where `liveTargets` accepts the read of the test made from `D`. -/
+theorem testBit_frame (hcx : cx = Context.of cx.graph)
+    (hp : passClasses cx index table (base cx.graph index) b fixed cutBound = .ok lcs)
+    (hlen : b.loops.length = table.loops.length) {here : Option ℕ} {D : List Progression}
+    {t : ℕ} {bit : Bool}
+    (hbit : (Env.of cx index table (base cx.graph index) b lcs).testBit here D (.node t) =
+      some bit) {off : ℕ} {reader : LiveReader} {kc : ℕ × List ℕ}
+    (hlive : (Env.of cx index table (base cx.graph index) b lcs).liveTargets
+      ⟨here, D, off, t, reader⟩ = .ok kc) {p : ℕ} {y : List ℕ}
+    (hy : (passList lcs table.loops.length here)[p]? = some y) (hyD : y ∈ points D) :
+    (Env.of cx index table (base cx.graph index) b lcs).frameBit here p (.node t) =
+      some bit := by
+  set env := Env.of cx index table (base cx.graph index) b lcs with henv
+  have elcs : env.lcs = lcs := rfl
+  have etab : env.table = table := rfl
+  have ecx : env.cx = cx := rfl
+  have hsize := (passClasses_at hp hlen).1
+  obtain ⟨k', cs'⟩ := kc
+  obtain ⟨hinb, rfl, box', hb', hout, -, -⟩ := liveTargets_ok hlive
+  replace hinb : inRange env.base.nodes table.nodes.length t = true := hinb
+  unfold Env.testBit at hbit
+  unfold Env.frameBit
+  simp only at hbit hb' hout ⊢
+  have hk : t - env.base.nodes < table.nodes.length := by
+    have := hinb
+    simp only [inRange, Bool.and_eq_true, decide_eq_true_eq] at this
+    omega
+  have hsc : (env.scopes[t - env.base.nodes]?).getD none =
+      scope table ((base cx.graph index).nodes + (t - env.base.nodes)) := scopes_of hk
+  have hvalid : ∀ l, scope table ((base cx.graph index).nodes + (t - env.base.nodes)) = some l →
+      l < table.loops.length := by
+    intro l hl
+    obtain ⟨L, hL, -⟩ := scope_some hl
+    exact (List.getElem?_eq_some_iff.mp hL).1
+  simp only [Env.nodes_size, Env.nodes_getElem?, guard, etab, hinb, ↓reduceIte,
+    List.getElem?_eq_getElem hk, Option.map_some, hsc, elcs, ecx, Option.pure_def,
+    Option.bind_eq_bind, Option.bind_some] at hbit ⊢
+  rw [hsc] at hb' hout
+  generalize hop : table.nodes[t - env.base.nodes].op = op at hbit ⊢
+  cases op
+  case column col =>
+    simp only [Option.bind_eq_some_iff] at hbit
+    obtain ⟨box, hb, bits, hbits, found, -, _, hall, hpure⟩ := hbit
+    have hall' := guard_some hall
+    obtain rfl : found = bit := Option.some.inj hpure
+    obtain rfl : box = box' := Option.some.inj (hb.symm.trans hb')
+    obtain ⟨-, -, -, -, x, hxb, -, hxd, hloc⟩ :=
+      locate_box (env := env) hp hlen hvalid hb hy hyD
+    rw [elcs] at hxd
+    generalize htarget : scope table ((base cx.graph index).nodes + (t - env.base.nodes)) =
+      target at hvalid hbits hout hxd hloc ⊢
+    obtain ⟨q, c, C, hq, hcC, hxC, hcolumn⟩ : ∃ q c C,
+        (passList lcs table.loops.length target)[q]? = some x ∧
+        (frameBoxes lcs target)[c]? = some C ∧ x ∈ points C ∧
+        Graph.column cx.graph (passInside lcs x table.loops.length target) col =
+          Graph.column cx.graph
+            (passInside lcs (pointAt C (C.map fun _ => 0)) table.loops.length target) col := by
+      cases target with
       | none =>
         simp only [Option.bind_none, Option.map_none, Option.getD_none, ipoints,
-          List.mem_singleton] at hyd
-        subst hyd
+          List.mem_singleton] at hxd
+        subst hxd
         exact ⟨0, 0, [], by simp only [passList]; rfl, rfl, by simp [points], rfl⟩
       | some l =>
         have hl : l < lcs.size := by have := hvalid l rfl; omega
         simp only [Option.bind_some, Array.getElem?_eq_getElem hl, Option.map_some,
-          Option.getD_some] at hyd
-        obtain ⟨C, hC, hyC⟩ := class_of_point hp hlen hl hyd
-        have hm : C.member = true := by
-          by_contra hm
-          have hnone := meetsOutside_false (env := env) rfl hp hlen hl
-            (by simpa using hout) hC (by simpa using hm)
-          obtain ⟨I, hI, -⟩ := mem_boxInter.mpr ⟨hyC, hyb⟩
-          rw [hI] at hnone
-          cases hnone
-        have hpass : y ∈ passList lcs table.loops.length (some l) :=
-          ((passList_spec hp hlen l hl).1 y).mpr ⟨C, hC, hm, hyC⟩
-        obtain ⟨p, hpl, hpy⟩ := List.getElem_of_mem hpass
-        obtain ⟨c, hcl, hcD⟩ := List.getElem_of_mem (box_frame hl hC hm)
-        obtain ⟨tt, htt, -⟩ := points_pointAt hyC
-        have hfirst := pointAt_mem (zeros_mem htt)
-        rw [List.map_map] at hfirst
-        refine ⟨p, c, C.box, by rw [List.getElem?_eq_getElem hpl, hpy],
-          by rw [List.getElem?_eq_getElem hcl, hcD], hyC, ?_⟩
-        exact runsAt_class hcx hp hlen hk hhere hl hC hm hyC hfirst
-    have hmem : (D, c) ∈ env.meeting here box := by
-      refine (mem_meeting (env := env) rfl hp hlen).mpr ⟨hcD, ?_⟩
-      obtain ⟨I, hI, -⟩ := mem_boxInter.mpr ⟨hyD, hyb⟩
+          Option.getD_some] at hxd
+        obtain ⟨K, hK, hm, hxK, hfirst, q, c, hq, hcK⟩ :=
+          member_pass hp hlen hl (by simpa using hout) hxd hxb
+        exact ⟨q, c, K.box, hq, hcK, hxK, read_column_stable hcx hp hlen hl
+          (.inr ⟨t - env.base.nodes, htarget,
+            by rw [List.getElem?_eq_getElem hk, Option.map_some, hop]⟩) hK hm hxK hfirst⟩
+    have hmem : (C, c) ∈ env.meeting target box := by
+      refine (mem_meeting (env := env) rfl hp hlen).mpr ⟨hcC, ?_⟩
+      obtain ⟨I, hI, -⟩ := mem_boxInter.mpr ⟨hxC, hxb⟩
       simp [hI]
-    have hruns : env.runs (m - env.base.nodes) p = true := by
-      unfold Env.runs
-      rw [hsc, at_eq (env := env), elcs, etab, hp', Option.map_some]
-      simp only
-      rw [hrun]
-      exact hhit _ hmem
-    rw [(hloc p).mpr (by rw [elcs, etab]; exact hp')]
-    simp only [hruns, require_true_bind, pure, Except.pure]
-    exact ⟨p, rfl, c, List.mem_map.mpr ⟨(D, c), hmem, rfl⟩, D, y, by rw [hsc]; exact hcD,
-      by rw [hsc]; exact hp', hyD⟩
-  · cases ht
+    obtain ⟨j, hj⟩ := List.getElem?_of_mem hmem
+    obtain ⟨held, hheld, hfb⟩ := mapM_getElem? hbits j _ hj
+    obtain rfl : held = found := by
+      simpa using List.all_eq_true.mp hall' held (List.mem_of_getElem? hheld)
+    have hlocq : env.frames.locate table env.base here p target = some q :=
+      (hloc q).mpr (by rw [elcs, etab]; exact hq)
+    have hat : env.frames.at target q = some (passFrame lcs table.loops.length target x) := by
+      rw [at_eq (env := env), elcs, etab, hq, Option.map_some]
+    simp only [hlocq, hat, Option.bind_some, passFrame]
+    rw [hcolumn]
+    exact hfb
+  all_goals simp only [reduceCtorEq] at hbit
 
 /-- Loop whose step yields from every state holding `P`
 a state holding `P` accepts, its result holding `P`. -/
@@ -696,13 +806,15 @@ theorem tape_between {tape : Graph.Tape} {a i c : ℕ} (hai : a ≤ i) (hic : i 
       mul_le_mul_of_nonpos_left (by omega) hs.le
     linarith [hc.2.2]
 
-/-- Where `classReads` accepts class `c` of node `k`, `stepReads` accepts
-at each pass of the class with node reads the class reads cover. -/
+/-- Where `classReads` accepts class `c` of node `k` and `liveTargets` accepts each read it
+gives, `stepReads` accepts at each pass of the class with node reads the class reads cover. -/
 theorem classReads_cover (hcx : cx = Context.of cx.graph)
     (hp : passClasses cx index table (base cx.graph index) b fixed cutBound = .ok lcs)
     (hlen : b.loops.length = table.loops.length) (hblock : ∀ L ∈ b.loops, 0 < L.block)
     {k c : ℕ} (hk : k < table.nodes.length) {crs : List LiveRead}
     (hcr : (Env.of cx index table (base cx.graph index) b lcs).classReads k c = .ok crs)
+    (hlive : ∀ r ∈ crs, ∃ kc,
+      (Env.of cx index table (base cx.graph index) b lcs).liveTargets r = .ok kc)
     {D : List Progression}
     (hD : (frameBoxes lcs (scope table ((base cx.graph index).nodes + k)))[c]? = some D)
     {p : ℕ} {y : List ℕ}
@@ -730,25 +842,51 @@ theorem classReads_cover (hcx : cx = Context.of cx.graph)
   simp only [etab, ecx, ebody] at hcr ⊢
   generalize hhere : scope table ((base cx.graph index).nodes + k) = here at hD hy hcr ⊢
   have hDb := List.mem_of_getElem? hD
-  have hargs : (pure (table.nodes[k].args.filterMap (LiveRead.of here D (env.row k))) :
-      Except Refusal (List LiveRead)) = .ok crs →
-      ∃ rs, (pure (table.nodes[k].args.map fun a => (⟨here, p,
+  have hargs : ∀ {cas fas : List Graph.Arg}, (∀ a ∈ fas, a ∈ cas) →
+      (pure (cas.filterMap (LiveRead.of here D (env.row k) (.node (env.base.nodes + k)))) :
+        Except Refusal (List LiveRead)) = .ok crs →
+      ∃ rs, (pure (fas.map fun a => (⟨here, p,
         (passFrame lcs table.loops.length here y).row + env.row k, a⟩ : Read)) :
           Except Refusal (List Read)) = .ok rs ∧
         ∀ r ∈ rs, ∀ m, r.arg = .node m → ClassCovers lcs table.loops.length crs r := by
-    intro h
+    intro cas fas hsub h
     simp only [pure, Except.pure, Except.ok.injEq] at h
     subst h
     refine ⟨_, rfl, fun r hr m hm => ?_⟩
     obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hr
     obtain rfl : a = .node m := hm
-    exact ⟨⟨here, D, env.row k, m⟩, List.mem_filterMap.mpr ⟨_, ha, rfl⟩, p, y, hy, hyD, rfl⟩
+    exact ⟨⟨here, D, env.row k, m, .node (env.base.nodes + k)⟩,
+      List.mem_filterMap.mpr ⟨_, hsub _ ha, rfl⟩, p, y, hy, hyD, rfl⟩
   generalize hop : table.nodes[k].op = op at hcr ⊢
   cases op
-  case prim => exact hargs hcr
-  case select => exact hargs hcr
-  case gather => exact hargs hcr
-  case commit => exact hargs hcr
+  case prim => exact hargs (fun _ ha => ha) hcr
+  case select =>
+    simp only at hcr ⊢
+    refine hargs (fun a ha => ?_) hcr
+    generalize table.nodes[k].args = args at hcr ha ⊢
+    rcases args with _ | ⟨test, _ | ⟨u, _ | ⟨v, _ | ⟨w, rest⟩⟩⟩⟩
+    · exact ha
+    · exact ha
+    · exact ha
+    · simp only at hcr ⊢
+      cases hbit : env.testBit here D test with
+      | none => exact selectReads_subset ha
+      | some bit =>
+        cases test with
+        | const value => simp [Env.testBit] at hbit
+        | node t =>
+          rw [hbit] at hcr
+          simp only [pure, Except.pure, Except.ok.injEq] at hcr
+          obtain ⟨kc, hkc⟩ := hlive ⟨here, D, env.row k, t, .node (env.base.nodes + k)⟩ (by
+            rw [← hcr]
+            exact List.mem_filterMap.mpr ⟨.node t, List.mem_cons_self, rfl⟩)
+          have hframe : env.frameBit here p (.node t) = some bit :=
+            testBit_frame hcx hp hlen hbit hkc hy hyD
+          simp only [Env.selectReads, hframe] at ha
+          exact ha
+    · exact ha
+  case gather => exact hargs (fun _ ha => ha) hcr
+  case commit => exact hargs (fun _ ha => ha) hcr
   case placeholder => cases hcr
   case recurred => cases hcr
   case input => exact ⟨[], rfl, fun r hr => absurd hr List.not_mem_nil⟩
@@ -808,7 +946,7 @@ theorem classReads_cover (hcx : cx = Context.of cx.graph)
         simp only [htape] at hcr ⊢
         obtain ⟨⟨⟩, hreq2, -⟩ := bind_ok.mp hcr
         rw [require_ok] at hreq2
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hreq2
+        simp only [streamsOn, Bool.and_eq_true, decide_eq_true_eq] at hreq2
         rw [hidx, hidx] at hreq2
         have hmid := tape_between hlo hhi hreq2.1 hreq2.2
         rw [hidx, decide_eq_true hmid, require_true_bind]
@@ -826,7 +964,7 @@ theorem classReads_cover (hcx : cx = Context.of cx.graph)
         rw [List.mem_singleton] at hr
         subst hr
         simp only at hm
-        refine ⟨⟨some l, y.map fun v => ⟨v, 1, 1⟩, env.row k, m⟩,
+        refine ⟨⟨some l, y.map fun v => ⟨v, 1, 1⟩, env.row k, m, .node (env.base.nodes + k)⟩,
           List.mem_filterMap.mpr ⟨y, hyD, ?_⟩, p, y, hy, singles_mem_points y, by rw [hm]⟩
         rw [hidx, List.getElem?_eq_getElem hlt, Option.bind_some, hm]
         rfl
@@ -886,7 +1024,8 @@ theorem classReads_cover (hcx : cx = Context.of cx.graph)
             omega
           have hstarts : ∀ r ∈ (match (C.box.getLast hne).contains 0, L.states[si]? with
               | true, some st => (LiveRead.of (parentOf table env.base l) C.box.dropLast
-                  (((lcs[l]?).map fun (lc : LoopClasses) => lc.start).getD 0) st.start).toList
+                  (((lcs[l]?).map fun (lc : LoopClasses) => lc.start).getD 0)
+                  (.node (env.base.nodes + k)) st.start).toList
               | _, _ => []), r ∈ crs := by
             intro r hr
             cases hJ : (C.box.getLast hne).inter ⟨1, 1, L.trip⟩ with
@@ -926,7 +1065,8 @@ theorem classReads_cover (hcx : cx = Context.of cx.graph)
               rw [← hy0] at hrow
               simp only [Nat.zero_mul, Nat.add_zero] at hrow
               refine ⟨⟨parentOf table env.base l, C.box.dropLast,
-                  ((lcs[l]?).map fun (lc : LoopClasses) => lc.start).getD 0, m⟩,
+                  ((lcs[l]?).map fun (lc : LoopClasses) => lc.start).getD 0, m,
+                  .node (env.base.nodes + k)⟩,
                 hstarts _ (by rw [hc0, hst]; simp [hm, LiveRead.of]),
                 _, y.dropLast, by rw [elcs, etab] at hpx; exact hpx, hwj.1, ?_⟩
               simp only [Array.getElem?_eq_getElem hl, Option.map_some, Option.getD_some]
@@ -1157,8 +1297,8 @@ theorem seedReads_cover (hcx : cx = Context.of cx.graph)
         · rw [List.mem_singleton] at hr
           subst hr
           intro _ _
-          refine ⟨⟨e.owner.map (· - env.base.loops), D, rd, m⟩, ?_, q, y, hyq, hyD,
-            by rw [hrow hyq]⟩
+          refine ⟨⟨e.owner.map (· - env.base.loops), D, rd, m, .effect (env.base.effects + i)⟩,
+            ?_, q, y, hyq, hyD, by rw [hrow hyq]⟩
           rw [← hcs]
           exact List.mem_append_left _ (List.mem_append_left _
             (List.mem_append_left _ (hzs _ (hwz _ (hoW _ ho.symm)))))
@@ -1181,11 +1321,13 @@ theorem seedReads_cover (hcx : cx = Context.of cx.graph)
       refine ⟨_, rfl, fun r hr => ?_⟩
       rcases List.mem_append.mp hr with hr | hr
       · exact hs r hr
-      · obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hr
+      · obtain ⟨⟨a, j⟩, ha, rfl⟩ := List.mem_map.mp hr
         intro m hm
         obtain rfl : a = .node m := hm
-        refine ⟨⟨c.owner.map (· - env.base.loops), D, ((env.body.calls[i]?).map (·.row)).getD 0,
-          m⟩, ?_, q, y, hyq, hyD, by rw [hrow hyq]⟩
+        refine ⟨⟨c.owner.map (· - env.base.loops), D,
+          if env.cx.passes c.table j then env.row (m - env.base.nodes)
+          else ((env.body.calls[i]?).map (·.row)).getD 0, m, .call (env.base.calls + i)⟩, ?_,
+          q, y, hyq, hyD, by rw [hrow hyq]⟩
         rw [← hcs]
         refine List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ ?_))
         rw [← hz] at hzs
@@ -1251,7 +1393,7 @@ theorem seedReads_cover (hcx : cx = Context.of cx.graph)
                   rw [← hst]
                   exact hry
               intro _ _
-              refine ⟨⟨(env.scopes[k]?).getD none, D, env.row k, env.base.nodes + k⟩, ?_,
+              refine ⟨⟨(env.scopes[k]?).getD none, D, env.row k, env.base.nodes + k, .run⟩, ?_,
                 q, y, hyq, hyD, by rw [hrow hyq]⟩
               rw [← hcs]
               refine List.mem_append_left _ (List.mem_append_right _ ?_)
@@ -1266,11 +1408,11 @@ theorem seedReads_cover (hcx : cx = Context.of cx.graph)
         have htops : ∀ r ∈ (if env.index > 0 then
             env.table.results.filterMap (LiveRead.of none [] ((env.table.results.map fun
               | .node m => (env.ready none (m - env.base.nodes)).getD 0
-              | .const _ => 0).foldl max 0)) ++
+              | .const _ => 0).foldl max 0) .answer) ++
               (if env.table.protocol matches .args then
-                (inputsBySlot env.table env.base.nodes).map fun m =>
-                  (⟨none, [], ((inputsBySlot env.table env.base.nodes).map fun m =>
-                    env.row (m - env.base.nodes)).foldl max 0, m⟩ : LiveRead)
+                env.keyed.map fun m =>
+                  (⟨none, [], (env.keyed.map fun m =>
+                    env.row (m - env.base.nodes)).foldl max 0, m, .answer⟩ : LiveRead)
               else [])
             else []), r ∈ cs := by
           intro r hr
@@ -1286,13 +1428,13 @@ theorem seedReads_cover (hcx : cx = Context.of cx.graph)
               · obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hr
                 intro m hm
                 obtain rfl : a = .node m := hm
-                refine ⟨⟨none, [], _, m⟩, htops _ ?_, 0, [], htop, by simp [points],
+                refine ⟨⟨none, [], _, m, .answer⟩, htops _ ?_, 0, [], htop, by simp [points],
                   by rw [hrow0, Nat.zero_add]⟩
                 simp only [hi, ↓reduceIte, hargs]
                 exact List.mem_append_left _ (List.mem_filterMap.mpr ⟨_, ha, rfl⟩)
             · obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hr
               intro _ _
-              refine ⟨⟨none, [], _, m⟩, htops _ ?_, 0, [], htop, by simp [points],
+              refine ⟨⟨none, [], _, m, .answer⟩, htops _ ?_, 0, [], htop, by simp [points],
                 by rw [hrow0, Nat.zero_add]⟩
               simp only [hi, ↓reduceIte, hargs]
               exact List.mem_append_right _ (List.mem_map.mpr ⟨m, hm, rfl⟩)
@@ -1303,7 +1445,7 @@ theorem seedReads_cover (hcx : cx = Context.of cx.graph)
             · obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hr
               intro m hm
               obtain rfl : a = .node m := hm
-              refine ⟨⟨none, [], _, m⟩, htops _ ?_, 0, [], htop, by simp [points],
+              refine ⟨⟨none, [], _, m, .answer⟩, htops _ ?_, 0, [], htop, by simp [points],
                 by rw [hrow0, Nat.zero_add]⟩
               simp only [hi, ↓reduceIte]
               exact List.mem_append_left _ (List.mem_filterMap.mpr ⟨_, ha, rfl⟩)
@@ -1374,8 +1516,9 @@ theorem classLiveness_closed (hcx : cx = Context.of cx.graph)
       ss[i]? = some u ∧ ss[i + 1]? = some u' ∧
       env.readKey (cseeds ++ followed)[i] = .ok (k, box) ∧
       u'.1 = u.1.push (cseeds ++ followed)[i] ∧
-      ((k, box) ∈ u.2 ∧ u'.2 = u.2 ∨ ∃ cs, env.boxTargets k box = .ok cs ∧
-        (∀ c ∈ cs, isLive s2.live k c = true) ∧ u'.2 = u.2.insert (k, box)) := by
+      ((k, box) ∈ u.2 ∧ u'.2 = u.2 ∨
+        ∃ cs, env.boxTargets (cseeds ++ followed)[i] k box = .ok cs ∧
+          (∀ c ∈ cs, isLive s2.live k c = true) ∧ u'.2 = u.2.insert (k, box)) := by
     intro i hi
     obtain ⟨u, u', hu, hu', hf⟩ := hstep i hi
     obtain ⟨⟨k, box⟩, hkey, hf⟩ := bind_ok.mp hf
@@ -1396,7 +1539,7 @@ theorem classLiveness_closed (hcx : cx = Context.of cx.graph)
       exact ⟨rfl, .inl ⟨Std.HashSet.mem_iff_contains.mpr (by simpa using hold), rfl⟩⟩
   have hinv : ∀ (i : ℕ) (t : Array LiveRead × Std.HashSet (ℕ × List Progression)),
       ss[i]? = some t →
-      ∀ key ∈ t.2, ∃ cs, env.boxTargets key.1 key.2 = .ok cs ∧
+      ∀ key ∈ t.2, ∃ r cs, env.boxTargets r key.1 key.2 = .ok cs ∧
         ∀ c ∈ cs, isLive s2.live key.1 c = true := by
     refine states_inv h0 (fun key hkey => absurd hkey Std.HashSet.not_mem_empty) ?_
     intro i t t' ht ht' hP key hkey
@@ -1414,20 +1557,21 @@ theorem classLiveness_closed (hcx : cx = Context.of cx.graph)
     · rw [heq, Std.HashSet.mem_insert] at hkey
       rcases hkey with hk | hk
       · obtain rfl := eq_of_beq hk
-        exact ⟨cs, hcs, hall⟩
+        exact ⟨_, cs, hcs, hall⟩
       · exact hP key hk
   have recorded : ∀ r ∈ cseeds ++ followed, ∃ k cs, env.liveTargets r = .ok (k, cs) ∧
       (∀ c ∈ cs, isLive s2.live k c = true) ∧ r ∈ reads1.1.toList := by
     intro r hr
     obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hr
     obtain ⟨u, u', k, box, hu, hu', hkey, hpush, hcase⟩ := hstepped i hi
-    obtain ⟨cs, hcs, hall⟩ : ∃ cs, env.boxTargets k box = .ok cs ∧
+    obtain ⟨cs, hcs, hall⟩ : ∃ cs, env.boxTargets (cseeds ++ followed)[i] k box = .ok cs ∧
         ∀ c ∈ cs, isLive s2.live k c = true := by
       rcases hcase with ⟨hmem, -⟩ | ⟨cs, hcs, hall, -⟩
-      · exact hinv i u hu (k, box) hmem
+      · obtain ⟨r, cs, hcs, hall⟩ := hinv i u hu (k, box) hmem
+        exact ⟨cs, boxTargets_read hcs, hall⟩
       · exact ⟨cs, hcs, hall⟩
     refine ⟨k, cs, ?_, hall, ?_⟩
-    · rw [liveTargets_keys, hkey]
+    · rw [Env.liveTargets, hkey]
       simp only [bind, Except.bind, hcs, pure, Except.pure]
     · have hin : (cseeds ++ followed)[i] ∈ u'.1.toList := by
         rw [hpush]
@@ -1539,7 +1683,10 @@ theorem classLiveness_closed (hcx : cx = Context.of cx.graph)
     · have hsc : (env.scopes[k]?).getD none = scope table ((base cx.graph index).nodes + k) :=
         scopes_of hk
       rw [hsc] at hD hy
-      obtain ⟨rs, hrs, hcovs⟩ := classReads_cover hcx hp hlen hblock hk hcrs hD hy hyD
+      obtain ⟨rs, hrs, hcovs⟩ := classReads_cover hcx hp hlen hblock hk hcrs
+        (fun r hr => by
+          obtain ⟨n, cs, hn, -⟩ := recorded r (List.mem_append_right _ (hsubr r hr))
+          exact ⟨(n, cs), hn⟩) hD hy hyD
       exact ⟨rs, hrs, fun r hr => hread r fun m hm =>
         hmono (fun x hx => List.mem_append_right _ (hsubr x hx)) (hcovs r hr m hm)⟩
     · refine ⟨[], ?_, fun r hr => absurd hr List.not_mem_nil⟩

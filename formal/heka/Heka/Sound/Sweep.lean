@@ -22,7 +22,7 @@ The sweep keeps one invariant through both of its loops (`classLiveness_sourced`
 it marks is one that a seed read, or a read of a class it marked, reaches (`ClassSourced`),
 and each mark adds only the classes the read reaches (`marks_new`, `marks_work`). The sweep
 knows three kinds of read. A seed reads an operand of an effect or a call, a node the checker
-refuses, a result, or an input of a table function that answers by `args` (`seedReads_node`).
+refuses, a result, or an input a table function keys in its `args` answer (`seedReads_node`).
 A node's step reads its operands. A loop state reads its start on its run's opening
 row, and in each later iteration the value its loop's path passes (`classReads_node`).
 
@@ -298,7 +298,7 @@ theorem reach_marks {env : Env} {s s' : Sweep} {r : LiveRead} (h : s.reach env r
     simp only [pure, Except.pure, Except.ok.injEq] at h
     subst h
     refine .inr ⟨k, cs, ?_, rfl, rfl⟩
-    rw [liveTargets_keys, hkey]
+    rw [Env.liveTargets, hkey]
     simp only [bind, Except.bind, hcs, pure, Except.pure]
 
 /-- Marking node `k` in classes `cs` keeps every mark. -/
@@ -431,16 +431,17 @@ theorem classLiveness_sourced {env : Env} {cl : ClassLiveness} (h : classLivenes
   · exact .inr ⟨k', c', rs, by rw [hlv]; exact hl', hrs, hr⟩
 
 /-- Read `LiveRead.of` makes is of the node its operand names. -/
-theorem LiveRead.of_some {s : Option ℕ} {B : List Progression} {o : ℕ} {a : Graph.Arg}
-    {r : LiveRead} (h : LiveRead.of s B o a = some r) : a = .node r.node := by
+theorem LiveRead.of_some {s : Option ℕ} {B : List Progression} {o : ℕ} {reader : LiveReader}
+    {a : Graph.Arg} {r : LiveRead} (h : LiveRead.of s B o reader a = some r) :
+    a = .node r.node := by
   cases a with
   | node m =>
     cases h
     rfl
   | const v => cases h
 
-/-- Node a class seed read names is an operand of an effect or a call, a node the checker
-refuses, a result, or an input of a table function that answers by `args`. -/
+/-- Node that a class seed read names is an operand of an effect or a call, a node
+the checker refuses, a result, or an input a table function keys in its `args` answer. -/
 theorem seedReads_node {env : Env} {seeds : List LiveRead} (h : env.seedReads = .ok seeds)
     {r : LiveRead} (hr : r ∈ seeds) :
     (∃ e ∈ env.table.effects, Graph.Arg.node r.node ∈ e.args) ∨
@@ -448,7 +449,7 @@ theorem seedReads_node {env : Env} {seeds : List LiveRead} (h : env.seedReads = 
       (∃ k node, env.table.nodes[k]? = some node ∧ refuses node = true ∧
         r.node = env.base.nodes + k) ∨
       Graph.Arg.node r.node ∈ env.table.results ∨
-      (env.table.protocol = .args ∧ r.node ∈ inputsBySlot env.table env.base.nodes) := by
+      (env.table.protocol = .args ∧ r.node ∈ env.keyed) := by
   have hzip : ∀ {α : Type} {l : List α} {x : α × ℕ}, x ∈ l.zipIdx → x.1 ∈ l := fun hx =>
     List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.mp hx)
   unfold Env.seedReads at h
@@ -481,9 +482,13 @@ theorem seedReads_node {env : Env} {seeds : List LiveRead} (h : env.seedReads = 
         simp only [pure, Except.pure, Except.ok.injEq] at hz
         subst hz
         obtain ⟨D, -, hrD⟩ := List.mem_flatMap.mp hrz
-        obtain ⟨a, ha, hof⟩ := List.mem_filterMap.mp hrD
-        obtain rfl := LiveRead.of_some hof
-        exact .inr (.inl ⟨c, hzip hx, ha⟩)
+        obtain ⟨⟨a, j⟩, haj, hof⟩ := List.mem_filterMap.mp hrD
+        cases a with
+        | const v => exact absurd hof (by simp)
+        | node m =>
+          simp only [Option.some.injEq] at hof
+          subst hof
+          exact .inr (.inl ⟨c, hzip hx, hzip haj⟩)
     · obtain ⟨⟨node, k⟩, hx, hrk⟩ := List.mem_flatMap.mp hr
       have hk : env.table.nodes[k]? = some node := List.mem_zipIdx_iff_getElem?.mp hx
       simp only at hrk
@@ -537,7 +542,7 @@ theorem classReads_node {env : Env} (hix : env.classIndex = env.lcs.map ClassInd
     | some D =>
       simp only [hD] at h
       have hargs : (pure (node.args.filterMap
-          (LiveRead.of ((env.scopes[k]?).getD none) D (env.row k))) :
+          (LiveRead.of ((env.scopes[k]?).getD none) D (env.row k) (.node (env.base.nodes + k)))) :
           Except Refusal (List LiveRead)) = .ok rs → Graph.Arg.node r.node ∈ node.args := by
         intro hx
         simp only [pure, Except.pure, Except.ok.injEq] at hx
@@ -547,7 +552,28 @@ theorem classReads_node {env : Env} (hix : env.classIndex = env.lcs.map ClassInd
         exact ha
       cases hop : node.op
       case prim name => exact .inl (hargs (by simpa [hop] using h))
-      case select => exact .inl (hargs (by simpa [hop] using h))
+      case select =>
+        simp only [hop, pure, Except.pure, Except.ok.injEq] at h
+        subst h
+        obtain ⟨a, ha, hof⟩ := List.mem_filterMap.mp hr
+        obtain rfl := LiveRead.of_some hof
+        refine .inl ?_
+        generalize node.args = args at ha ⊢
+        rcases args with _ | ⟨t, _ | ⟨x, _ | ⟨y, _ | ⟨z, rest⟩⟩⟩⟩
+        · exact ha
+        · exact ha
+        · exact ha
+        · simp only at ha
+          split at ha
+          · rename_i bit _
+            rcases List.mem_cons.mp ha with hat | ha
+            · rw [hat]
+              exact List.mem_cons_self
+            · rw [List.mem_singleton] at ha
+              rw [ha]
+              cases bit <;> simp
+          · exact ha
+        · exact ha
       case gather => exact .inl (hargs (by simpa [hop] using h))
       case commit => exact .inl (hargs (by simpa [hop] using h))
       case stream =>
@@ -650,18 +676,9 @@ theorem classReads_node {env : Env} (hix : env.classIndex = env.lcs.map ClassInd
 theorem liveTargets_node {env : Env} {r : LiveRead} {k : ℕ} {cs : List ℕ}
     (h : env.liveTargets r = .ok (k, cs)) :
     r.node = env.base.nodes + k ∧ k < env.table.nodes.length := by
-  unfold Env.liveTargets at h
-  obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
-  rw [require_ok] at h1
+  obtain ⟨h1, rfl, -⟩ := liveTargets_ok h
   simp only [inRange, Bool.and_eq_true, decide_eq_true_eq] at h1
-  simp only at h
-  split at h
-  · obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-    obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, -⟩ := h
-    exact ⟨by omega, by omega⟩
-  · cases h
+  exact ⟨by omega, by omega⟩
 
 /-- Input at the top of a table function that answers by `:pair`, read only by the start
 of a state of a loop at the top, is live by classes in frame 0 alone where it is live at
