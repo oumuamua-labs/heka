@@ -368,8 +368,9 @@ sums before it. -/
 def schoolbookOut (n : ℕ) (product : ℕ → F) (sums : ℕ → ℕ → F) (j k : ℕ) : F :=
   if j + 1 = n then product k else sums j k
 
-/-- `add_carry_chain` at stage `j` of `schoolbook_mul`, over its width `n + j + 1`: each result
-cell plus `a`, `b` and the carry in, and each carry cell plus the atom of its position. -/
+/-- `int_arith::add_carry_chain` at stage `j` of `schoolbook_mul`, over its
+width `n + j + 1`, as `int_arith::chain` writes it: each result cell plus
+`a`, `b` and the carry in, and each carry cell plus the atom of its position. -/
 def SchoolbookStage {n : ℕ} (x y : BitVec n) (pp0 : ℕ → F) (sums carries : ℕ → ℕ → F)
     (product : ℕ → F) (j : ℕ) : Prop :=
   (∀ k, k < n + j + 1 → schoolbookOut n product sums j k +
