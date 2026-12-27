@@ -383,7 +383,8 @@ theorem computes_input {g : Graph} {pl : Graph.Placed} {tape : List (Option Grap
         .value v ∧ v.scalar = node.ty ∧ Fits v ∧ H.good tape k q v := by
   obtain ⟨v, hv, hs, hfit, hhold⟩ := htape.1 k node q slot hnode hop hl
   refine ⟨v, compute_input hop hv, hs, hfit, hfit, hhold, fun c _ h => by simp [hnode, hop] at h,
-    fun slot' h => ?_, fun _ _ _ _ hna => absurd (asserted_prim hnode hna) (by simp [hop]),
+    fun slot' h => ?_, fun _ _ _ h => by simp [hnode, hop] at h,
+    fun _ _ _ _ hna => absurd (asserted_prim hnode hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [hnode, hop] at h⟩
   rw [hnode, Option.map_some, hop, Option.some.injEq, Graph.Op.input.injEq] at h
   subst h
@@ -408,8 +409,13 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   have htab : (H.sim g pl tape).scope.table.table = H.env.table := wf.table
   have hR := row_lt hf hl
   have hgood : ∀ v, Fits v → Hold (H.view (H.row k q)) (H.faces.getD k default) v →
-      H.good tape k q v := fun v hfv hh =>
+      (∀ m tp it', H.env.table.tapes.find? (·.1 == H.env.base.nodes + k) = some (m, tp) →
+        H.env.frames.at ((H.env.scopes[k]?).getD none) q = some it' →
+        (tape[((tp.base : ℤ) + tp.stride * ((it'.index : ℤ) - tp.first)).toNat]?).join =
+          some v) →
+      H.good tape k q v := fun v hfv hh hts =>
     ⟨hfv, hh, fun c _ h => by simp [hnode, hop] at h, fun slot h => by simp [hnode, hop] at h,
+      fun m tp it' _ => hts m tp it',
       fun _ _ _ _ hna => absurd (asserted_prim hnode hna) (by simp [hop]),
       fun _ _ _ _ h => by simp [hnode, hop] at h⟩
   have hfindG : ∀ x, H.env.table.tapes.find? (·.1 == H.env.base.nodes + k) = x →
@@ -422,8 +428,12 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   obtain ⟨l, hhead, hcase⟩ := stepReads_stream hk hop' hit hrs
   rcases hcase with ⟨m, tp, htp, h1, h2, h3⟩ | ⟨hnt, a, ha', rfl⟩
   · obtain ⟨v, hv, hs, hfit, hhold⟩ := htape.2.2.1 k node q it m tp hnode hop htp hit hl h1 h2 h3
-    exact ⟨v, compute_stream_tape hop hhead (hfindG _ htp) ⟨h1, h2, h3⟩ hv, hs, hfit,
-      hgood v hfit hhold⟩
+    refine ⟨v, compute_stream_tape hop hhead (hfindG _ htp) ⟨h1, h2, h3⟩ hv, hs, hfit,
+      hgood v hfit hhold fun m' tp' it' htp' hit' => ?_⟩
+    rw [htp, Option.some.injEq, Prod.mk.injEq] at htp'
+    obtain ⟨-, rfl⟩ := htp'
+    obtain rfl : it = it' := Option.some.inj (hit.symm.trans hit')
+    exact hv
   · have hord := ordered_args hf.orderedOk hk
     have hmem : a ∈ H.env.table.nodes[k].args := List.mem_of_getElem? ha'
     obtain ⟨tg, htg, htarget⟩ := hall _ (List.mem_singleton_self _)
@@ -466,7 +476,8 @@ theorem computes_stream (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
       exact typed_scalar ht'
     have ha'' : node.args[it.index]? = some a := by rw [← hnk]; exact ha'
     refine ⟨v, compute_stream_args hop hhead (hfindG none hnt) ha'' (by rw [← hnk]; exact hv),
-      by rw [hsc, hnk], hfit, hgood v hfit ?_⟩
+      by rw [hsc, hnk], hfit,
+      hgood v hfit ?_ fun _ _ _ htp' _ => by rw [hnt] at htp'; cases htp'⟩
     rw [faces_kept hf.pass hk (.inr (.inr (.inl hop')))]
     cases hown : ownFaces H.env H.o (H.env.base.nodes + k) H.env.table.nodes[k].ty with
     | none => exact hold_empty _ _

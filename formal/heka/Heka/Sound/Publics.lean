@@ -500,7 +500,7 @@ theorem Held.pubSpec_holds {H : Held} (hf : H.Facts) {tape : List (Option Graph.
     rcases hcase with hw | ⟨-, node, read, s, cc, place, pf, hnode, hop, hargs, hcc, hfo, -, -,
       hpc, hnoface, rfl⟩
     · exact Held.whole_limbs hf hw (Held.read_lt hf hlive hrec) hhold hgood.1 hs
-    · obtain ⟨bv, rfl, hcell⟩ := hgood.2.2.2.2.2 s cc place pf (by rw [hnode]; simp [hop])
+    · obtain ⟨bv, rfl, hcell⟩ := hgood.2.2.2.2.2.2 s cc place pf (by rw [hnode]; simp [hop])
         (by rw [hnode]; simp [hargs]) hcc hfo hpc
       rw [faceOf_eq] at hnoface
       have hnone : ∀ p ∈ H.env.body.faces, p.index - H.env.base.nodes ≠ m - H.env.base.nodes := by

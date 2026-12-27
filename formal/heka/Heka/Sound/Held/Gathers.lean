@@ -444,39 +444,6 @@ theorem gather_args {env : Env} {o : Certificate.Offsets} {faces : Array Faces} 
     exact ⟨i, elements, hargs⟩
   · cases h
 
-/-- `types` accepted, for a gather: each element reads as the gather's type. -/
-theorem types_gather {g : Graph} (h : types g = .ok ()) {i : ℕ} {t : Graph.Table}
-    (ht : g.tables[i]? = some t) {k : ℕ} (hk : k < t.nodes.length)
-    (hop : t.nodes[k].op = .gather) :
-    ∀ a ∈ t.nodes[k].args.tail, readsAs (Context.of g) t.nodes[k].ty a = true := by
-  unfold types at h
-  simp only at h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp h
-  have hx := forIn_each (by yields) hloop (t, i) (List.mem_zipIdx_iff_getElem?.mpr ht)
-  simp only at hx
-  obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
-  obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
-  obtain ⟨⟨⟩, hnodes, -⟩ := bind_ok.mp hx
-  have hy := forIn_each (by yields) hnodes (t.nodes[k], k)
-    (List.mem_zipIdx_iff_getElem?.mpr (List.getElem?_eq_getElem hk))
-  simp only at hy
-  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
-  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
-  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
-  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
-  rw [hop] at hy
-  simp only at hy
-  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
-  rw [require_ok] at hreq
-  intro a ha
-  cases hargs : t.nodes[k].args with
-  | nil => rw [hargs] at ha; cases ha
-  | cons x items =>
-    rw [hargs] at hreq ha
-    exact List.all_eq_true.mp hreq a ha
-
 namespace Held
 
 variable {H : Held}
@@ -500,8 +467,8 @@ theorem computes_gather (hf : H.Facts)
   have hc : H.env.cx.consts = g.consts.toArray := by rw [consts_of hf, hgr]
   have hord := ordered_args hf.orderedOk hk
   have hargs := args_hold hf.trace hf.shapes hf.fit hf.pass hf.facesOk (copied hf) hf.rootsOk
-    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf) hk
-    (.inr (.inr (.inl hop'))) hord (agrees_reads ha) hl
+    (closed hf) hf.inc hf.range hf.count hf.placedSome hf.inside (fixed_hold hf)
+    (fun _ hit => stepReads_args hk (.inr (.inl hop')) hit) hord (agrees_reads ha) hl
   have hR := row_lt hf hl
   obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hf.pass
   obtain ⟨face, hstep, hview⟩ := hsteps k (by omega) (by omega) hk
@@ -511,7 +478,7 @@ theorem computes_gather (hf : H.Facts)
   have hi := hord i (by rw [hai]; exact List.mem_cons_self)
   obtain ⟨_, -, -, -, hreadsOf⟩ := closed hf
   obtain ⟨rs, hrs, hall⟩ := hreadsOf k q hl
-  rw [stepReads_args hk (.inr (.inr (.inl hop'))) hit, Except.ok.injEq] at hrs
+  rw [stepReads_args hk (.inr (.inl hop')) hit, Except.ok.injEq] at hrs
   subst hrs
   obtain ⟨tg, htg, htarget⟩ := hall ⟨(H.env.scopes[k]?).getD none, q, it.row + H.env.row k, .node i⟩
     (by rw [hai]; exact List.mem_map.mpr ⟨_, List.mem_cons_self, rfl⟩)
@@ -597,6 +564,7 @@ theorem computes_gather (hf : H.Facts)
     exact typed_scalar ht'
   refine ⟨v, compute_gather hop hai' hu' hna' hv, hsc, hfv, hfv, ?_,
     fun c _ h => by simp [hnode, hop] at h, fun slot h => by simp [hnode, hop] at h,
+    fun _ _ _ h => by simp [hnode, hop] at h,
     fun _ _ _ _ hna => absurd (asserted_prim hnode hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [hnode, hop] at h⟩
   have hfk : H.faces.getD k default =

@@ -247,7 +247,8 @@ theorem readsClasses_live {env : Env} {fs : List FixedColumn} {h : Certificate.H
           (.inr ⟨k, hsck, by simp [List.getElem?_eq_getElem hk, hop]⟩)
         have hinr : ∀ r ∈ rs, r ∈ env.lcs[l].reads := fun r hr' => by
           rw [hreads]
-          exact List.mem_append_left _ (List.mem_append_right _ (List.mem_flatten.mpr ⟨rs, hrs, hr'⟩))
+          exact List.mem_append_left _
+            (List.mem_append_right _ (List.mem_flatten.mpr ⟨rs, hrs, hr'⟩))
         exact (column_stable hp hlen hl hC hm ho hcr (shapePeriod_pos _) (shape_stable _) hinr
           hyD hy0).symm
       · have := passRow_le_last env.lcs env.table.loops.length (some l) hyD
@@ -488,10 +489,11 @@ theorem read_mem (shape : Graph.Shape) (row : ℕ) :
     | none => left; rfl
     | some x => right; exact List.mem_of_getElem? h
 
-/-- `types` accepted: every fixed column's values, and zero, are values of its type. -/
+/-- `types` accepted: every fixed column's type is arithmetic,
+and its values, and zero, are values of that type. -/
 theorem types_column_values {g : Graph} (h : types g = .ok ()) {c : ℕ} {col : Graph.Column}
     (hc : g.columns[c]? = some col) :
-    (Graph.Value.ofNumber col.ty 0).isSome = true ∧
+    arithmetic col.ty = true ∧ (Graph.Value.ofNumber col.ty 0).isSome = true ∧
       ∀ v ∈ shapeValues col.shape, (Graph.Value.ofNumber col.ty v).isSome = true := by
   unfold types at h
   simp only at h
@@ -500,7 +502,7 @@ theorem types_column_values {g : Graph} (h : types g = .ok ()) {c : ℕ} {col : 
   have hx := forIn_each (by yields) hloop (col, c) (List.mem_zipIdx_iff_getElem?.mpr hc)
   obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hx
   rw [require_ok, Bool.and_eq_true, Bool.and_eq_true, List.all_eq_true] at hreq
-  exact ⟨hreq.1.2, hreq.2⟩
+  exact ⟨hreq.1.1, hreq.1.2, hreq.2⟩
 
 /-- `types` accepted, for a node reading fixed column `c`: the column is G's and of the node's
 type. -/
@@ -545,7 +547,7 @@ theorem column_value {g : Graph} (h : types g = .ok ()) {c : ℕ} {col : Graph.C
     (harith : arithmetic col.ty = true) :
     ∃ val, Graph.column g inside c = some val ∧ val.scalar = col.ty ∧
       val.number = col.shape.read counter ∧ Fits val := by
-  obtain ⟨h0, hvals⟩ := types_column_values h hc
+  obtain ⟨-, h0, hvals⟩ := types_column_values h hc
   have hsome : (Graph.Value.ofNumber col.ty (col.shape.read counter)).isSome = true := by
     rcases read_mem col.shape counter with h' | h'
     · rw [h']
@@ -1048,6 +1050,7 @@ theorem computes_column (hf : H.Facts)
       (inBlockClasses_live (congrArg Env.classIndex hf.envOf) hf.blockOk hl)
       (fun _ _ _ _ _ _ => rfl),
     fun c' it' hc' hit' => ?_, fun slot h => by simp [hnode, hop] at h,
+    fun _ _ _ h => by simp [hnode, hop] at h,
     fun _ _ _ _ hna => absurd (asserted_prim hnode hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [hnode, hop] at h⟩
   rw [hnode, Option.map_some, hop, Option.some.injEq, Graph.Op.column.injEq] at hc'

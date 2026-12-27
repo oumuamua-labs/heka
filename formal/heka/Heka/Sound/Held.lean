@@ -602,6 +602,39 @@ theorem types_commit {g : Graph} (h : types g = .ok ()) {i : ℕ} {t : Graph.Tab
     exact ⟨a, ha, hreq⟩
   · cases hreq
 
+/-- Where `types` accepts, each item of a gather reads as the gather's type. -/
+theorem types_gather {g : Graph} (h : types g = .ok ()) {i : ℕ} {t : Graph.Table}
+    (ht : g.tables[i]? = some t) {k : ℕ} (hk : k < t.nodes.length)
+    (hop : t.nodes[k].op = .gather) :
+    ∀ a ∈ t.nodes[k].args.tail, readsAs (Context.of g) t.nodes[k].ty a = true := by
+  unfold types at h
+  simp only at h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, hloop, -⟩ := bind_ok.mp h
+  have hx := forIn_each (by yields) hloop (t, i) (List.mem_zipIdx_iff_getElem?.mpr ht)
+  simp only at hx
+  obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, -, hx⟩ := bind_ok.mp hx
+  obtain ⟨⟨⟩, hnodes, -⟩ := bind_ok.mp hx
+  have hy := forIn_each (by yields) hnodes (t.nodes[k], k)
+    (List.mem_zipIdx_iff_getElem?.mpr (List.getElem?_eq_getElem hk))
+  simp only at hy
+  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
+  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
+  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
+  obtain ⟨⟨⟩, -, hy⟩ := bind_ok.mp hy
+  rw [hop] at hy
+  simp only at hy
+  obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
+  rw [require_ok] at hreq
+  intro a ha
+  cases hargs : t.nodes[k].args with
+  | nil => rw [hargs] at ha; cases ha
+  | cons x items =>
+    rw [hargs] at hreq ha
+    exact List.all_eq_true.mp hreq a ha
+
 /-- An argument `types` reads as type `ty`: G's run reads it as a value of `ty`, where the node
 it names has a value of its type. -/
 theorem readsAs_argOf {cx : Context} {consts : List Graph.Constant} {pl : Graph.Placed}
@@ -650,10 +683,10 @@ theorem readsAs_argOf {cx : Context} {consts : List Graph.Constant} {pl : Graph.
           simp only [Option.map_some, Option.getD_some, beq_iff_eq] at h
           exact ⟨u, by simp [Graph.operand, hk, hu, Graph.Operand.typed, h]⟩
 
-/-- Data of a seat of G on a trace Π satisfies, in the block a run is
-simulated in, with the checker's environment of the seat, its liveness,
-offsets and height, the bound its cuts were made within, the faces and
-lowerings its node pass gives, and the trace's columns at `2 ^ nv` rows. -/
+/-- Data of a seat of G on a trace Π satisfies, in the block a run is simulated
+in, with the checker's environment of the seat, its liveness, offsets and height,
+the bound its cuts were made within, the faces and lowerings its node pass gives,
+the link columns of its binds, and the trace's columns at `2 ^ nv` rows. -/
 structure Held where
   env : Env
   cl : ClassLiveness
@@ -668,6 +701,7 @@ structure Held where
   faces : Array Faces
   entries : Array (Option Lowered)
   width : ℕ
+  links : List ℕ
   blk : ℕ
 
 namespace Held
@@ -694,6 +728,10 @@ def good (tape : List (Option Graph.Value)) (k p : ℕ) (v : Graph.Value) : Prop
       Graph.column H.env.cx.graph it.inside c = some v) ∧
     (∀ slot, (H.env.table.nodes[k]?).map (·.op) = some (.input slot) →
       (tape[slot]?).join = some v) ∧
+    (∀ m tp it, (H.env.table.nodes[k]?).map (·.op) = some .stream →
+      H.env.table.tapes.find? (·.1 == H.env.base.nodes + k) = some (m, tp) →
+      H.env.frames.at ((H.env.scopes[k]?).getD none) p = some it →
+      (tape[((tp.base : ℤ) + tp.stride * ((it.index : ℤ) - tp.first)).toNat]?).join = some v) ∧
     (∀ x y wx wy, asserted H.env (H.env.base.nodes + k) = true →
       (H.env.table.nodes[k]?).map (·.args) = some [x, y] →
       argWord H.env H.faces x = .ok wx → argWord H.env H.faces y = .ok wy →
@@ -711,9 +749,11 @@ def good (tape : List (Option Graph.Value)) (k p : ℕ) (v : Graph.Value) : Prop
 def sim (g : Graph) (pl : Graph.Placed) (tape : List (Option Graph.Value)) : Sim :=
   ⟨g, H.env, H.cl, pl, tape, H.good tape⟩
 
-/-- Fixed columns the seat pins in its table of Π. -/
+/-- Fixed columns the seat pins in its table of Π. The link columns
+of its binds are left out, which only the keys of the binds read. -/
 def pins : List FixedColumn :=
-  seatFixed H.t H.o (fixedColumns H.env.cx H.t H.o.columns H.env.body).length
+  (seatFixed H.t H.o (fixedColumns H.env.cx H.t H.o.columns H.env.body ++ H.links).length).filter
+    fun f => !H.links.contains (f.col - H.o.columns)
 
 /-- What the checker's acceptance and the trace give the seat. -/
 structure Facts : Prop where
@@ -992,6 +1032,7 @@ theorem hints (hf : H.Facts) (g : Graph) (pl : Graph.Placed) (tape : List (Optio
         rw [hfaces, hown]
         exact hold_empty _ _, fun c _ h => by simp [hnode', hop] at h,
           fun slot h => by simp [hnode', hop] at h,
+          fun _ _ _ h => by simp [hnode', hop] at h,
           fun _ _ _ _ hna => absurd (asserted_prim hnode' hna) (by simp [hop]),
           fun _ _ _ _ h => by simp [hnode', hop] at h⟩⟩
     | some f =>
@@ -1005,6 +1046,7 @@ theorem hints (hf : H.Facts) (g : Graph) (pl : Graph.Placed) (tape : List (Optio
         (by rw [hidx, Nat.add_sub_cancel_left]; exact hnode) _ hR
       refine ⟨val, hvs, hvf, fun _ => ⟨hvf, ?_, fun c _ h => by simp [hnode', hop] at h,
         fun slot h => by simp [hnode', hop] at h,
+        fun _ _ _ h => by simp [hnode', hop] at h,
         fun _ _ _ _ hna => absurd (asserted_prim hnode' hna) (by simp [hop]),
         fun _ _ _ _ h => by simp [hnode', hop] at h⟩⟩
       show Hold _ (H.faces.getD k default) val

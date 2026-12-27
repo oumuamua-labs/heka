@@ -37,7 +37,8 @@ variable {cutBound : ℕ}
 /-- `program` accepted: every height at which Π admits the table, its fixed shapes valid and its
 boundaries inside, holds every block of each seat. -/
 theorem program_fit {cx : Context} {c : Certificate} {declared p : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t cutBound = .ok runs) {s : Seated}
+    {passed : List PassedStream} {out : List (ℕ × ℕ × ℕ) × List Lane × List PassedStream}
+    (h : program cx c declared p t passed cutBound = .ok out) {s : Seated}
     (hs : s ∈ seated cx.graph c p) {v : ℕ} (hv : v ≤ maxTableVars)
     (hvalid : FixedColumn.ValidAll t.fixed t.virtualLayout v)
     (hb : ∀ b ∈ t.boundaries, b.row < 2 ^ v) :
@@ -91,7 +92,7 @@ structure Held.Seat (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ
   hi : i < (seated g c q).length
   hq : q < (tableList π hs).length
   env : H.env = seatEnv (Context.of g) (seated g c q)[i] H.env.lcs
-  classes : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] H.env.lcs
+  classes : SeatClasses (Context.of g) c π cutBound q i (seated g c q)[i] H.env.lcs
   table : H.t = (tableList π hs)[q].1.1
   trace : H.P = T q
   vars : H.nv = (tableList π hs)[q].1.2
@@ -134,21 +135,22 @@ theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
     {blk : ℕ} (hblk : blk < (seated g c q)[i].height.blocks) :
     ∃ H : Held, H.Seat g π c cutBound hs pub T q i ∧ H.blk = blk := by
   obtain ⟨-, htypes, -, -, taken, -, hhead, -, -⟩ := check_ok hcheck
-  obtain ⟨hq0, runs, hrun⟩ := seated_program hcheck hi
+  obtain ⟨hq0, before, out, hrun⟩ := seated_program hcheck hi
   have hlen : hs.chiplets.length = π.chiplets.length := hsat.1.1.2.1
   have hql : q < (tableList π hs).length := by
     simp only [tableList, List.length_zipIdx, List.length_zip, List.length_cons, hlen]
     simpa using hq0
   obtain ⟨h1, h2, htl⟩ := tableList_getElem π hs hql
-  have hrun' : program (Context.of g) c π.numPublicInputs q (tableList π hs)[q].1.1 cutBound =
-      .ok runs := by
+  have hrun' : program (Context.of g) c π.numPublicInputs q (tableList π hs)[q].1.1 before
+      cutBound = .ok out := by
     rw [htl]
     exact hrun
-  obtain ⟨hlay, hshp, -⟩ := program_seats hrun'
-  obtain ⟨_, _, _, hseats⟩ := program_tiles hrun'
-  obtain ⟨calls, hc⟩ := hseats i hi
-  obtain ⟨-, -, -, hrec, hfits, -, -, -, n, lcs, cl, opens, hnv, -, hadmits, hord, hlcs,
-    hpaths, hcl, hval, hcop, hinb, hgat, hpo, hbnd, -, hroots, hguarded⟩ := checkSeat_ok hc
+  obtain ⟨hlay, hshp⟩ := program_seats hrun'
+  obtain ⟨_, _, _, rsq, hrl, -, -, -, hseats⟩ := program_tiles hrun'
+  obtain ⟨seen, -, hc⟩ := hseats i hi (by rw [hrl]; exact hi)
+  obtain ⟨links, hlinks, -, -, -, hrec, hfits, -, -, -, n, lcs, cl, opens, hnv, -, hadmits, hord,
+    hlcs, hpaths, hcl, hval, hcop, hinb, hgat, hpo, hbnd, -, hroots, hguarded, -, -⟩ :=
+    checkSeat_ok hc
   have hloopsLen := records_loops hrec
   obtain ⟨hhold, hadm, hmax⟩ := table_holds hsat hql
   obtain ⟨faces, entries, hpass, -, hgroups, hdem, hfh⟩ := roots_hold hroots hhold.2.1
@@ -167,9 +169,9 @@ theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
     (seated g c q)[i].offsets, (seated g c q)[i].height, n, cutBound, T q, (tableList π hs)[q].1.2,
     if q = 0 then pub else [], faces, entries,
     (seatEnd (Context.of g) c q (tableList π hs)[q].1.1 i).columns -
-      (seated g c q)[i].offsets.columns, blk⟩,
-    ⟨hi, hql, rfl, ⟨_, n, by rw [htl]; exact List.getElem?_eq_getElem h1, hnv, hlcs,
-      hloopsLen⟩,
+      (seated g c q)[i].offsets.columns, links, blk⟩,
+    ⟨hi, hql, rfl, ⟨_, n, links, by rw [htl]; exact List.getElem?_eq_getElem h1, hnv, hlinks,
+      hlcs, hloopsLen⟩,
       rfl, rfl, rfl, rfl, rfl, hrec, paths_frames rfl hlcs hloopsLen hpaths,
       ⟨_, opens, hpo, hbnd⟩, ?_⟩, rfl⟩
   exact {
@@ -181,7 +183,8 @@ theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
     inside := hblk
     pass := hpass
     facesOk := hfh
-    pinsOk := ⟨fun _ hf => List.mem_of_mem_drop (List.mem_of_mem_take hf),
+    pinsOk := ⟨fun _ hf =>
+      List.mem_of_mem_drop (List.mem_of_mem_take (List.mem_of_mem_filter hf)),
       (admits_iff.mp hadmits).1.2⟩
     copiesOk := hcop
     valuesOk := hval
@@ -190,7 +193,8 @@ theorem Held.seat_exists {g : Graph} {π : Program} {c : Certificate}
     classesOk := hlcs
     guardedOk := guarded_frames rfl hlcs hloopsLen hguarded
     blockOk := hinb
-    gatedOk := gated_frames (by exact ⟨fun _ hf => List.mem_of_mem_drop (List.mem_of_mem_take hf),
+    gatedOk := gated_frames (by exact ⟨fun _ hf =>
+        List.mem_of_mem_drop (List.mem_of_mem_take (List.mem_of_mem_filter hf)),
         (admits_iff.mp hadmits).1.2⟩) rfl htabg hlcs hloopsLen hrec
       (fun _ _ hL => (ordered_loop_range hord hL).1) hgat
     claimsOk := hfits

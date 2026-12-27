@@ -21,12 +21,18 @@ there (`arg_keyed`). A key takes a node by its face's whole columns or its one b
 (`argSlots_length`, `ownSlots_length`). Read the other way, a value that a node's own slots read
 whole on a row is the one its faces hold there (`own_keyed_hold`).
 
-A table function that answers by `args` answers its callers on two buses. On `args`, its inputs'
-own slots appear in slot order on the row where they are keyed (`keyedRow`, `answer_args_eq`). On
-`ret`, its results' slots appear on the row where they are all ready (`readyRow`,
-`answer_ret_eq`). `Env.seeds` reads both rows at the table's top (`seeds_answer`). The trace of
-such a table's seat then holds the tape G runs it on (`tapeHeld_args`), since each input's slot
-holds the value its key slots read on the row where the inputs are keyed.
+A table function that answers by `args` answers its callers on two buses. On `args`,
+the own slots of the inputs it keys, those its callers do not pass by tape (`mem_keyed`),
+appear in slot order on the row where they are keyed (`keyedRow`, `answer_args_eq`).
+On `ret`, its results' slots appear on the row where they are all ready (`readyRow`,
+`answer_ret_eq`). `Env.seeds` reads both rows at the table's top (`seeds_answer`).
+
+The trace of such a table's seat holds the tape G runs it on wherever each input takes
+a value its readers hold (`Held.InputWant`, `tapeHeld_args`). The readers are the input's
+own cells where C commits it (`Held.inputWant_live`), and otherwise the stream row that
+reads it as an element (`Held.inputWant_element`). An input the table keys takes the value
+its key slots read on the row where the inputs are keyed (`Held.keyed_want`). An input
+passed by tape has no key, and the step of the call gives its value from the caller's tape.
 -/
 
 @[expose] public section
@@ -339,18 +345,35 @@ def readyRow (env : Env) : ℕ :=
     | .node m => (env.ready none (m - env.base.nodes)).getD 0
     | .const _ => 0).foldl max 0
 
-/-- The row a table function's inputs are keyed on by its `args` answer: the last of their
-rows. -/
+/-- Row a table function keys its inputs on in its
+`args` answer, the last row any of them sits on. -/
 def keyedRow (env : Env) : ℕ :=
-  ((inputsBySlot env.table env.base.nodes).map fun m => env.row (m - env.base.nodes)).foldl max 0
+  (env.keyed.map fun m => env.row (m - env.base.nodes)).foldl max 0
 
-/-- `Env.seeds` accepted for a table function: each of its results is read at table top on the
-row they are all ready on, and, where it answers by `args`, each of its inputs on the row they
-are keyed on. -/
+/-- Inputs that a table function keys in its `args` answer are those no caller passes by tape. -/
+theorem mem_keyed {env : Env} {m : ℕ} :
+    m ∈ env.keyed ↔ ∃ j, (inputsBySlot env.table env.base.nodes)[j]? = some m ∧
+      env.cx.passes env.index j = false := by
+  unfold Env.keyed
+  rw [List.mem_map]
+  constructor
+  · rintro ⟨⟨m', j⟩, hx, rfl⟩
+    obtain ⟨hz, hpass⟩ := List.mem_filter.mp hx
+    have hpass' : (!env.cx.passes env.index j) = true := hpass
+    exact ⟨j, List.mem_zipIdx_iff_getElem?.mp hz, by simpa using hpass'⟩
+  · rintro ⟨j, hj, hpass⟩
+    refine ⟨(m, j), List.mem_filter.mpr ⟨List.mem_zipIdx_iff_getElem?.mpr hj, ?_⟩, rfl⟩
+    show (!env.cx.passes env.index j) = true
+    rw [hpass]
+    rfl
+
+/-- `Env.seeds` accepted for a table function. Each of its results
+is read at table top on the row they are all ready on, and, where it
+answers by `args`, each input it keys on the row they are keyed on. -/
 theorem seeds_answer {env : Env} {seeds : List Read} (h : env.seeds = .ok seeds)
     (h0 : env.index ≠ 0) :
     (∀ a ∈ env.table.results, (⟨none, 0, readyRow env, a⟩ : Read) ∈ seeds) ∧
-    (env.table.protocol = .args → ∀ m ∈ inputsBySlot env.table env.base.nodes,
+    (env.table.protocol = .args → ∀ m ∈ env.keyed,
       (⟨none, 0, keyedRow env, .node m⟩ : Read) ∈ seeds) := by
   unfold Env.seeds at h
   simp only at h
@@ -375,14 +398,14 @@ theorem seeds_answer {env : Env} {seeds : List Read} (h : env.seeds = .ok seeds)
   · rename_i hpos
     exact absurd (by omega) hpos
 
-/-- An answer on a table function's `args` bus, its table answering by `args`: its inputs' own
-slots, in slot order, on the row they are keyed on in every block. -/
+/-- Answer on a table function's `args` bus, its table answering by `args`. It holds the own
+slots of the inputs it keys, in slot order, on the row they are keyed on in every block. -/
 theorem answer_args_eq {env : Env} {b : Certificate.Body} {o : Certificate.Offsets}
     {h : Certificate.Height} {opens : List ℕ} {ans : List Wanted}
     (hr : answers env b o h opens = .ok ans) (h0 : env.index ≠ 0)
     (hp : env.table.protocol = .args) {w : Wanted} (hw : w ∈ ans)
     (hb : w.bus = String.ofList env.table.name ++ "::args") :
-    ∃ takenSl, (inputsBySlot env.table env.base.nodes).mapM (ownSlots env b o) = .ok takenSl ∧
+    ∃ takenSl, env.keyed.mapM (ownSlots env b o) = .ok takenSl ∧
       w.slots = takenSl.flatten ∧ w.rows = everyBlock h [keyedRow env] := by
   obtain ⟨takenSl, givenSl, htaken, -, -, hans⟩ := answers_args hr h0 hp
   subst hans
@@ -479,139 +502,239 @@ theorem pairOpened_args {env : Env} (hp : env.table.protocol = .args) {opens : L
     Except.ok.injEq] at h
   exact h.symm
 
-/-- The tape a table function that answers by `args` runs on, held by its seat's trace: each
-input's slot holds the value its key slots read whole on the row the inputs are keyed on, of the
-input's type and fitting it. -/
+/-- Stream `s` reads node `m` off its arguments in its iteration `j`. -/
+def streamReads (env : Env) (s j m : ℕ) : Prop :=
+  (env.table.nodes[s]?).map (·.op) = some .stream ∧
+    env.table.tapes.find? (·.1 == env.base.nodes + s) = none ∧
+    (env.table.nodes[s]?).bind (·.args[j]?) = some (.node m)
+
+/-- Value that input `k` of a held seat may take on the tape. It has the input's type and
+fits it. Where C commits the input, the input's faces hold the value on its row. Where
+C commits it nowhere, the faces of the stream element that reads it hold the value. -/
+def Held.InputWant (H : Held) (k : ℕ) (v : Graph.Value) : Prop :=
+  v.scalar = ((H.env.table.nodes[k]?).map (·.ty)).getD (.int 0) ∧ Fits v ∧
+    (faceOf H.env k ≠ none → H.row k 0 < 2 ^ H.nv →
+      Hold (H.view (H.row k 0)) (H.faces.getD k default) v) ∧
+    (faceOf H.env k = none → ∀ s j, streamReads H.env s j (H.env.base.nodes + k) →
+      H.row s j < 2 ^ H.nv → Hold (H.view (H.row s j)) (H.faces.getD s default) v)
+
+/-- Faces of an input or a stream that C commits nowhere are empty, and they hold every value. -/
+theorem Held.faces_free {H : Held} (hf : H.Facts) {k : ℕ} (hk : k < H.env.table.nodes.length)
+    (hop : (∃ s, H.env.table.nodes[k].op = .input s) ∨ H.env.table.nodes[k].op = .stream)
+    (hfo : faceOf H.env k = none) (R : ℕ) (v : Graph.Value) :
+    Hold (H.view R) (H.faces.getD k default) v := by
+  rw [faces_kept hf.pass hk (by rcases hop with h | h; exact .inl h; exact .inr (.inr (.inl h)))]
+  have hown : ownFaces H.env H.o (H.env.base.nodes + k) H.env.table.nodes[k].ty = none := by
+    unfold ownFaces
+    rw [faceOf_eq] at hfo
+    rw [hfo]
+    rfl
+  rw [hown]
+  exact hold_empty _ _
+
+/-- Stream live in frame `q` of its scope runs in the iteration whose index is `q`. -/
+theorem Held.stream_index {H : Held} (hf : H.Facts) {s q : ℕ} {it : Iteration}
+    (hs : s < H.env.table.nodes.length) (hop : H.env.table.nodes[s].op = .stream)
+    (hit : H.env.frames.at ((H.env.scopes[s]?).getD none) q = some it)
+    (hlive : H.cl.Live H.env s q) : it.index = q := by
+  obtain ⟨_, -, -, -, hreadsOf⟩ := Held.closed hf
+  obtain ⟨rs, hrs, -⟩ := hreadsOf s q hlive
+  obtain ⟨l, hhead, -⟩ := stepReads_stream hs hop hit hrs
+  cases hsc : (H.env.scopes[s]?).getD none with
+  | none =>
+    rw [hsc] at hit
+    cases q with
+    | zero =>
+      simp only [Frames.at, Option.some.injEq] at hit
+      subst hit
+      simp [Iteration.top] at hhead
+    | succ q => simp [Frames.at] at hit
+  | some e =>
+    rw [hsc] at hit
+    exact at_index (iterations_eq hf.context hf.classesOk hf.loopsLen) hf.loopsLen hit
+
+/-- Input at table top whose tape value its readers hold (`Held.InputWant`), live in
+a frame, is live in the table's one frame, and its faces hold the value on its row there. -/
+theorem Held.inputWant_live {H : Held} (hf : H.Facts) {k slot : ℕ}
+    (hk : k < H.env.table.nodes.length) (hop : H.env.table.nodes[k].op = .input slot)
+    (hsc : (H.env.scopes[k]?).getD none = none) {v : Graph.Value} (hw : H.InputWant k v)
+    {q : ℕ} (hlive : H.cl.Live H.env k q) :
+    Hold (H.view (H.row k q)) (H.faces.getD k default) v := by
+  obtain ⟨_, -, hruns, -, -⟩ := Held.closed hf
+  have hq : q = 0 := by
+    have hr := hruns k q hlive
+    unfold Env.runs at hr
+    rw [hsc] at hr
+    cases hat0 : H.env.frames.at none q with
+    | none =>
+      rw [hat0] at hr
+      cases hr
+    | some it => exact (at_top hat0).1
+  subst hq
+  cases hfo : faceOf H.env k with
+  | some pf => exact hw.2.2.1 (by rw [hfo]; simp) (Held.row_lt hf hlive)
+  | none => exact Held.faces_free hf hk (.inl ⟨slot, hop⟩) hfo _ _
+
+/-- Stream row live in a frame, whose element there is an input C commits nowhere with
+a tape value its readers hold (`Held.InputWant`), holds that value in the stream's faces. -/
+theorem Held.inputWant_element {H : Held} (hf : H.Facts) {s q a : ℕ} {it : Iteration}
+    (hsop : (H.env.table.nodes[s]?).map (·.op) = some .stream)
+    (hst : H.env.table.tapes.find? (·.1 == H.env.base.nodes + s) = none)
+    (hit : H.env.frames.at ((H.env.scopes[s]?).getD none) q = some it)
+    (hlive : H.cl.Live H.env s q)
+    (harg : (H.env.table.nodes[s]?).bind (·.args[it.index]?) = some (.node a))
+    (hnoface : H.env.body.faces.find? (·.index == a) = none) {v : Graph.Value}
+    (hw : H.InputWant (a - H.env.base.nodes) v) :
+    Hold (H.view (H.row s q)) (H.faces.getD s default) v := by
+  have hs : s < H.env.table.nodes.length := by
+    cases hn : H.env.table.nodes[s]? with
+    | none =>
+      rw [hn] at hsop
+      cases hsop
+    | some _ => exact (List.getElem?_eq_some_iff.mp hn).1
+  have hop : H.env.table.nodes[s].op = .stream := by
+    simpa [List.getElem?_eq_getElem hs] using hsop
+  have hidx := Held.stream_index hf hs hop hit hlive
+  have hamem : Graph.Arg.node a ∈ H.env.table.nodes[s].args := by
+    rw [List.getElem?_eq_getElem hs, Option.bind_some] at harg
+    exact List.mem_of_getElem? harg
+  have hab := (ordered_args hf.orderedOk hs a hamem).1
+  have hfo : faceOf H.env (a - H.env.base.nodes) = none := by
+    rw [faceOf_eq, Nat.add_sub_cancel' hab]
+    exact hnoface
+  have hra : streamReads H.env s q (H.env.base.nodes + (a - H.env.base.nodes)) := by
+    rw [Nat.add_sub_cancel' hab, ← hidx]
+    exact ⟨hsop, hst, harg⟩
+  exact hw.2.2.2 hfo s q hra (Held.row_lt hf hlive)
+
+/-- Input that a table function keys in its `args` answer, whose own slots read a value of its type
+whole on the row the inputs are keyed on, has that value held by its readers (`Held.InputWant`). -/
+theorem Held.keyed_want {H : Held} (hf : H.Facts) (h0 : H.env.index ≠ 0)
+    (hp : H.env.table.protocol = .args) {k : ℕ} (hk : k < H.env.table.nodes.length) {slot : ℕ}
+    (hop : H.env.table.nodes[k].op = .input slot) (hmem : H.env.base.nodes + k ∈ H.env.keyed)
+    {sl : List Slot} (hsl : ownSlots H.env H.env.body H.o (H.env.base.nodes + k) = .ok sl)
+    {v : Graph.Value} (hvs : v.scalar = H.env.table.nodes[k].ty) (hfit : Fits v)
+    (hw : wholeOf H.env.table.nodes[k].ty (sl.map (slotOn (H.t.virtualTrace H.P)
+      (H.blk * H.h.block + keyedRow H.env))) = face v) :
+    H.InputWant k v := by
+  obtain ⟨_, _, opens, -, hbd⟩ := hf.boundariesOk
+  have hscope := tape_top (boundaries_tape hbd)
+  obtain ⟨seeds, hseeds, hruns, hseed, -⟩ := Held.closed hf
+  have hinputs := (seeds_answer hseeds h0).2 hp
+  have hty : ((H.env.table.nodes[k]?).map (·.ty)).getD (.int 0) = H.env.table.nodes[k].ty := by
+    simp [List.getElem?_eq_getElem hk]
+  obtain ⟨pf, cs, hfo, hcs, hsl'⟩ := input_face hk hop hsl
+  refine ⟨by rw [hty]; exact hvs, hfit, fun _ hR => ?_,
+    fun hno => absurd (hfo.symm.trans hno) (by simp)⟩
+  have hsc : (H.env.scopes[k]?).getD none = none := by
+    obtain ⟨ℓ, hℓ, he⟩ := input_mem (first := H.env.base.nodes) hk hop
+    have := hscope (H.env.base.nodes + k) (by rw [← he]; exact List.getElem_mem hℓ)
+    rwa [Nat.add_sub_cancel_left] at this
+  obtain ⟨t, ht, hall⟩ := hseed _ (hinputs _ hmem)
+  obtain ⟨k'', p', rfl⟩ := target_some rfl ht
+  obtain ⟨mm, hmm, hkm, -, -, -, -⟩ := target_spec ht
+  simp only [Graph.Arg.node.injEq] at hmm
+  subst mm
+  rw [Nat.add_sub_cancel_left] at hkm
+  subst k''
+  obtain ⟨hlive', hrec⟩ := hall _ p' rfl
+  have hp0 : p' = 0 := by
+    have hr := hruns _ p' hlive'
+    unfold Env.runs at hr
+    rw [hsc] at hr
+    cases hat0 : H.env.frames.at none p' with
+    | none =>
+      rw [hat0] at hr
+      cases hr
+    | some it => exact (at_top hat0).1
+  subst p'
+  rw [faceOf_eq] at hfo
+  have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
+  have hpidx : pf.index = H.env.base.nodes + k := by simpa using List.find?_some hfo
+  have hfaces := faces_committed hf.pass hf.facesOk hk hpmem hpidx hfo
+  have hnodep : H.env.table.nodes[pf.index - H.env.base.nodes]? = some H.env.table.nodes[k] := by
+    rw [hpidx, Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk]
+  obtain ⟨u, hus, hfu, hhu⟩ := hf.placedSome pf hpmem _ hnodep _ hR
+  have hkeyed := copied_hold hf.trace hf.shapes hf.fit hf.rootsOk
+    (fun p hp => (hf.range p hp).1) (Held.copied hf hrec) hfo (hf.count pf hpmem) hf.inside hfu
+    (fun R hR => by
+      obtain ⟨val, hvs, hvf, hvh⟩ := hf.placedSome pf hpmem _ hnodep R hR
+      exact ⟨val, by rw [hvs, hus], hvf, by rw [hty]; exact hvh⟩)
+    (by rw [hty]; exact hhu)
+  rw [hty] at hkeyed
+  have hu := hold_keyed hkeyed hus hfu hcs
+  rw [hsl', List.map_map] at hw
+  have hcomp : (slotOn (H.t.virtualTrace H.P) (H.blk * H.h.block + keyedRow H.env) ∘
+      fun c => Slot.column (H.o.columns + c)) =
+      fun c => H.t.virtualTrace H.P (H.o.columns + c) (H.blk * H.h.block + keyedRow H.env) :=
+    rfl
+  rw [hcomp, hu] at hw
+  have huv := face_inj (hus.trans hvs.symm) hfu hfit hw
+  subst huv
+  rw [hfaces, Held.view_through]
+  exact hhu
+
+/-- Tape a table function that answers by `args` runs on, held by its seat's trace, where each
+input takes its argument as a value of its type that its readers hold (`Held.InputWant`). -/
 theorem tapeHeld_args {H : Held} (hf : H.Facts) (h0 : H.env.index ≠ 0)
     (hp : H.env.table.protocol = .args) {pl : Graph.Placed} (hpl : pl.table = H.env.table)
     (hpn : pl.node = H.env.base.nodes) {args : List Graph.Operand}
     {tape : List (Option Graph.Value)} (hbind : pl.bind args = some tape)
-    {takenSl : List (List Slot)}
-    (htaken : (inputsBySlot H.env.table H.env.base.nodes).mapM
-      (ownSlots H.env H.env.body H.o) = .ok takenSl)
-    (hargs : ∀ ℓ (h1 : ℓ < (inputsBySlot H.env.table H.env.base.nodes).length)
-      (h2 : ℓ < args.length) (h3 : ℓ < takenSl.length) k (hk : k < H.env.table.nodes.length),
+    (hwant : ∀ ℓ (h1 : ℓ < (inputsBySlot H.env.table H.env.base.nodes).length)
+      (h2 : ℓ < args.length) k (hk : k < H.env.table.nodes.length),
       (inputsBySlot H.env.table H.env.base.nodes)[ℓ] = H.env.base.nodes + k →
-      ∃ v, args[ℓ].typed H.env.table.nodes[k].ty = some v ∧ Fits v ∧
-        wholeOf H.env.table.nodes[k].ty (takenSl[ℓ].map (slotOn (H.t.virtualTrace H.P)
-          (H.blk * H.h.block + keyedRow H.env))) = face v) :
+      ∃ v, args[ℓ].typed H.env.table.nodes[k].ty = some v ∧ H.InputWant k v) :
     H.TapeHeld tape := by
-  obtain ⟨_, _, opens, hpo, hbd⟩ := hf.boundariesOk
+  obtain ⟨_, _, opens, -, hbd⟩ := hf.boundariesOk
   have hscope := tape_top (boundaries_tape hbd)
   have hnd := tape_slots (boundaries_tape hbd) H.env.base.nodes 0
   rw [← hpl, ← hpn] at hnd
   obtain ⟨hilen, hat, hany⟩ := bind_tape hbind hnd
   rw [hpl, hpn] at hilen hat hany
-  obtain ⟨htlen, htk⟩ := mapM_ok_getElem htaken
-  obtain ⟨seeds, hseeds, hruns, hseed, -⟩ := Held.closed hf
-  have hinputs := (seeds_answer hseeds h0).2 hp
-  refine ⟨fun k node q slot hnode hop hlive => ?_,
-    fun s q it a slot v _ _ _ _ harg hinput hnoface _ => ?_,
-    fun s node q it m tp _ _ htp => ?_, fun opens hpo' k a slot v hmem => ?_,
-    fun slot v hsv => ?_⟩
-  · obtain ⟨hk, rfl⟩ := List.getElem?_eq_some_iff.mp hnode
+  have hval : ∀ k slot (hk : k < H.env.table.nodes.length),
+      H.env.table.nodes[k].op = .input slot → ∃ v, (tape[slot]?).join = some v ∧
+        v.scalar = H.env.table.nodes[k].ty ∧ H.InputWant k v ∧
+        (H.env.scopes[k]?).getD none = none := by
+    intro k slot hk hop
     obtain ⟨ℓ, hℓ, he⟩ := input_mem (first := H.env.base.nodes) hk hop
     have hℓa : ℓ < args.length := by omega
-    have hℓt : ℓ < takenSl.length := by omega
     obtain ⟨k', slot', hk', he', hop', hts⟩ := hat ℓ hℓ hℓa
     have hkk : k' = k := by omega
     subst k
     rw [hop] at hop'
     cases hop'
-    obtain ⟨v, htyped, hfit, hwhole⟩ := hargs ℓ hℓ hℓa hℓt k' hk' he
-    refine ⟨v, by rw [hts, htyped]; rfl, typed_scalar htyped, hfit, ?_⟩
-    have hmem : H.env.base.nodes + k' ∈ inputsBySlot H.env.table H.env.base.nodes := by
-      rw [← he]
-      exact List.getElem_mem hℓ
+    obtain ⟨v, htyped, hw⟩ := hwant ℓ hℓ hℓa k' hk' he
     have hsc : (H.env.scopes[k']?).getD none = none := by
-      have := hscope _ hmem
+      have := hscope (H.env.base.nodes + k') (by rw [← he]; exact List.getElem_mem hℓ)
       rwa [Nat.add_sub_cancel_left] at this
-    have hq0 : q = 0 := by
-      have hr := hruns k' q hlive
-      unfold Env.runs at hr
-      rw [hsc] at hr
-      cases hat0 : H.env.frames.at none q with
-      | none => rw [hat0] at hr; cases hr
-      | some it => exact (at_top hat0).1
-    subst q
-    obtain ⟨t, ht, hall⟩ := hseed _ (hinputs _ hmem)
-    obtain ⟨k'', p', rfl⟩ := target_some rfl ht
-    obtain ⟨mm, hmm, hkm, -, -, -, -⟩ := target_spec ht
-    simp only [Graph.Arg.node.injEq] at hmm
-    subst mm
-    rw [Nat.add_sub_cancel_left] at hkm
-    subst k''
-    obtain ⟨hlive', hrec⟩ := hall _ p' rfl
-    have hp0 : p' = 0 := by
-      have hr := hruns _ p' hlive'
-      unfold Env.runs at hr
-      rw [hsc] at hr
-      cases hat0 : H.env.frames.at none p' with
-      | none => rw [hat0] at hr; cases hr
-      | some it => exact (at_top hat0).1
-    subst p'
-    have hown := htk ℓ hℓ hℓt
-    rw [he] at hown
-    obtain ⟨pf, cs, hfo, hcs, hsl⟩ := input_face hk' hop hown
-    rw [faceOf_eq] at hfo
-    have hpmem : pf ∈ H.env.body.faces := List.mem_of_find?_eq_some hfo
-    have hpidx : pf.index = H.env.base.nodes + k' := by simpa using List.find?_some hfo
-    have hfaces := faces_committed hf.pass hf.facesOk hk' hpmem hpidx hfo
-    have hty : ((H.env.table.nodes[k']?).map (·.ty)).getD (.int 0) = H.env.table.nodes[k'].ty := by
-      simp [List.getElem?_eq_getElem hk']
-    have hnodep : H.env.table.nodes[pf.index - H.env.base.nodes]? = some H.env.table.nodes[k'] := by
-      rw [hpidx, Nat.add_sub_cancel_left, List.getElem?_eq_getElem hk']
-    obtain ⟨u, hus, hfu, hhu⟩ := hf.placedSome pf hpmem _ hnodep _ (Held.row_lt hf hlive)
-    have hkeyed := copied_hold hf.trace hf.shapes hf.fit hf.rootsOk
-      (fun p hp => (hf.range p hp).1) (Held.copied hf hrec) hfo (hf.count pf hpmem) hf.inside hfu
-      (fun R hR => by
-        obtain ⟨val, hvs, hvf, hvh⟩ := hf.placedSome pf hpmem _ hnodep R hR
-        exact ⟨val, by rw [hvs, hus], hvf, by rw [hty]; exact hvh⟩)
-      (by rw [hty]; exact hhu)
-    rw [hty] at hkeyed
-    have hu := hold_keyed hkeyed hus hfu hcs
-    rw [hsl, List.map_map] at hwhole
-    have hcomp : (slotOn (H.t.virtualTrace H.P) (H.blk * H.h.block + keyedRow H.env) ∘
-        fun c => Slot.column (H.o.columns + c)) =
-        fun c => H.t.virtualTrace H.P (H.o.columns + c) (H.blk * H.h.block + keyedRow H.env) :=
-      rfl
-    rw [hcomp, hu] at hwhole
-    have huv := face_inj (hus.trans (typed_scalar htyped).symm) hfu hfit hwhole
-    subst huv
-    rw [hfaces, Held.view_through]
-    exact hhu
-  · obtain ⟨hs, hsa⟩ : ∃ hs : s < H.env.table.nodes.length,
-        Graph.Arg.node a ∈ H.env.table.nodes[s].args := by
-      cases hns : H.env.table.nodes[s]? with
-      | none => rw [hns] at harg; cases harg
-      | some ns =>
-        obtain ⟨hs, rfl⟩ := List.getElem?_eq_some_iff.mp hns
-        rw [hns] at harg
-        simp only [Option.bind_some] at harg
-        exact ⟨hs, List.mem_of_getElem? harg⟩
-    obtain ⟨hba, -⟩ := ordered_args hf.orderedOk hs a hsa
-    cases hna : H.env.table.nodes[a - H.env.base.nodes]? with
-    | none => rw [hna] at hinput; cases hinput
+    exact ⟨v, by rw [hts, htyped]; rfl, typed_scalar htyped, hw, hsc⟩
+  refine ⟨fun k node q slot hnode hop hlive => ?_,
+    fun s q it a slot v hsop hst hit hlive harg hinput hnoface hv => ?_,
+    fun s node q it m tp _ _ htp => ?_, fun opens hpo' k a slot v hmem => ?_,
+    fun slot v hsv => ?_⟩
+  · obtain ⟨hk, rfl⟩ := List.getElem?_eq_some_iff.mp hnode
+    obtain ⟨v, hv, hvs, hw, hsc⟩ := hval k slot hk hop
+    exact ⟨v, hv, hvs, hw.2.1, Held.inputWant_live hf hk hop hsc hw hlive⟩
+  · cases hna : H.env.table.nodes[a - H.env.base.nodes]? with
+    | none =>
+      rw [hna] at hinput
+      cases hinput
     | some na =>
       obtain ⟨hka, rfl⟩ := List.getElem?_eq_some_iff.mp hna
       rw [hna] at hinput
       simp only [Option.map_some, Option.some.injEq] at hinput
-      obtain ⟨ℓ, hℓ, he⟩ := input_mem (first := H.env.base.nodes) hka hinput
-      have hown := htk ℓ hℓ (by omega)
-      rw [he] at hown
-      obtain ⟨pf, cs, hfo, -⟩ := input_face hka hinput hown
-      rw [faceOf_eq] at hfo
-      rw [Nat.add_sub_cancel' hba] at hfo
-      rw [hfo] at hnoface
-      cases hnoface
+      obtain ⟨v', hv', -, hw, -⟩ := hval _ slot hka hinput
+      rw [hv, Option.some.injEq] at hv'
+      subst hv'
+      exact Held.inputWant_element hf hsop hst hit hlive harg hnoface hw
   · rw [types_tapes (hf.context ▸ hf.typesOk) (by rw [← hf.context]; exact hf.tableAt) h0] at htp
     cases htp
   · rw [pairOpened_args hp hpo'] at hmem
     cases hmem
   · obtain ⟨ℓ, h1, h2, k, hk, he, -, htyped⟩ := hany slot v hsv
-    obtain ⟨v', htyped', hfit', -⟩ := hargs ℓ h1 h2 (by omega) k hk he
+    obtain ⟨v', htyped', hw⟩ := hwant ℓ h1 h2 k hk he
     rw [htyped] at htyped'
     cases htyped'
-    exact hfit'
+    exact hw.2.1
 
 end Heka.Sound

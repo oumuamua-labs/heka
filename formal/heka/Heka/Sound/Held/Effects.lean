@@ -698,7 +698,7 @@ theorem effectStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
           have hasserted' : asserted H.env (H.env.base.nodes + k) = true := by
             rw [hbk]
             exact hasserted
-          obtain ⟨px, py, htrue⟩ := hgood.2.2.2.2.1 x y wx wy hasserted' hxy' hwx hwy
+          obtain ⟨px, py, htrue⟩ := hgood.2.2.2.2.2.1 x y wx wy hasserted' hxy' hwx hwy
           obtain ⟨ea, pa⟩ := add_eval (H.view (H.blk * H.h.block + (H.env.frameRow sc q + rd)))
             px py
           have hz := gated_vanish hgate pa hws hon

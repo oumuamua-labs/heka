@@ -1021,6 +1021,7 @@ theorem passStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   rw [hkk]
   refine ⟨hfitv, ?_, fun c _ h => by simp [List.getElem?_eq_getElem hk, hop] at h,
     fun slot h => by simp [List.getElem?_eq_getElem hk, hop] at h,
+    fun _ _ _ h => by simp [List.getElem?_eq_getElem hk, hop] at h,
     fun _ _ _ _ hna => absurd (asserted_prim (List.getElem?_eq_getElem hk) hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [List.getElem?_eq_getElem hk, hop] at h⟩
   obtain ⟨-, hgroups, hdem⟩ := rooted hf
@@ -1303,6 +1304,7 @@ theorem startStep (hf : H.Facts) {g : Graph} {pl : Graph.Placed}
   rw [hkk]
   refine ⟨hfitv, ?_, fun c _ h => by simp [List.getElem?_eq_getElem hk, hop] at h,
     fun slot h => by simp [List.getElem?_eq_getElem hk, hop] at h,
+    fun _ _ _ h => by simp [List.getElem?_eq_getElem hk, hop] at h,
     fun _ _ _ _ hna => absurd (asserted_prim (List.getElem?_eq_getElem hk) hna) (by simp [hop]),
     fun _ _ _ _ h => by simp [List.getElem?_eq_getElem hk, hop] at h⟩
   obtain ⟨next, declared, opens, hpo, hbd⟩ := hf.boundariesOk
