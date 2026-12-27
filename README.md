@@ -47,6 +47,7 @@ with zero knowledge, the proof shows the verifier the digest alone.
 ```clojure
 (ns app.preimage)
 
+;; BLAKE3's constants are static data. The compiler computes with them at no cost in the circuit.
 (def IV [0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a
          0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19])
 
@@ -54,6 +55,7 @@ with zero knowledge, the proof shows the verifier the digest alone.
 (def LANES [[0 4 8 12] [1 5 9 13] [2 6 10 14] [3 7 11 15]
             [0 5 10 15] [1 6 11 12] [2 7 8 13] [3 4 9 14]])
 
+;; `+%` adds modulo 2^32 and commits its carries. `xor` and `rotr` commit nothing.
 (defn- g [v [a b c d] ^u32 x ^u32 y]
   (let [va (+% (v a) (v b) x)
         vd (rotr (xor (v d) va) 16)
@@ -65,10 +67,13 @@ with zero knowledge, the proof shows the verifier the digest alone.
         vb (rotr (xor vb vc) 7)]
     (assoc v a va, b vb, c vc, d vd)))
 
+;; `reduce` over a static range runs in the compiler, which leaves eight copies of `g`.
 (defn- round [v m]
   (reduce (fn [v i] (g v (LANES i) (m (* 2 i)) (m (inc (* 2 i))))) v (range 8)))
 
+;; One call fills eight rows of the table. Seven hold a round each and the eighth holds the result.
 (defn ^:table compress [^[u32 8] h, ^[u32 16] m, ^u64 t, ^u32 len, ^u32 flags]
+  ;; `r` counts the rows and is the same in every proof. Each row commits `v` and `m`.
   (loop [r 0
          ^[u32 16] v (vec (concat h (take 4 IV) [(slice t 0 32) (slice t 32 64) len flags]))
          m m]
@@ -77,9 +82,11 @@ with zero knowledge, the proof shows the verifier the digest alone.
       (vec (concat (map xor (take 8 v) (drop 8 v))
                    (map xor (drop 8 v) h))))))
 
+;; A plain function inlines into its caller and costs what its body costs there.
 (defn blake3 [^[u8 32] message]
   (vec (take 8 (compress IV (vec (concat (words message) (repeat 8 0))) 0 32 11))))
 
+;; The circuit takes one row of the main table and calls `compress` over the wiring between tables.
 (defcircuit preimage [^:secret ^[u8 32] secret ^:public ^[u8 32] digest]
   (assert= (blake3 secret) (words digest)))
 
@@ -104,7 +111,7 @@ secret fails the `assert=`, and the digest is BLAKE3's own, as
 
 ### Run it yourself
 
-The example runs on an ARM64 machine, macOS on Apple Silicon or Linux, with Rust 1.88 or newer and
+The example runs on an ARM64 machine, macOS on Apple Silicon or Linux, with Rust 1.89 or newer and
 network access for the first build. Install hkc from a checkout of this repository, and make a
 package for the program beside it:
 
@@ -114,9 +121,10 @@ cargo install --locked --path heka/hkc
 cargo new --lib preimage
 ```
 
-Save the program above as `preimage/hk/app/preimage.hk`, and replace `preimage/src/lib.rs` with the
-one line `pub mod heka;`, the module hkc writes the circuit into. The package's manifest lists the
-crates the circuit builds against and an instance, the circuit with the inputs it is checked on:
+Save the program above as `preimage/hk/app/preimage.hk`, and replace `preimage/src/lib.rs`
+with the one line `pub mod heka;`, the module hkc writes the circuit into. The package's
+manifest lists the crates the circuit builds against, takes Hekate's from the commit hkc
+is built against, and gives an instance, the circuit with the inputs it is checked on:
 
 ```toml
 [package]
@@ -128,7 +136,7 @@ edition = "2024"
 heka-rt = { version = "=0.2.0", path = "../heka/heka-rt" }
 heka-std = { version = "=0.2.0", path = "../heka/heka-std" }
 hekate-core = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
-hekate-math = { version = "=0.13.0", default-features = false }
+hekate-math = { version = "=0.13.1", default-features = false }
 hekate-program = { version = "=0.40.0", default-features = false, features = ["blake3"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
 
@@ -139,6 +147,18 @@ hekate-scribble = { version = "=0.40.0", default-features = false }
 hekate-sdk = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
 hekate-testkit = { version = "=0.40.0", default-features = false, features = ["blake3", "public"] }
 hekate-verifier = { version = "=0.40.0", default-features = false, features = ["std"] }
+
+# hkc is built against Hekate at this commit, past 0.40.0 on crates.io.
+[patch.crates-io]
+hekate-crypto = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-core = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-program = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-keccak = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-sdk = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-scribble = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-verifier = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-prover-sys = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-testkit = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
 
 [[package.metadata.heka.instance]]
 name = "preimage"
