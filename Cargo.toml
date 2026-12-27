@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/oumuamua-labs/heka"
 authors = [
@@ -20,7 +20,7 @@ authors = [
 [workspace.dependencies]
 heka-rt = { version = "=0.2.0", path = "heka-rt" }
 heka-std = { version = "=0.2.0", path = "heka-std" }
-hekate-math = { version = "=0.13.0", default-features = false }
+hekate-math = { version = "=0.13.1", default-features = false }
 hekate-crypto = { version = "=0.40.0", default-features = false }
 hekate-core = { version = "=0.40.0", default-features = false }
 hekate-program = { version = "=0.40.0", default-features = false }
@@ -47,6 +47,19 @@ serde_json = "1.0"
 sha2 = { version = "0.11", default-features = false }
 tempfile = "3.27"
 toml = "1.2"
+
+# hekate 0.40.0 on crates.io lacks the atom constructors hkc builds through.
+[patch.crates-io]
+hekate-crypto = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-core = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-program = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-gadgets = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-keccak = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-sdk = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-scribble = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-verifier = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-prover-sys = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-testkit = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
 
 [profile.quick]
 inherits = "release"

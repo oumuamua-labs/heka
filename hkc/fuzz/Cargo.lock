@@ -184,8 +184,7 @@ dependencies = [
 [[package]]
 name = "hekate-core"
 version = "0.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82d83e5ee68f3bc70714823164a2da0ae8f4248fd1c6e37eb70c99e7c607060b"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
 dependencies = [
  "hekate-crypto",
  "hekate-math",
@@ -197,8 +196,7 @@ dependencies = [
 [[package]]
 name = "hekate-crypto"
 version = "0.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e220afb3a3fa7fdefad56df7e15b21f534bd5745aed4479ae91037501d716ed"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
 dependencies = [
  "blake3",
  "hekate-math",
@@ -208,8 +206,7 @@ dependencies = [
 [[package]]
 name = "hekate-gadgets"
 version = "0.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b65d9ae3862ba71492a518d390c4b5de234fcb6f4ee54c726b8073e41eb9824"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
 dependencies = [
  "hekate-core",
  "hekate-math",
@@ -222,8 +219,7 @@ dependencies = [
 [[package]]
 name = "hekate-keccak"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87a6a67bc48ee016763c69ee3e7b2b64dd06d5d45cb358117c932d76977cbc37"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
 dependencies = [
  "hekate-core",
  "hekate-math",
@@ -234,9 +230,9 @@ dependencies = [
 
 [[package]]
 name = "hekate-math"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d7364594b9aa3cc5fc67429c71bea7ea20828ca7164b1c5bf72170fcb4aa38"
+checksum = "02d15b2bc9957d7e5412ca544f2997bbf3e4ca71034d423531e7fc1736a570d0"
 dependencies = [
  "serde",
  "zeroize",
@@ -245,8 +241,7 @@ dependencies = [
 [[package]]
 name = "hekate-program"
 version = "0.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "922f878adda3387cf4ee144c4026806881b20b8fca0869d743324aaf1fa81642"
+source = "git+https://github.com/oumuamua-labs/hekate?rev=9f5ae40eba9ed1ac70672c2206b81e57b8513df5#9f5ae40eba9ed1ac70672c2206b81e57b8513df5"
 dependencies = [
  "hashbrown",
  "hekate-core",

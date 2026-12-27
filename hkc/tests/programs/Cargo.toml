@@ -9,7 +9,7 @@ publish = false
 heka-rt = { version = "=0.2.0", path = "../../../heka-rt" }
 heka-std = { version = "=0.2.0", path = "../../../heka-std" }
 hekate-core = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
-hekate-math = { version = "=0.13.0", default-features = false }
+hekate-math = { version = "=0.13.1", default-features = false }
 hekate-program = { version = "=0.40.0", default-features = false, features = ["blake3"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
 
@@ -20,6 +20,18 @@ hekate-scribble = { version = "=0.40.0", default-features = false }
 hekate-sdk = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
 hekate-testkit = { version = "=0.40.0", default-features = false, features = ["blake3", "public"] }
 hekate-verifier = { version = "=0.40.0", default-features = false, features = ["std"] }
+
+# hkc links hekate at this commit, past 0.40.0 on crates.io, and its programs link the same.
+[patch.crates-io]
+hekate-crypto = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-core = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-program = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-keccak = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-sdk = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-scribble = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-verifier = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-prover-sys = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-testkit = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
 
 [package.metadata.heka]
 root = "."

@@ -5,7 +5,7 @@ Cargo package that holds your program. At the end, the package is ready for its 
 
 ## Requirements
 
-- Rust 1.88 or newer, stable, with edition 2024.
+- Rust 1.89 or newer, stable, with edition 2024.
 - An ARM64 machine to prove on. Hekate's prover ships as a signed binary for macOS on Apple Silicon,
   Linux on ARM64 with glibc, iOS and Android.
 - Xcode Command Line Tools on macOS, whose `install_name_tool` the prover's build runs.
@@ -40,7 +40,7 @@ once its SHA-256 matches the pin. The download comes from
 `HEKA_CHECK` names a checker built from the same checkout instead, for a machine without network,
 and it too must hash to the pin: hkc hashes the file and keeps its bytes in `~/.cache/hkc`, where
 it runs them. Two clean builds of one checkout are equal byte for byte. Building it takes [elan]
-and Hekate's repository at its tag `v0.40.0`, cloned beside Heka's.
+and Hekate's repository at commit `9f5ae40eba9ed1ac70672c2206b81e57b8513df5`, cloned beside Heka's.
 
 ```sh
 cd heka/formal
@@ -94,7 +94,7 @@ edition = "2024"
 heka-rt = { version = "=0.2.0", path = "../heka/heka-rt" }
 heka-std = { version = "=0.2.0", path = "../heka/heka-std" }
 hekate-core = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
-hekate-math = { version = "=0.13.0", default-features = false }
+hekate-math = { version = "=0.13.1", default-features = false }
 hekate-program = { version = "=0.40.0", default-features = false, features = ["blake3"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
 
@@ -105,12 +105,25 @@ hekate-scribble = { version = "=0.40.0", default-features = false }
 hekate-sdk = { version = "=0.40.0", default-features = false, features = ["std", "blake3"] }
 hekate-testkit = { version = "=0.40.0", default-features = false, features = ["blake3", "public"] }
 hekate-verifier = { version = "=0.40.0", default-features = false, features = ["std"] }
+
+# hkc is built against Hekate at this commit, past 0.40.0 on crates.io.
+[patch.crates-io]
+hekate-crypto = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-core = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-program = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-keccak = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-sdk = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-scribble = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-verifier = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-prover-sys = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
+hekate-testkit = { git = "https://github.com/oumuamua-labs/hekate", rev = "9f5ae40eba9ed1ac70672c2206b81e57b8513df5" }
 ```
 
-The dev-dependencies serve the tests `hkc test` writes, and `public` gives them Hekate's
-variable-time prover, which suits test values; a program that proves real secrets uses `ct`. The
-payment's instance goes in the same manifest, as [Your first Heka program](payment.md#prove-it)
-shows.
+The dev-dependencies serve the tests `hkc test` writes, and `public` gives them
+Hekate's variable-time prover, which suits test values; a program that proves real
+secrets uses `ct`. The `[patch.crates-io]` table takes Hekate's crates from the commit
+hkc is built against, which is past 0.40.0 on crates.io. The payment's instance
+goes in the same manifest, as [Your first Heka program](payment.md#prove-it) shows.
 
 [hkc](hkc.md) lists the keys of an instance, the commands that work on a package and what a
 build writes.
