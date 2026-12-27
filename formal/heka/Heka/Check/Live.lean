@@ -45,17 +45,20 @@ work follows the program's nodes, reads and classes, whatever a loop's trip coun
 
 The sweep's result is checked in turn. Every node found live runs where it is found,
 and every read of an event or of a live node names a node found live. A select's
-arms and a gather's items all count as read, as the circuit reads them all.
+test and the arm it picks count as read where the test reads a fixed column of G,
+which the checker evaluates on each class (`Env.testBit`). Both arms of any other
+select and every item of a gather count as read, as the circuit reads them all.
 
 Each read is recorded with the box of passes it is made on and
 the row its constraint reads it on (`ClassLiveness.reads`):
 
 - a node's operands, on its own row, and a builtin that can refuse, on its own row;
-- an effect's operand, on the row it is ready on; a call's, on the call's row;
+- an effect's operand, on the row it is ready on; a call's, on the call's row, and one
+  the call passes by tape (`Context.passes`) on its own row, as no cell of the table reads it;
 - a state's start, on its run's opening row; a path's value, on the last row of the iteration it
   leaves;
-- a chiplet's results, on the row they are all ready on; a table function's inputs, on the row
-  its `args` answer reads them.
+- a chiplet's results, on the row they are all ready on; a table function's inputs
+  that its callers key (`Env.keyed`), on the row its `args` answer reads them.
 
 Where such a row is not the value's own, `copiesClasses` must find the value there, a committed
 one carried by its copies and a fixed column of G held in the columns Π fixes for it.
@@ -358,6 +361,12 @@ def Env.ready (env : Env) (owner : Option ℕ) (k : ℕ) : Option ℕ :=
     | some l =>
       reach env.table env.base env.body (owner.map (· + env.base.loops)) env.table.loops.length l
 
+/-- Inputs of the table that its callers key on its `args` bus, in slot
+order, which are all its inputs but those passed by tape (`Context.passes`). -/
+def Env.keyed (env : Env) : List ℕ :=
+  ((inputsBySlot env.table env.base.nodes).zipIdx.filter fun (_, j) =>
+    !env.cx.passes env.index j).map (·.1)
+
 /-- Boxes of the pass classes of scope `owner` whose passes G's `marks` marks by `rows`, read
 on each class's first pass. Refused where `marks` reads a column of a loop a pass is not in. -/
 def Env.markedBoxes (env : Env) (owner : Option ℕ) (rows : Graph.Rows) (what : String) :
@@ -442,19 +451,33 @@ def Sweep.mark (s : Sweep) (k p : ℕ) : Sweep :=
     { s with live := s.live.set k p, work := (k, p) :: s.work }
   else s
 
-/-- Read of G's node `node` made on each pass of box `box` of
-scope `scope`, on the row `off` rows past the pass's first. -/
+/-- Reader of a node of G in its run, as a refusal of the read names it. -/
+inductive LiveReader where
+  /-- Node of G by its index, which reads its operands, a state its start and its path's value. -/
+  | node (n : ℕ)
+  /-- Effect of G by its index, which reads its operands. -/
+  | effect (i : ℕ)
+  /-- Call of G by its index, which reads its arguments. -/
+  | call (i : ℕ)
+  /-- G's run, which refuses where a builtin that can refuse does. -/
+  | run
+  /-- Table's answer to its callers, which reads its results and the inputs they key. -/
+  | answer
+
+/-- Read of G's node `node` that `reader` makes on each pass of box
+`box` of scope `scope`, on the row `off` rows past the pass's first. -/
 structure LiveRead where
   scope : Option ℕ
   box : List Progression
   off : ℕ
   node : ℕ
+  reader : LiveReader
 
-/-- Read of operand `a` made on each pass of box `box` of scope `scope`,
-on the row `off` rows past the pass's first, `none` for a constant. -/
-def LiveRead.of (scope : Option ℕ) (box : List Progression) (off : ℕ) :
+/-- Read of operand `a` that `reader` makes on each pass of box `box` of scope
+`scope`, on the row `off` rows past the pass's first, `none` for a constant. -/
+def LiveRead.of (scope : Option ℕ) (box : List Progression) (off : ℕ) (reader : LiveReader) :
     Graph.Arg → Option LiveRead
-  | .node m => some ⟨scope, box, off, m⟩
+  | .node m => some ⟨scope, box, off, m, reader⟩
   | .const _ => none
 
 /-- Innermost scope holding both scope `a` and scope `b`, out along their loops' parents. -/
@@ -462,48 +485,83 @@ def Env.meet (env : Env) (a b : Option ℕ) : Option (Option ℕ) :=
   (outwardIn env.parents env.table.loops.length a).find?
     (outwardIn env.parents env.table.loops.length b).contains
 
-/-- Box of the passes of scope `target` that read `r` reaches from its box,
-out to the scope holding both and in through the exit of each loop below it. -/
-def Env.readBox (env : Env) (r : LiveRead) (target : Option ℕ) : Option (List Progression) := do
+/-- Box of the passes of scope `target` that a read made on box `box` of scope `scope`
+reaches, out to the scope holding both and in through the exit of each loop below it. -/
+def Env.readBox (env : Env) (scope : Option ℕ) (box : List Progression) (target : Option ℕ) :
+    Option (List Progression) := do
   let fuel := env.table.loops.length
   let down := outwardIn env.parents fuel target
-  let meet ← env.meet r.scope target
+  let meet ← env.meet scope target
   let entered ← (down.takeWhile (· != meet)).reverse.mapM id
   let kept := ((meet.bind fun l => env.lcs[l]?).map (·.dims.length)).getD 0
-  pure (r.box.take kept ++ entered.map fun l => ⟨((env.lcs[l]?).map (·.trip)).getD 0, 1, 1⟩)
+  pure (box.take kept ++ entered.map fun l => ⟨((env.lcs[l]?).map (·.trip)).getD 0, 1, 1⟩)
+
+/-- Words that name `reader` in a refusal of its read, a node of G with its kind. -/
+def Env.readerText (env : Env) : LiveReader → String
+  | .node n =>
+    match ((env.nodes[n - env.base.nodes]?).map (·.op) : Option Graph.Op) with
+    | some (.prim _) => s!"node {n}, a builtin,"
+    | some .select => s!"node {n}, a select,"
+    | some .gather => s!"node {n}, a gather,"
+    | some .commit => s!"node {n}, a commit,"
+    | some .state => s!"node {n}, a state,"
+    | some .stream => s!"node {n}, a stream,"
+    | _ => s!"node {n}"
+  | .effect i => s!"effect {i}"
+  | .call i => s!"call {i}"
+  | .run => "G's run"
+  | .answer => "its answer"
 
 /-- Node read `r` names, counted from the table's first, with the box of the passes of its scope
 `r` reaches (`Env.readBox`). Refused where `r` names no node of the table or reaches no pass. -/
 def Env.readKey (env : Env) (r : LiveRead) : Except Refusal (ℕ × List Progression) := do
   let refuse := Refusal.record env.index
   require (inRange env.base.nodes env.nodes.size r.node)
-    (refuse s!"node {r.node}, read live, is no node of the table")
+    (refuse s!"{env.readerText r.reader} reads node {r.node}, which is no node of the table")
   let k := r.node - env.base.nodes
-  let some box := env.readBox r ((env.scopes[k]?).getD none)
-    | throw (refuse s!"node {r.node}, read live, reaches no pass of its own scope")
+  let some box := env.readBox r.scope r.box ((env.scopes[k]?).getD none)
+    | throw (refuse s!"{env.readerText r.reader} reads node {r.node} on no pass of the node's \
+        own scope")
   pure (k, box)
 
-/-- Classes of node `k`'s scope holding a pass of box `box`, the node counted from
-the table's first. Refused where the box reaches a pass its loop does not run, or
-a class whose passes its guard, or the call it is a result of, does not mark. -/
-def Env.boxTargets (env : Env) (k : ℕ) (box : List Progression) : Except Refusal (List ℕ) := do
-  let refuse := Refusal.record env.index
+/-- Refusal of read `r` off a pass. Its node, node `k` of the table, has no value on the first pass
+of class `C` of its scope `here`, which its guard does not mark or on which, for a call's result,
+the call does not run. The refusal names the reader, the node, the pass and which of the two. -/
+def Env.offPass (env : Env) (r : LiveRead) (k : ℕ) (here : Option ℕ) (C : List Progression) :
+    Refusal :=
+  let y := pointAt C (C.map fun _ => 0)
+  let place : String := match here with
+    | some l =>
+      let pass := ((env.lcs[l]?).map fun (lc : LoopClasses) => lc.global y).getD 0
+      s!"on pass {pass} of loop {env.base.loops + l}"
+    | none => "in the frame at table top"
+  let marked := Graph.marks env.cx.graph (passFrame env.lcs env.table.loops.length here y).inside
+    ((env.guards[k]?).getD .every) == some true
+  let why := if marked then "where the call it is a result of does not run"
+    else s!"which node {r.node}'s guard does not mark"
+  .record env.index s!"{env.readerText r.reader} reads node {r.node} {place}, {why}"
+
+/-- Classes of node `k`'s scope holding a pass of box `box`, the node counted from the table's first
+and read by `r`. Refused, in words that name `r`'s reader, where the box reaches a pass the node's
+loop does not run, or a class on whose first pass the node has no value (`Env.offPass`). -/
+def Env.boxTargets (env : Env) (r : LiveRead) (k : ℕ) (box : List Progression) :
+    Except Refusal (List ℕ) := do
   let here := (env.scopes[k]?).getD none
   require (here.all fun l => !env.meetsOutside l box)
-    (refuse s!"node {env.base.nodes + k} is read live on a pass its loop does not run")
+    (.record env.index s!"{env.readerText r.reader} reads node {r.node} on a pass that node \
+      {r.node}'s loop does not run")
   let hits := env.meeting here box
-  require (hits.all fun (C, _) => env.runsAt k (passFrame env.lcs env.table.loops.length here
-      (pointAt C (C.map fun _ => 0))))
-    (refuse s!"node {env.base.nodes + k} is read live on a pass its guard, or the call it is a \
-      result of, does not mark")
-  pure (hits.map (·.2))
+  match hits.find? fun (C, _) => !env.runsAt k (passFrame env.lcs env.table.loops.length here
+      (pointAt C (C.map fun _ => 0))) with
+  | some (C, _) => throw (env.offPass r k here C)
+  | none => pure (hits.map (·.2))
 
 /-- Marks the node read `r` names live in each class of its scope holding a pass `r`
 reaches, passing over a node and box it followed before, which would mark nothing new. -/
 def Sweep.reach (s : Sweep) (env : Env) (r : LiveRead) : Except Refusal Sweep := do
   let (k, box) ← env.readKey r
   if s.seen.contains (k, box) then return s
-  let cs ← env.boxTargets k box
+  let cs ← env.boxTargets r k box
   pure { cs.foldl (fun s c => s.mark k c) s with seen := s.seen.insert (k, box) }
 
 /-- Reads of the table's observable events, each made on a box of
@@ -519,36 +577,73 @@ def Env.seedReads (env : Env) : Except Refusal (List LiveRead) := do
         | .const _ => pure none
         | .node m =>
           match env.ready owner (m - env.base.nodes) with
-          | some r => pure (some ⟨owner, D, r, m⟩)
+          | some r => pure (some ⟨owner, D, r, m, .effect (env.base.effects + i)⟩)
           | none => throw (refuse s!"{what} reads node {m} of a loop outside its own")
   let calls ← env.table.calls.zipIdx.flatMapM fun (c, i) => do
     let owner := c.owner.map (· - env.base.loops)
     let row := ((env.body.calls[i]?).map (·.row)).getD 0
     let boxes ← env.markedBoxes owner c.selector s!"call {env.base.calls + i}"
-    pure (boxes.flatMap fun D => c.args.filterMap (LiveRead.of owner D row))
+    pure (boxes.flatMap fun D => c.args.zipIdx.filterMap fun (a, j) =>
+      match a with
+      | .node m =>
+        some ⟨owner, D, if env.cx.passes c.table j then env.row (m - env.base.nodes) else row, m,
+          .call (env.base.calls + i)⟩
+      | .const _ => none)
   let refusing := env.table.nodes.zipIdx.flatMap fun (node, k) =>
     let here := (env.scopes[k]?).getD none
     if refuses node then
       ((frameBoxes env.lcs here).filter fun D => env.runsAt k
         (passFrame env.lcs env.table.loops.length here (pointAt D (D.map fun _ => 0)))).map
-          fun D => ⟨here, D, env.row k, env.base.nodes + k⟩
+          fun D => ⟨here, D, env.row k, env.base.nodes + k, .run⟩
     else []
   let ready := env.table.results.map fun
     | .node m => (env.ready none (m - env.base.nodes)).getD 0
     | .const _ => 0
-  let inputs := inputsBySlot env.table env.base.nodes
+  let inputs := env.keyed
   let keyed := (inputs.map fun m => env.row (m - env.base.nodes)).foldl max 0
   let tops : List LiveRead :=
     if env.index > 0 then
-      env.table.results.filterMap (LiveRead.of none [] (ready.foldl max 0)) ++
-        if env.table.protocol matches .args then inputs.map fun m => ⟨none, [], keyed, m⟩
+      env.table.results.filterMap (LiveRead.of none [] (ready.foldl max 0) .answer) ++
+        if env.table.protocol matches .args then inputs.map fun m => ⟨none, [], keyed, m, .answer⟩
         else []
     else []
   pure (effects ++ calls ++ refusing ++ tops)
 
+/-- Slot of its table's tape that a stream with tape `tape` reads on iteration `k`
+of its loop, a negative number where the slot lies before the table's tape. -/
+def tapeSlot (tape : Graph.Tape) (k : ℕ) : ℤ :=
+  (tape.base : ℤ) + tape.stride * ((k : ℤ) - tape.first)
+
+/-- Whether a stream with tape `tape` reads a slot of its table's tape on iteration `k` of its
+loop, which is where `k` is one of the tape's iterations and its slot is not negative. -/
+def streamsOn (tape : Graph.Tape) (k : ℕ) : Bool :=
+  decide (tape.first ≤ k ∧ k < tape.first + tape.count ∧ 0 ≤ tapeSlot tape k)
+
+/-- Bit the test of a select holds on every pass of box `D` of scope `here`, where
+the test is a node reading a fixed column of G that holds one bit on every class
+of the node's scope a read from `D` reaches, and `none` for any other test. -/
+def Env.testBit (env : Env) (here : Option ℕ) (D : List Progression) (test : Graph.Arg) :
+    Option Bool := do
+  let .node t := test | none
+  guard (inRange env.base.nodes env.nodes.size t)
+  let k := t - env.base.nodes
+  let .column col ← (env.nodes[k]?).map (·.op) | none
+  let target := (env.scopes[k]?).getD none
+  let box ← env.readBox here D target
+  let bits ← (env.meeting target box).mapM fun (C, _) =>
+    match Graph.column env.cx.graph
+        (passInside env.lcs (pointAt C (C.map fun _ => 0)) env.table.loops.length target) col with
+    | some (.word 1 b) => some (b.getLsbD 0)
+    | _ => none
+  let bit ← bits.head?
+  guard (bits.all (· == bit))
+  pure bit
+
 /-- Reads node `k` makes live on the passes of class `c` of its scope, each on a box of
 the passes making it and on the row its constraint reads it on. A state's path is read on
-the passes before, split by their classes, and a stream's elements one pass at a time. -/
+the passes before, split by their classes, and a stream's elements one pass at a time.
+A select whose test reads a fixed column of G reads the test and the arm its bit
+picks on the class (`Env.testBit`), and any other select reads its three operands. -/
 def Env.classReads (env : Env) (k c : ℕ) : Except Refusal (List LiveRead) := do
   let refuse := Refusal.record env.index
   let fuel := env.table.loops.length
@@ -566,7 +661,7 @@ def Env.classReads (env : Env) (k c : ℕ) : Except Refusal (List LiveRead) := d
     let starts : List LiveRead := match Q.contains 0, L.states[si]? with
       | true, some st =>
         (LiveRead.of (env.parents[l]?).join D.dropLast
-          (((env.lcs[l]?).map (·.start)).getD 0) st.start).toList
+          (((env.lcs[l]?).map (·.start)).getD 0) (.node n) st.start).toList
       | _, _ => []
     let some J := Q.inter ⟨1, 1, L.trip⟩ | pure starts
     let block := ((env.body.loops[l]?).map (·.block)).getD 1
@@ -577,22 +672,27 @@ def Env.classReads (env : Env) (k c : ℕ) : Except Refusal (List LiveRead) := d
       match firstPath env.cx.graph prev.inside L.paths with
       | some q =>
         match (L.paths[q]?).bind (·.next[si]?) with
-        | some a => pure (LiveRead.of here B (block - 1) a)
+        | some a => pure (LiveRead.of here B (block - 1) (.node n) a)
         | none => throw (refuse s!"a path of loop {env.base.loops + l} passes state {n} nothing")
       | none => throw (refuse s!"no path of loop {env.base.loops + l} takes an iteration")
     pure (starts ++ paths)
-  | .prim _ | .select | .gather | .commit =>
-    pure (node.args.filterMap (LiveRead.of here D (env.row k)))
+  | .prim _ | .gather | .commit =>
+    pure (node.args.filterMap (LiveRead.of here D (env.row k) (.node n)))
+  | .select =>
+    let read := match node.args with
+      | [test, x, y] =>
+        match env.testBit here D test with
+        | some bit => [test, if bit then x else y]
+        | none => node.args
+      | args => args
+    pure (read.filterMap (LiveRead.of here D (env.row k) (.node n)))
   | .stream =>
     let last := passFrame env.lcs fuel here (pointAt D (D.map (·.count - 1)))
     require it.inside.head?.isSome
       (refuse s!"stream {n} is live outside every loop, where G's run streams it nothing")
     match env.table.tapes.find? (·.1 == n) with
     | some (_, tape) =>
-      let streams (it : Iteration) : Bool :=
-        let slot : ℤ := (tape.base : ℤ) + tape.stride * ((it.index : ℤ) - tape.first)
-        decide (tape.first ≤ it.index ∧ it.index < tape.first + tape.count ∧ 0 ≤ slot)
-      require (streams it && streams last)
+      require (streamsOn tape it.index && streamsOn tape last.index)
         (refuse s!"stream {n} is live in iterations {it.index} through {last.index}, in some of \
           which its tape streams it nothing")
       pure []
@@ -603,7 +703,7 @@ def Env.classReads (env : Env) (k c : ℕ) : Except Refusal (List LiveRead) := d
           {args.size} elements it streams")
       pure ((points D).filterMap fun y =>
         (args[(passFrame env.lcs fuel here y).index]?).bind
-          (LiveRead.of here (y.map fun v => ⟨v, 1, 1⟩) (env.row k)))
+          (LiveRead.of here (y.map fun v => ⟨v, 1, 1⟩) (env.row k) (.node n)))
   | .column col =>
     let some C := env.cx.columns[col]? | throw (refuse s!"fixed column {col} is none of G's")
     require (it.inside.any (·.1 == C.owner))
@@ -657,19 +757,18 @@ def classLiveness (env : Env) : Except Refusal ClassLiveness := do
   for r in seeds ++ followed do
     let (k, box) ← env.readKey r
     if !checked.contains (k, box) then
-      let cs ← env.boxTargets k box
+      let cs ← env.boxTargets r k box
       require (cs.all (isLive s.live k))
         (refuse s!"node {env.base.nodes + k}, read live, is not found live in a class it is \
           read in")
       checked := checked.insert (k, box)
     reads := reads.push r
   if env.index > 0 && env.table.protocol matches .args then
-    let inputs := (List.range env.nodes.size).filter fun k =>
-      (env.nodes[k]?).any (·.op matches .input _)
+    let inputs := env.keyed.map (· - env.base.nodes)
     let row := (inputs.map env.row).foldl max 0
     for k in inputs do
       if isLive s.live k 0 then
-        reads := reads.push ⟨none, [], row, env.base.nodes + k⟩
+        reads := reads.push ⟨none, [], row, env.base.nodes + k, .answer⟩
   pure ⟨s.live, reads⟩
 
 end Heka.Check

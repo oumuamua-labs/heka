@@ -257,16 +257,8 @@ structure Context where
   loops : Array Graph.Loop
   calls : Array Graph.Call
   effects : Array Graph.Effect
-
-def Context.of (g : Graph) : Context where
-  graph := g
-  nodes := (g.tables.flatMap Graph.Table.nodes).toArray
-  argCounts := (g.tables.flatMap Graph.Table.nodes).toArray.map (·.args.length)
-  consts := g.consts.toArray
-  columns := g.columns.toArray
-  loops := (g.tables.flatMap Graph.Table.loops).toArray
-  calls := (g.tables.flatMap Graph.Table.calls).toArray
-  effects := (g.tables.flatMap Graph.Table.effects).toArray
+  /-- Whether each input of each table is passed by tape, by table and place in slot order. -/
+  passed : Array (Array Bool)
 
 def Context.argBits (cx : Context) : Graph.Arg → ℕ
   | .node i => (cx.nodes[i]?.map fun n => scalarBits n.ty).getD 0
@@ -357,5 +349,71 @@ def outwardIn (parents : Array (Option ℕ)) : ℕ → Option ℕ → List (Opti
   | fuel + 1, some k => some k :: outwardIn parents fuel (parents[k]?).join
 
 end Frames
+
+section Passing
+
+/-- Count of the records of G's table `table` that name each of its nodes, the nodes counted from
+`first`, the table's first. A record names a node as an operand of a node, of an effect, of a call
+or of a loop's exit, as a state's start, as a value a path passes or as a result of the table. -/
+def named (table : Graph.Table) (first : ℕ) : Array ℕ :=
+  let operands := table.nodes.flatMap (·.args) ++ table.effects.flatMap (·.args) ++
+    table.calls.flatMap (·.args) ++
+    table.loops.flatMap (fun L => L.states.map (·.start) ++ L.paths.flatMap (·.next) ++ L.exit) ++
+    table.results
+  operands.foldl (init := Array.replicate table.nodes.length 0) fun counts a =>
+    match a with
+    | .node m => if first ≤ m then counts.modify (m - first) (· + 1) else counts
+    | .const _ => counts
+
+/-- Stream the circuit's body `main` passes by tape where call `c` of it takes
+operand `a`. It is a `stream` node that reads a tape in the loop the call runs
+in, a loop at table top, and that no other record of the body names (`named`).
+The call is then its one reader, and the callee's input cell can hold its value. -/
+def offered (main : Graph.Table) (counts : Array ℕ) (c : Graph.Call) (a : Graph.Arg) :
+    Option ℕ :=
+  match c.owner, a with
+  | some l, .node m =>
+    if (main.loops[l]?).any (·.parent.isNone) && scope main m == some l &&
+        (main.nodes[m]?).any (·.op matches .stream) && main.tapes.any (·.1 == m) &&
+        counts[m]? == some 1 then some m
+    else none
+  | _, _ => none
+
+/-- Whether each input of each table of G is passed by tape, by table and by the input's
+place in slot order. An input of a table function is passed by tape where the table answers
+by `args` and is no native, every call of it is a call of the circuit's body, and each of
+those calls passes a stream of its own there (`offered`). The stream then takes no column in
+the body, and the input's cell holds its value in the block of each pass the call runs on. -/
+def passedInputs (g : Graph) : Array (Array Bool) :=
+  match g.tables with
+  | [] => #[]
+  | main :: rest =>
+    let counts := named main 0
+    let outside := rest.flatMap fun t => t.calls.map (·.table)
+    let passed (t : Graph.Table) (u : ℕ) : Array Bool :=
+      let sites := main.calls.filter (·.table == u)
+      let inputs := (t.nodes.filter fun node => node.op matches .input _).length
+      if (t.protocol matches .args) && t.native.isNone && !sites.isEmpty &&
+          !outside.contains u then
+        ((List.range inputs).map fun j =>
+          sites.all fun c => ((c.args[j]?).bind (offered main counts c)).isSome).toArray
+      else #[]
+    #[#[]] ++ (rest.zipIdx.map fun (t, i) => passed t (i + 1)).toArray
+
+end Passing
+
+def Context.of (g : Graph) : Context where
+  graph := g
+  nodes := (g.tables.flatMap Graph.Table.nodes).toArray
+  argCounts := (g.tables.flatMap Graph.Table.nodes).toArray.map (·.args.length)
+  consts := g.consts.toArray
+  columns := g.columns.toArray
+  loops := (g.tables.flatMap Graph.Table.loops).toArray
+  calls := (g.tables.flatMap Graph.Table.calls).toArray
+  effects := (g.tables.flatMap Graph.Table.effects).toArray
+  passed := passedInputs g
+
+/-- Whether the input of table `u` of G in place `j` of slot order is passed by tape. -/
+def Context.passes (cx : Context) (u j : ℕ) : Bool := ((cx.passed[u]?).bind (·[j]?)).getD false
 
 end Heka.Check

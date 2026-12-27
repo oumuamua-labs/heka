@@ -134,8 +134,28 @@ structure Clock where
   offsets : List ℕ
 deriving DecidableEq, Repr
 
-/-- The records of a table hkc builds, by section: its schedule, its placement, each selector's
-control bit, the first and count of its tails and zeros, and its groups of roots in root order. -/
+/-- Side of one of the two readers of one tape slot. -/
+inductive Role where
+  /-- Reader whose cell the tape takes the slot's value from. -/
+  | holder
+  /-- Reader whose cell Π's bus holds equal to the holder's. -/
+  | follower
+deriving DecidableEq, Repr
+
+/-- Endpoint of Π that binds reader `node` of G's tape, a stream or an input, on tape
+slots another reader reads too, as their holder or follower. A stream emits on `count`
+passes of its loop, from pass `first` in steps of `step`, and an input once. -/
+structure Bind where
+  node : ℕ
+  role : Role
+  first : ℕ
+  step : ℕ
+  count : ℕ
+deriving DecidableEq, Repr
+
+/-- Records of a table hkc builds, by section: its schedule, its placement,
+each selector's control bit, the first and count of its tails and zeros, its
+groups of roots in root order, and its binds of tape slots in endpoint order. -/
 structure Body where
   loops : List Loop
   calls : List Call
@@ -150,6 +170,7 @@ structure Body where
   tails : List (ℕ × ℕ)
   zeros : List (ℕ × ℕ)
   roots : List Roots
+  binds : List Bind
 deriving DecidableEq, Repr
 
 /-- `blocks` blocks of `block` rows, padded to `height` rows. -/
@@ -204,6 +225,16 @@ def faces : Parser Faces := fun s => do
   else if t = ":bits".toList then pure (.bits, s)
   else if t = ":both".toList then pure (.both, s)
   else if t = ":none".toList then pure (.neither, s)
+  else none
+
+def roleText : Role → List Char
+  | .holder => ":holder".toList
+  | .follower => ":follower".toList
+
+def role : Parser Role := fun s => do
+  let (t, s) ← token s
+  if t = ":holder".toList then pure (.holder, s)
+  else if t = ":follower".toList then pure (.follower, s)
   else none
 
 def kindText : Kind → List Char
@@ -417,6 +448,24 @@ def clock : Parser Clock := fun s => do
   let ((), s) ← lit "]\n".toList s
   pure ({ loop, first, offsets }, s)
 
+def bindText (d : Bind) : List Char :=
+  tag "bind".toList ++ decText d.node ++ ' ' :: roleText d.role ++ ' ' :: decText d.first ++
+    ' ' :: decText d.step ++ ' ' :: decText d.count ++ "]\n".toList
+
+def bind : Parser Bind := fun s => do
+  let ((), s) ← lit (tag "bind".toList) s
+  let (node, s) ← nat s
+  let ((), s) ← char ' ' s
+  let (role, s) ← role s
+  let ((), s) ← char ' ' s
+  let (first, s) ← nat s
+  let ((), s) ← char ' ' s
+  let (step, s) ← nat s
+  let ((), s) ← char ' ' s
+  let (count, s) ← nat s
+  let ((), s) ← lit "]\n".toList s
+  pure ({ node, role, first, step, count }, s)
+
 def bodyText (b : Body) : List Char :=
   b.loops.flatMap loopLineText ++ b.calls.flatMap callLineText ++
     tag "rows".toList ++ vectorText decText b.rows ++ "]\n".toList ++
@@ -424,7 +473,8 @@ def bodyText (b : Body) : List Char :=
     b.cells.flatMap (placeText "cells".toList) ++ b.columns.flatMap (placeText "column".toList) ++
     b.hots.flatMap hotText ++ b.clocks.flatMap clockText ++
     b.gates.flatMap (twoText "gate".toList) ++ b.tails.flatMap (twoText "tail".toList) ++
-    b.zeros.flatMap (twoText "zero".toList) ++ b.roots.flatMap rootsText
+    b.zeros.flatMap (twoText "zero".toList) ++ b.roots.flatMap rootsText ++
+    b.binds.flatMap bindText
 
 def body : Parser Body := fun s => do
   let (loops, s) ← lines (tag "loop".toList) loopLine s.length s
@@ -442,8 +492,9 @@ def body : Parser Body := fun s => do
   let (tails, s) ← lines (tag "tail".toList) (two "tail".toList) s.length s
   let (zeros, s) ← lines (tag "zero".toList) (two "zero".toList) s.length s
   let (roots, s) ← lines (tag "roots".toList) roots s.length s
+  let (binds, s) ← lines (tag "bind".toList) bind s.length s
   pure (⟨loops, calls, rows, faces, needs, cells, columns, hots, clocks, gates, tails, zeros,
-    roots⟩, s)
+    roots, binds⟩, s)
 
 def heightText (h : Height) : List Char :=
   decText h.block ++ ' ' :: decText h.blocks ++ ' ' :: decText h.height
@@ -570,6 +621,12 @@ theorem faces_append (f : Faces) {rest : List Char} (hr : Stop rest) :
   unfold faces
   rw [token_append (t := facesText f) (by cases f <;> decide) hr]
   cases f <;> simp +decide [facesText]
+
+theorem role_append (r : Role) {rest : List Char} (hr : Stop rest) :
+    role (roleText r ++ rest) = some (r, rest) := by
+  unfold role
+  rw [token_append (t := roleText r) (by cases r <;> decide) hr]
+  cases r <;> simp +decide [roleText]
 
 theorem kindOf?_kindText (k : Kind) : kindOf? (kindText k) = some k := by
   cases k <;> decide
@@ -705,6 +762,16 @@ theorem clock_append (c : Clock) (rest : List Char) :
   step char_cons; step numbers_append; step lit_append
   rfl
 
+theorem bind_append (d : Bind) (rest : List Char) :
+    bind (bindText d ++ rest) = some (d, rest) := by
+  unfold bind bindText
+  simp only [List.append_assoc, List.cons_append]
+  step lit_append; step nat_append _ stop_space; step char_cons
+  step role_append _ stop_space; step char_cons; step nat_append _ stop_space; step char_cons
+  step nat_append _ stop_space; step char_cons
+  step nat_append _ (stop_endline rest); step lit_append
+  rfl
+
 theorem height_append (h : Height) {rest : List Char} (hr : Stop rest) :
     height (heightText h ++ rest) = some (h, rest) := by
   unfold height heightText
@@ -756,6 +823,10 @@ theorem clock_prefix (c : Clock) : tag "clock".toList <+: clockText c := by
   unfold clockText
   exact List.prefix_append _ _
 
+theorem bind_prefix (d : Bind) : tag "bind".toList <+: bindText d := by
+  unfold bindText
+  exact List.prefix_append _ _
+
 end Records
 
 section Tables
@@ -765,8 +836,9 @@ def seatTags : List (List Char) := [tag "table".toList, tag "native".toList]
 
 theorem body_append (b : Body) (rest : List Char) (hr : Begins seatTags rest) :
     body (bodyText b ++ rest) = some (b, rest) := by
-  obtain ⟨lps, cls, rws, fcs, nds, cls', cols, hts, clks, gts, tls, zrs, rts⟩ := b
-  have b13 := begins_flatMap roots_prefix rts hr
+  obtain ⟨lps, cls, rws, fcs, nds, cls', cols, hts, clks, gts, tls, zrs, rts, bds⟩ := b
+  have b14 := begins_flatMap bind_prefix bds hr
+  have b13 := begins_flatMap roots_prefix rts b14
   have b12 := begins_flatMap (two_prefix "zero".toList) zrs b13
   have b11 := begins_flatMap (two_prefix "tail".toList) tls b12
   have b10 := begins_flatMap (two_prefix "gate".toList) gts b11
@@ -782,7 +854,7 @@ theorem body_append (b : Body) (rest : List Char) (hr : Begins seatTags rest) :
         (cls'.flatMap (placeText "cells".toList) ++ (cols.flatMap (placeText "column".toList) ++
         (hts.flatMap hotText ++ (clks.flatMap clockText ++ (gts.flatMap (twoText "gate".toList) ++
         (tls.flatMap (twoText "tail".toList) ++ (zrs.flatMap (twoText "zero".toList) ++
-        (rts.flatMap rootsText ++ rest))))))))))))) :=
+        (rts.flatMap rootsText ++ (bds.flatMap bindText ++ rest)))))))))))))) :=
     Or.inr ⟨_, List.mem_singleton_self _, List.prefix_append _ _⟩
   have b2 := begins_flatMap callLine_prefix cls b3
   unfold body bodyText
@@ -813,6 +885,8 @@ theorem body_append (b : Body) (rest : List Char) (hr : Begins seatTags rest) :
   step lines_full (two_append "zero".toList) (two_prefix _) (tag_ne_nil _) zrs
     (not_prefix_of_begins b13 (tag_ne_nil _) (by decide))
   step lines_full roots_append roots_prefix (tag_ne_nil _) rts
+    (not_prefix_of_begins b14 (tag_ne_nil _) (by decide))
+  step lines_full bind_append bind_prefix (tag_ne_nil _) bds
     (not_prefix_of_begins hr (tag_ne_nil _) (by decide))
   rfl
 
