@@ -55,6 +55,20 @@ const PARITY_INSTANCES: &str = "[package]\nname = \"parity\"\nversion = \"0.1.0\
                                 name = \"parity\"\ncircuit = \"app.parity/parity\"\n\n\
                                 [workspace]\n";
 
+const LOOPS: &str = include_str!("programs/app/loops.hk");
+const TAPES: &str = include_str!("programs/app/tapes.hk");
+
+const PACED_INSTANCES: &str = "[package]\nname = \"paced\"\nversion = \"0.1.0\"\n\
+                               edition = \"2024\"\n\n[[package.metadata.heka.instance]]\n\
+                               name = \"paced\"\ncircuit = \"app.loops/paced\"\n\
+                               statics = [\"4\"]\n\n[workspace]\n";
+
+const TAPES_INSTANCES: &str = "[package]\nname = \"tapes\"\nversion = \"0.1.0\"\n\
+                               edition = \"2024\"\n\n[[package.metadata.heka.instance]]\n\
+                               name = \"words\"\ncircuit = \"app.tapes/words\"\n\n\
+                               [[package.metadata.heka.instance]]\n\
+                               name = \"mixed\"\ncircuit = \"app.tapes/mixed\"\n\n[workspace]\n";
+
 const MANIFEST: &str =
     "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
 
@@ -747,6 +761,92 @@ fn build_accepts_select_on_fixed_test() {
         column.starts_with("[:column 0 nil ") && column.ends_with(" 1]"),
         "{column}"
     );
+}
+
+#[test]
+fn build_accepts_fixed_test_read_off_its_row() {
+    let dir = locked_project(&[
+        ("Cargo.toml", PACED_INSTANCES),
+        ("src/lib.rs", ""),
+        ("hk/app/loops.hk", LOOPS),
+    ]);
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let certificate = String::from_utf8(artifact(&dir, "paced.certificate")).unwrap();
+    let rows = certificate.lines().find(|line| line.starts_with("[:rows "));
+    let column = certificate
+        .lines()
+        .find(|line| line.starts_with("[:column 0 nil "));
+
+    assert_eq!(rows, Some("[:rows [0 0 0 0 0 4 4]]"), "{certificate}");
+    assert!(
+        column.is_some_and(|column| column.ends_with(" 1]")),
+        "{certificate}"
+    );
+}
+
+#[test]
+fn build_binds_input_read_in_two_orders() {
+    let dir = locked_project(&[
+        ("Cargo.toml", TAPES_INSTANCES),
+        ("src/lib.rs", ""),
+        ("hk/app/tapes.hk", TAPES),
+    ]);
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let certificate = String::from_utf8(artifact(&dir, "words.certificate")).unwrap();
+    let binds: Vec<&str> = certificate
+        .lines()
+        .filter(|line| line.starts_with("[:bind "))
+        .collect();
+
+    assert_eq!(
+        binds,
+        [
+            "[:bind 0 :holder 0 1 1]",
+            "[:bind 1 :holder 0 1 1]",
+            "[:bind 5 :follower 0 3 2]",
+        ],
+        "{certificate}"
+    );
+}
+
+#[test]
+fn build_keeps_no_caller_column_for_passed_stream() {
+    let dir = locked_project(&[
+        ("Cargo.toml", TAPES_INSTANCES),
+        ("src/lib.rs", ""),
+        ("hk/app/tapes.hk", TAPES),
+    ]);
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let certificate = String::from_utf8(artifact(&dir, "mixed.certificate")).unwrap();
+    let caller = certificate.split("[:table 1 ").next().unwrap_or_default();
+    let needs: Vec<&str> = caller
+        .lines()
+        .filter(|line| line.starts_with("[:need "))
+        .collect();
+
+    assert_eq!(
+        needs,
+        [
+            "[:need 1 :none]",
+            "[:need 2 :none]",
+            "[:need 3 :none]",
+            "[:need 4 :none]",
+        ],
+        "{certificate}"
+    );
+    assert!(!caller.contains("[:cells "), "{certificate}");
 }
 
 #[test]
