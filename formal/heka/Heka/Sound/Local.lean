@@ -554,16 +554,17 @@ theorem arm_width {i : Input} {ty : Graph.Scalar} (h : (i.scalar.map (· == ty))
     subst h
     rfl
 
-/-- `if` on a bit by its entry: where the condition's faces hold a bit and the arms' faces hold
-values of the node's type, the lowering's faces hold the arm the bit picks. -/
+/-- `if` on a bit by its entry: where the condition's faces hold a bit and the faces of the arm
+it picks hold a value of the node's type, the lowering's faces hold that value. The other arm's
+faces are read in normal form alone, whatever G's run gives that arm on the row, if anything. -/
 theorem select_hold (v : ℕ → GF256) {ty : Graph.Scalar} {inputs : List Input} {e : Entry}
     {s : Site} (hen : entryOf .select ty inputs = some e)
     (hlen : s.operands.length = e.operands)
     (hval : validates e s.operands s.needWord s.needBits = true)
-    {cb : BitVec 1} {va vb : Graph.Value}
-    (hc : Hold v (s.op 0) (.word 1 cb)) (ha : Hold v (s.op 1) va) (hb : Hold v (s.op 2) vb)
-    (fa : Fits va) (fb : Fits vb) (sa : va.scalar = ty) (sb : vb.scalar = ty) :
-    Hold v (lower e s).out (if cb.getLsbD 0 then va else vb) := by
+    {cb : BitVec 1} {val : Graph.Value} (hc : Hold v (s.op 0) (.word 1 cb))
+    (hp : Hold v (s.op (if cb.getLsbD 0 then 1 else 2)) val) (fp : Fits val)
+    (sp : val.scalar = ty) (ho : Formed (s.op (if cb.getLsbD 0 then 2 else 1))) :
+    Hold v (lower e s).out val := by
   obtain ⟨x, y, rfl, hx, hy, hlw, hops, hres, harith, hwidths⟩ := entryOf_select hen
   have hns : ∀ a b t, e.lowering ≠ .index (.slice a b t) := by
     intro a b t h
@@ -583,13 +584,12 @@ theorem select_hold (v : ℕ → GF256) {ty : Graph.Scalar} {inputs : List Input
       omega
     | field t => cases t <;> decide
     | int i => simp [arithmetic] at harith
-  refine lower_select v hlw hc (r0.2 rfl) ha hb fa fb
-    (by rw [hres]; exact width_of_scalar sa) (by rw [hres]; exact width_of_scalar sb)
-    (by rw [hres]; exact w0) ?_ ?_
-  · rw [width_of_scalar sa]
-    exact r1
-  · rw [width_of_scalar sb]
-    exact r2
+  refine lower_select v hlw hc (r0.2 rfl) hp fp (by rw [hres]; exact width_of_scalar sp)
+    (by rw [hres]; exact w0) ?_ ho
+  rw [width_of_scalar sp]
+  cases cb.getLsbD 0
+  · exact r2
+  · exact r1
 
 end Select
 

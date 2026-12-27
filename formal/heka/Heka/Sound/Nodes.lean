@@ -6,6 +6,7 @@ module
 
 public import Heka.Sound.Copies
 public import Heka.Sound.Fits
+public import Heka.Sound.Formed
 
 /-!
 # A node's faces hold its value
@@ -43,22 +44,6 @@ theorem mapM_length {α β : Type} {f : α → Option β} :
     simp only [List.mapM_cons, bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at h
     obtain ⟨b, -, bs, hbs, rfl⟩ := h
     simp [mapM_length hbs]
-
-theorem mapM_getElem? {α β : Type} {f : α → Option β} :
-    ∀ {l : List α} {ys : List β}, l.mapM f = some ys →
-      ∀ (j : ℕ) a, l[j]? = some a → ∃ b, ys[j]? = some b ∧ f a = some b
-  | [], ys, h, j, a, ha => by simp at ha
-  | x :: l, ys, h, j, a, ha => by
-    simp only [List.mapM_cons, bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at h
-    obtain ⟨b, hb, bs, hbs, rfl⟩ := h
-    cases j with
-    | zero =>
-      simp only [List.getElem?_cons_zero, Option.some.injEq] at ha
-      subst ha
-      exact ⟨b, rfl, hb⟩
-    | succ j =>
-      simp only [List.getElem?_cons_succ] at ha ⊢
-      exact mapM_getElem? hbs j a ha
 
 /-- A list each of whose elements `f` maps to a value maps to a list of them. -/
 theorem mapM_of_forall {α β : Type} {f : α → Option β} :
@@ -192,37 +177,28 @@ theorem op_holds {env : Env} {pre : Array Faces} {e : Entry} {args : List Graph.
     {inputs : List Input} (hinputs : args.mapM (inputOf env.cx) = some inputs)
     (harith : (inputs.all fun i => (i.scalar.map arithmetic).getD true) = true)
     {pl : Graph.Placed} {r : Graph.Run} {V : ℕ → GF256}
-    (hvals : ∀ m, Graph.Arg.node m ∈ args → ∃ v, r.value pl m = some v ∧ Fits v ∧
+    {j : ℕ} (hj : j < e.operands) {a : Graph.Arg} (hja : args[j]? = some a)
+    (hval : ∀ m, a = .node m → ∃ v, r.value pl m = some v ∧ Fits v ∧
       Hold V (pre.getD (m - env.base.nodes) default) v)
-    {os : List Graph.Operand} (hos : args.mapM (Graph.operand consts pl r) = some os)
-    {j : ℕ} (hj : j < e.operands) {o : Graph.Operand} (ho : os[j]? = some o) {sc : Graph.Scalar}
+    {o : Graph.Operand} (hop : Graph.operand consts pl r a = some o) {sc : Graph.Scalar}
     (hint : ∀ n, o = .int n → ∃ val, Graph.Value.ofNumber sc n = some val ∧ Fits val ∧
       val.number = n ∧ val.width = e.widths.getD j 0) :
     ∃ val, ValueOf sc o val ∧ Fits val ∧
       Hold V ((operandFaces env pre e args).getD j default) val := by
-  have hlen := mapM_length hos
-  have hja : j < args.length := by
-    have := (List.getElem?_eq_some_iff.mp ho).1
-    omega
-  obtain ⟨o', ho', hop⟩ := mapM_getElem? hos j args[j] (List.getElem?_eq_getElem hja)
-  rw [ho] at ho'
-  cases ho'
-  obtain ⟨i, hi, hia⟩ := mapM_getElem? hinputs j args[j] (List.getElem?_eq_getElem hja)
-  rcases ha : args[j] with m | c
+  obtain ⟨i, hi, hia⟩ := mapM_getElem? hinputs j a hja
+  rcases a with m | c
   · have hf : (operandFaces env pre e args).getD j default =
         pre.getD (m - env.base.nodes) default := by
       simp [operandFaces, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_zipIdx,
-        hj, List.getElem?_eq_getElem hja, ha]
+        hj, hja]
     rw [hf]
-    rw [ha] at hop
     simp only [Graph.operand, Option.map_eq_some_iff] at hop
     obtain ⟨v, hv, rfl⟩ := hop
-    obtain ⟨v', hv', hfit, hhold⟩ := hvals m (by rw [← ha]; exact List.getElem_mem hja)
+    obtain ⟨v', hv', hfit, hhold⟩ := hval m rfl
     rw [hv] at hv'
     cases hv'
     exact ⟨v, .inl rfl, hfit, hhold⟩
-  · rw [ha] at hop hia
-    cases hk : consts[c]? with
+  · cases hk : consts[c]? with
     | none =>
       simp [Graph.operand, hk] at hop
     | some k =>
@@ -238,7 +214,7 @@ theorem op_holds {env : Env} {pre : Array Faces} {e : Entry} {args : List Graph.
         have hf : (operandFaces env pre e args).getD j default =
             Faces.ofConst n (e.widths.getD j 0) := by
           simp [operandFaces, List.getD_eq_getElem?_getD, List.getElem?_map,
-            List.getElem?_zipIdx, hj, List.getElem?_eq_getElem hja, ha, hk']
+            List.getElem?_zipIdx, hj, hja, hk']
         rw [hf]
         obtain ⟨val, hval, hfit, hnum, hwid⟩ := hint n rfl
         refine ⟨val, .inr ⟨n, rfl, hval⟩, hfit, ?_⟩
@@ -250,7 +226,7 @@ theorem op_holds {env : Env} {pre : Array Faces} {e : Entry} {args : List Graph.
         have hf : (operandFaces env pre e args).getD j default =
             Faces.ofConst (if b then 1 else 0) 1 := by
           simp [operandFaces, List.getD_eq_getElem?_getD, List.getElem?_map,
-            List.getElem?_zipIdx, hj, List.getElem?_eq_getElem hja, ha, hk']
+            List.getElem?_zipIdx, hj, hja, hk']
         rw [hf]
         refine ⟨_, .inl rfl, fits_bool b, ?_⟩
         have := ofConst_hold V (fits_bool b)
@@ -263,7 +239,7 @@ theorem op_holds {env : Env} {pre : Array Faces} {e : Entry} {args : List Graph.
           subst hop
           have hf : (operandFaces env pre e args).getD j default = Faces.ofConst v w := by
             simp [operandFaces, List.getD_eq_getElem?_getD, List.getElem?_map,
-              List.getElem?_zipIdx, hj, List.getElem?_eq_getElem hja, ha, hk']
+              List.getElem?_zipIdx, hj, hja, hk']
           rw [hf]
           subst hia
           simp only [Input.scalar, Option.map_some, Option.getD_some, arithmetic,
@@ -282,7 +258,7 @@ theorem op_holds {env : Env} {pre : Array Faces} {e : Entry} {args : List Graph.
           have hf : (operandFaces env pre e args).getD j default =
               Faces.ofConst v (towerBits t) := by
             simp [operandFaces, List.getD_eq_getElem?_getD, List.getElem?_map,
-              List.getElem?_zipIdx, hj, List.getElem?_eq_getElem hja, ha, hk']
+              List.getElem?_zipIdx, hj, hja, hk']
           rw [hf]
           have hfit := fits_field hlt
           refine ⟨_, .inl rfl, hfit, ?_⟩
@@ -597,7 +573,15 @@ theorem prim_lowered {env : Env} {t : Table} {o : Certificate.Offsets} {P : ℕ 
     rw [hoperand, Option.some.injEq] at hsc
     subst hsc
     simp only [Site.op, hops]
-    refine op_holds hc hinputs harith hpre hos hj ho fun n hn => ?_
+    have hja : j < env.table.nodes[k].args.length := by
+      have := (List.getElem?_eq_some_iff.mp ho).1
+      have := mapM_length hos
+      omega
+    obtain ⟨o', ho', hop'⟩ := mapM_getElem? hos j _ (List.getElem?_eq_getElem hja)
+    rw [ho, Option.some.injEq] at ho'
+    subst ho'
+    refine op_holds hc hinputs harith hj (List.getElem?_eq_getElem hja)
+      (fun m hm => hpre m (hm ▸ List.getElem_mem hja)) hop' fun n hn => ?_
     subst hn
     have hji : j < inputs.length := by
       have := (List.getElem?_eq_some_iff.mp ho).1
@@ -878,10 +862,12 @@ theorem argOf_operand {consts : List Graph.Constant} {pl : Graph.Placed} {r : Gr
   simp only [bind, Option.bind_eq_some_iff] at h
   exact h
 
-/-- A select G's run evaluates on a row where its define roots' gate is on: where its condition's
-and its arms' faces hold on the row the values G's run reads, its faces hold the arm the bit
-picks, which fits its type. -/
-theorem select_node_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certificate.Offsets}
+/-- Select that G's run evaluates on a row where its define roots' gate is on. Where
+the faces of its condition and of the arm the bit picks hold on the row the values G's run
+reads, its faces hold that arm's value, which fits its type. The other arm's faces are read
+in normal form alone (`nodePass_formed`), whatever G's run gives that arm on the row. -/
+theorem select_node_hold {env : Env} (hs : Shaped env) {cl : ClassLiveness} {t : Table}
+    {o : Certificate.Offsets}
     {P : ℕ → ℕ → GF256} {nv : ℕ} {faces : Array Faces} {entries : Array (Option Lowered)}
     {cap budget least : ℕ}
     (hpass : nodePass env o (Arena.of t.ast cap budget least) = .ok (faces, entries))
@@ -889,7 +875,7 @@ theorem select_node_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certi
       ∃ wants, groupTemplates env o faces entries r = .ok wants ∧ ∃ w ∈ wants,
         (∀ p ∈ w, Proper p.terms) ∧
           ∀ row, row < 2 ^ nv → ∀ p ∈ w, eval (rowView t.ast (t.virtualTrace P) (2 ^ nv) row) p = 0)
-    (hdem : demandedClasses env cl entries = .ok ()) (hcount : ∀ p ∈ env.body.faces, p.count ≤ 256)
+    (hdem : demandedClasses env cl entries = .ok ())
     {consts : List Graph.Constant} (hc : env.cx.consts = consts.toArray)
     {k : ℕ} (hk : k < env.table.nodes.length) (hop : env.table.nodes[k].op = .select)
     (hna : asserted env (env.base.nodes + k) = false)
@@ -905,15 +891,14 @@ theorem select_node_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certi
           val)
     {pl : Graph.Placed} {r : Graph.Run} {c a b : Graph.Arg}
     (hargs : env.table.nodes[k].args = [c, a, b]) {cb : BitVec 1}
-    (hcond : Graph.argOf consts pl r (.word 1) c = some (.word 1 cb)) {va vb : Graph.Value}
-    (ha : Graph.argOf consts pl r env.table.nodes[k].ty a = some va)
-    (hb : Graph.argOf consts pl r env.table.nodes[k].ty b = some vb)
-    (hvals : ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args → ∃ v, r.value pl m = some v ∧
-      Fits v ∧ Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) (faces.getD (m - env.base.nodes)
-        default) v) :
-    Fits (if cb.getLsbD 0 then va else vb) ∧
-      Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) (faces.getD k default)
-        (if cb.getLsbD 0 then va else vb) := by
+    (hcond : Graph.argOf consts pl r (.word 1) c = some (.word 1 cb)) {val : Graph.Value}
+    (hpick : Graph.argOf consts pl r env.table.nodes[k].ty (if cb.getLsbD 0 then a else b) =
+      some val)
+    (hvals : ∀ m, Graph.Arg.node m ∈ [c, if cb.getLsbD 0 then a else b] →
+      ∃ v, r.value pl m = some v ∧ Fits v ∧
+        Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) (faces.getD (m - env.base.nodes)
+          default) v) :
+    Fits val ∧ Hold (rowView t.ast (t.virtualTrace P) (2 ^ nv) R) (faces.getD k default) val := by
   set V := rowView t.ast (t.virtualTrace P) (2 ^ nv) R
   obtain ⟨hfs, hes, hsteps⟩ := nodePass_steps hpass
   obtain ⟨face, hstep, hview⟩ := hsteps k (by omega) (by omega) hk
@@ -929,28 +914,33 @@ theorem select_node_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certi
     simp only [Bool.and_eq_true] at g1
     exact g1.1
   obtain ⟨oc, hoc, htc⟩ := argOf_operand hcond
-  obtain ⟨oa, hoa, hta⟩ := argOf_operand ha
-  obtain ⟨ob, hob, htb⟩ := argOf_operand hb
-  have hos : env.table.nodes[k].args.mapM (Graph.operand consts pl r) = some [oc, oa, ob] := by
-    rw [hargs]
-    simp [hoc, hoa, hob]
-  have hpre : ∀ m, Graph.Arg.node m ∈ env.table.nodes[k].args →
-      ∃ v, r.value pl m = some v ∧ Fits v ∧
-        Hold V ((faces.extract 0 k).getD (m - env.base.nodes) default) v := by
-    intro m hm
-    obtain ⟨v, hv, hf, hh⟩ := hvals m hm
+  obtain ⟨op, hpo, htp⟩ := argOf_operand hpick
+  have hext : ∀ m v, Graph.Arg.node m ∈ env.table.nodes[k].args →
+      Hold V (faces.getD (m - env.base.nodes) default) v →
+      Hold V ((faces.extract 0 k).getD (m - env.base.nodes) default) v := by
+    intro m v hm hh
     obtain ⟨h1, h2⟩ := hord m hm
-    refine ⟨v, hv, hf, ?_⟩
     have hlt : m - env.base.nodes < k := by omega
     have hsz : m - env.base.nodes < faces.size := by omega
     rw [Array.getD_eq_getD_getElem?, Array.getElem?_extract] at *
     simpa [hlt, hsz, Array.getD_eq_getD_getElem?] using hh
-  have arm : ∀ (j : ℕ) (oj : Graph.Operand) (vj : Graph.Value), 0 < j → j < 3 →
-      [oc, oa, ob][j]? = some oj → oj.typed env.table.nodes[k].ty = some vj →
+  have hat : ∀ (j : ℕ) (arg : Graph.Arg), [c, a, b][j]? = some arg →
+      env.table.nodes[k].args[j]? = some arg := fun j arg h => by rw [hargs]; exact h
+  have arm : ∀ (j : ℕ) (arg : Graph.Arg) (oj : Graph.Operand) (vj : Graph.Value), 0 < j →
+      j < 3 → [c, a, b][j]? = some arg →
+      (∀ m, arg = .node m → ∃ v, r.value pl m = some v ∧ Fits v ∧
+        Hold V (faces.getD (m - env.base.nodes) default) v) →
+      Graph.operand consts pl r arg = some oj → oj.typed env.table.nodes[k].ty = some vj →
       Fits vj ∧ Hold V (s.op j) vj := by
-    intro j oj vj h0 h3 hoj htj
-    obtain ⟨val, hval, hfit, hhold⟩ := op_holds (e := e) hc hinputs harith hpre hos
-      (by rw [hops3]; exact h3) hoj (sc := env.table.nodes[k].ty) fun n hn => by
+    intro j arg oj vj h0 h3 harg hv hoj htj
+    obtain ⟨val, hval, hfit, hhold⟩ := op_holds (e := e) (pre := faces.extract 0 k) hc hinputs
+      harith (by rw [hops3]; exact h3) (hat j arg harg)
+      (fun m hm => by
+        obtain ⟨v, hv', hf, hh⟩ := hv m hm
+        refine ⟨v, hv', hf, hext m v ?_ hh⟩
+        rw [hargs, ← hm]
+        exact List.mem_of_getElem? harg)
+      hoj (sc := env.table.nodes[k].ty) fun n hn => by
         subst hn
         simp only [Graph.Operand.typed] at htj
         obtain ⟨val, hv, hf, hnum, hwid⟩ := ofNumber_fits harith_ty
@@ -979,11 +969,23 @@ theorem select_node_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certi
     rw [typed_value hval htj] at hfit hhold
     simp only [Site.op, hops]
     exact ⟨hfit, hhold⟩
-  obtain ⟨fa, hha⟩ := arm 1 oa va (by omega) (by omega) rfl hta
-  obtain ⟨fb, hhb⟩ := arm 2 ob vb (by omega) (by omega) rfl htb
+  have hpk : Fits val ∧ Hold V (s.op (if cb.getLsbD 0 then 1 else 2)) val := by
+    rcases Bool.eq_false_or_eq_true (cb.getLsbD 0) with hbit | hbit
+    · rw [hbit] at hpo hvals ⊢
+      exact arm 1 a op val (by omega) (by omega) rfl
+        (fun m hm => hvals m (by subst hm; simp)) hpo htp
+    · rw [hbit] at hpo hvals ⊢
+      exact arm 2 b op val (by omega) (by omega) rfl
+        (fun m hm => hvals m (by subst hm; simp)) hpo htp
   have hcf : Hold V (s.op 0) (.word 1 cb) := by
-    obtain ⟨val, hval, -, hhold⟩ := op_holds (e := e) hc hinputs harith hpre hos
-      (by rw [hops3]; omega) (j := 0) (o := oc) rfl (sc := .word 1) fun n hn => by
+    obtain ⟨val, hval, -, hhold⟩ := op_holds (e := e) (pre := faces.extract 0 k) hc hinputs
+      harith (by rw [hops3]; omega) (j := 0) (hat 0 c rfl)
+      (fun m hm => by
+        obtain ⟨v, hv', hf, hh⟩ := hvals m (by subst hm; simp)
+        refine ⟨v, hv', hf, hext m v ?_ hh⟩
+        rw [hargs, hm]
+        simp)
+      hoc (sc := .word 1) fun n hn => by
         subst hn
         exfalso
         obtain ⟨i0, hi0, hc0⟩ := mapM_getElem? hinputs 0 c (by rw [hargs]; rfl)
@@ -1002,23 +1004,26 @@ theorem select_node_hold {env : Env} {cl : ClassLiveness} {t : Table} {o : Certi
     rw [typed_value hval htc] at hhold
     simp only [Site.op, hops]
     exact hhold
-  have hhold := select_hold V hentry hlen hvalid hcf hha hhb fa fb (typed_scalar hta)
-    (typed_scalar htb)
-  have hfits : Fits (if cb.getLsbD 0 then va else vb) := by split <;> assumption
-  have hsc : (if cb.getLsbD 0 then va else vb).scalar = env.table.nodes[k].ty := by
-    split
-    · exact typed_scalar hta
-    · exact typed_scalar htb
+  have hformed : ∀ f ∈ s.operands, Formed f := by
+    rw [hops]
+    refine operandFaces_formed hentry hinputs (fun f hf => ?_) hs.consts
+    obtain ⟨j, hj⟩ := Array.mem_iff_getElem?.mp hf
+    rw [Array.getElem?_extract] at hj
+    split at hj
+    · exact nodePass_formed hs hpass f (Array.mem_of_getElem? hj)
+    · cases hj
+  have hsc : val.scalar = env.table.nodes[k].ty := typed_scalar htp
+  have hhold := select_hold V hentry hlen hvalid hcf hpk.2 hpk.1 hsc (formed_op hformed _)
   have hsh : sharesWord env o (env.base.nodes + k) env.table.nodes[k].ty e = false := by
     simp [sharesWord, hlw, resultCell]
   have hkeep : entries[k]? = some (some (lower e s)) := by
     rw [Array.getElem?_eq_getElem (by omega), hentry', hsh]
     rfl
-  refine ⟨hfits, ?_⟩
+  refine ⟨hpk.1, ?_⟩
   rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), hview, Option.getD_some]
   refine rowView_through.mpr ?_
   rw [hface]
-  exact own_hold hgroups hdem hcount hk hnw hsh hkeep hruns hR hon hsome hfits hsc hhold
+  exact own_hold hgroups hdem hs.faces hk hnw hsh hkeep hruns hR hon hsome hpk.1 hsc hhold
 
 end Selects
 

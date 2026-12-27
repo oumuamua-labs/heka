@@ -121,15 +121,6 @@ theorem types_arith {g : Graph} (h : types g = .ok ()) {t : Graph.Table} (ht : t
   obtain ⟨⟨⟩, hreq, -⟩ := bind_ok.mp hy
   exact require_ok.mp hreq
 
-theorem arith_bits_le {ty : Graph.Scalar} (h : arithmetic ty = true) : scalarBits ty ≤ 256 := by
-  cases ty with
-  | word w =>
-    simp only [arithmetic, Bool.and_eq_true, decide_eq_true_eq] at h
-    simp only [scalarBits]
-    omega
-  | field t => rw [scalarBits, towerBits_eq]; exact bits_le t
-  | int i => simp [arithmetic] at h
-
 end Seats
 
 section Records

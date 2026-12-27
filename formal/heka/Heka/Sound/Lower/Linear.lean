@@ -18,6 +18,9 @@ Where the operands' faces hold their values, as the checker's `validates` passes
 the result's faces hold the value the operation gives: `lower_xor` for `xor`, and its like for each
 lowering of this kind.
 
+A select reads the value of the arm its bit picks alone (`lower_select`). G's run may leave
+the other arm unevaluated on that row, and of its faces the select needs the normal form (`Formed`).
+
 A word value's faces are read off validated faces by `word_of_ready` and `bit_of_ready`, and
 `hold_word` gathers a word result's faces into `Hold`.
 -/
@@ -629,27 +632,53 @@ theorem lower_fieldMul {e : Entry} {s : Site} (he : e.lowering = .fieldMul) {t :
     rw [e, ex, ey, face_field, face_field, face_field]
     exact (coef_mul_level t hc hd).symm
 
+/-- On a row where its condition reads a bit, `choose` reads
+the arm the bit picks, whatever the other arm reads on that row. -/
+theorem eval_pick {c x y : Poly} {b : Bool} (hc : Proper c.terms) (ec : eval v c = bit b)
+    (hx : Proper x.terms) (hy : Proper y.terms) :
+    eval v (choose c x y) = eval v (if b then x else y) ∧ Proper (choose c x y).terms := by
+  obtain ⟨e, p⟩ := eval_choose v hc hx hy
+  refine ⟨?_, p⟩
+  rw [e, ec, select_face]
+  cases b <;> rfl
+
 /-- `if` on a bit (`select`): y + c·(x + y) of the arms' word faces and of each pair of their bit
-faces, the face of the arm the bit picks. -/
+faces, the face of the arm the bit picks. Of the other arm it takes the normal form alone. -/
 theorem lower_select {e : Entry} {s : Site} (he : e.lowering = .select) {cb : BitVec 1}
-    {va vb : Graph.Value} (hc : Hold v (s.op 0) (.word 1 cb))
+    {val : Graph.Value} (hc : Hold v (s.op 0) (.word 1 cb))
     (rc : (s.op 0).word.isSome ∨ (s.op 0).bits.length = 1)
-    (ha : Hold v (s.op 1) va) (hb : Hold v (s.op 2) vb) (fa : Fits va) (fb : Fits vb)
-    (wa : va.width = scalarBits e.result) (wb : vb.width = scalarBits e.result)
-    (w0 : 0 < scalarBits e.result)
-    (ra : Ready (s.needWord, s.needBits) va.width (s.op 1))
-    (rb : Ready (s.needWord, s.needBits) vb.width (s.op 2)) :
-    Hold v (lower e s).out (if cb.getLsbD 0 then va else vb) := by
+    (hp : Hold v (s.op (if cb.getLsbD 0 then 1 else 2)) val) (fp : Fits val)
+    (wp : val.width = scalarBits e.result) (w0 : 0 < scalarBits e.result)
+    (rp : Ready (s.needWord, s.needBits) val.width (s.op (if cb.getLsbD 0 then 1 else 2)))
+    (ho : Formed (s.op (if cb.getLsbD 0 then 2 else 1))) :
+    Hold v (lower e s).out val := by
   obtain ⟨ec, pc⟩ := word_of_ready v hc (by norm_num) (by norm_num) rc
   rw [word_one] at ec
-  have ne : ∀ {f : Faces} {w : ℕ}, 0 < w → (f.word.isSome ∨ f.bits.length = w) →
-      f.word.isSome ∨ f.bits ≠ [] := fun hw h => by
-    rcases h with h | h
-    · exact .inl h
-    · right
-      intro hnil
-      rw [hnil, List.length_nil] at h
-      omega
+  have words : s.needWord = true →
+      Proper (s.op 1).wordOf.terms ∧ Proper (s.op 2).wordOf.terms ∧
+        eval v (if cb.getLsbD 0 then (s.op 1).wordOf else (s.op 2).wordOf) = face val := by
+    intro hnw
+    have hne : (s.op (if cb.getLsbD 0 then 1 else 2)).word.isSome ∨
+        (s.op (if cb.getLsbD 0 then 1 else 2)).bits ≠ [] := by
+      rcases rp.2 hnw with h | h
+      · exact .inl h
+      · right
+        intro hnil
+        rw [hnil, List.length_nil] at h
+        omega
+    obtain ⟨ep, pp⟩ := eval_wordOf v hp fp hne
+    cases hbit : cb.getLsbD 0 <;> simp only [hbit, ↓reduceIte, Bool.false_eq_true] at ep pp ho ⊢
+    · exact ⟨ho.wordOf, pp, ep⟩
+    · exact ⟨pp, ho.wordOf, ep⟩
+  have bits : s.needBits = true → ∀ k, k < scalarBits e.result →
+      Proper ((s.op 1).bits.getD k 0).terms ∧ Proper ((s.op 2).bits.getD k 0).terms ∧
+        eval v (if cb.getLsbD 0 then (s.op 1).bits.getD k 0 else (s.op 2).bits.getD k 0) =
+          bit (val.number.testBit k) := by
+    intro hnb k hk
+    obtain ⟨ep, pp⟩ := bitD_of_hold v hp (rp.1 hnb) (wp ▸ hk)
+    cases hbit : cb.getLsbD 0 <;> simp only [hbit, ↓reduceIte, Bool.false_eq_true] at ep pp ho ⊢
+    · exact ⟨ho.bit k, pp, ep⟩
+    · exact ⟨pp, ho.bit k, ep⟩
   simp only [lower, he]
   refine ⟨?_, ?_, ?_⟩
   · intro q hq
@@ -658,35 +687,26 @@ theorem lower_select {e : Entry} {s : Site} (he : e.lowering = .select) {cb : Bi
     | true =>
       simp only [hnw, ↓reduceIte, Option.mem_def, Option.some.injEq] at hq
       subst hq
-      obtain ⟨ea, pa⟩ := eval_wordOf v ha fa (ne (wa ▸ w0) (ra.2 hnw))
-      obtain ⟨eb, pb⟩ := eval_wordOf v hb fb (ne (wb ▸ w0) (rb.2 hnw))
-      obtain ⟨e, p⟩ := eval_choose v pc pa pb
-      refine ⟨?_, p⟩
-      rw [e, ec, ea, eb, select_face]
-      cases cb.getLsbD 0 <;> rfl
+      obtain ⟨pa, pb, ep⟩ := words hnw
+      obtain ⟨e, p⟩ := eval_pick v pc ec pa pb
+      exact ⟨e.trans ep, p⟩
   · cases hnb : s.needBits with
     | false => simp
     | true =>
       intro q hq
       simp only [↓reduceIte, List.mem_map, List.mem_range] at hq
       obtain ⟨k, hk, rfl⟩ := hq
-      have hka : k < va.width := wa ▸ hk
-      have hkb : k < vb.width := wb ▸ hk
-      exact (eval_choose v pc (bitD_of_hold v ha (ra.1 hnb) hka).2
-        (bitD_of_hold v hb (rb.1 hnb) hkb).2).2
+      obtain ⟨pa, pb, -⟩ := bits hnb k hk
+      exact (eval_choose v pc pa pb).2
   · cases hnb : s.needBits with
     | false => exact .inl (by simp)
     | true =>
       simp only [↓reduceIte]
-      refine .inr ⟨?_, fun k hk => ?_⟩
-      · simp only [List.length_map, List.length_range]
-        cases cb.getLsbD 0 <;> simp [wa, wb]
-      · have hk' : k < scalarBits e.result := by simpa using hk
-        obtain ⟨ea, pa⟩ := bitD_of_hold v ha (ra.1 hnb) (wa ▸ hk')
-        obtain ⟨eb, pb⟩ := bitD_of_hold v hb (rb.1 hnb) (wb ▸ hk')
-        simp only [List.getElem_map, List.getElem_range]
-        rw [(eval_choose v pc pa pb).1, ec, ea, eb, select_face]
-        cases cb.getLsbD 0 <;> rfl
+      refine .inr ⟨by rw [List.length_map, List.length_range, wp], fun k hk => ?_⟩
+      have hk' : k < scalarBits e.result := by simpa using hk
+      obtain ⟨pa, pb, ep⟩ := bits hnb k hk'
+      simp only [List.getElem_map, List.getElem_range]
+      exact (eval_pick v pc ec pa pb).1.trans ep
 
 end Values
 

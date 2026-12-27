@@ -217,6 +217,22 @@ theorem mapM_isSome {α β : Type} {f : α → Option β} {l : List α} {r : Lis
     · simp [hb]
     · exact ih hrest x hx
 
+theorem mapM_getElem? {α β : Type} {f : α → Option β} :
+    ∀ {l : List α} {ys : List β}, l.mapM f = some ys →
+      ∀ (j : ℕ) a, l[j]? = some a → ∃ b, ys[j]? = some b ∧ f a = some b
+  | [], ys, h, j, a, ha => by simp at ha
+  | x :: l, ys, h, j, a, ha => by
+    simp only [List.mapM_cons, bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at h
+    obtain ⟨b, hb, bs, hbs, rfl⟩ := h
+    cases j with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at ha
+      subst ha
+      exact ⟨b, rfl, hb⟩
+    | succ j =>
+      simp only [List.getElem?_cons_succ] at ha ⊢
+      exact mapM_getElem? hbs j a ha
+
 theorem sliceOf_spec {ty : Graph.Scalar} {inputs : List Input} {lw : Lowering} {k : ℕ}
     (h : sliceOf ty inputs = some (lw, k)) :
     ∃ start stop total, lw = .index (.slice start stop total) ∧ k = inputs.length - 2 ∧

@@ -24,6 +24,10 @@ the checker gives a value take that value's faces on a row. Each lowering's theo
 of its operands and proves it of its result. `wordOf` reads the word face whichever way the faces
 give it (`eval_wordOf`). Faces read through the table's arena hold the same values wherever
 each symbol takes the value of its node's normal form (`hold_through`, `eval_wordOf_through`).
+
+A select also reads the faces of the arm its bit does not pick, whose value G's run may never
+give. Of those faces a template needs the normal form alone (`Formed`). Faces that hold a value
+have it (`Hold.formed`), and reading them through the arena keeps it (`Formed.through`).
 -/
 
 @[expose] public section
@@ -105,6 +109,13 @@ theorem proper_chainIn {c : ℕ → Poly} (hc : ∀ j, Proper (c j).terms) (k : 
   | zero => intro x hx; cases hx
   | succ k => intro x hx; cases hx; exact hc k
 
+theorem proper_getD {l : List Poly} (h : ∀ p ∈ l, Proper p.terms) (k : ℕ) :
+    Proper (l.getD k 0).terms := by
+  rw [List.getD_eq_getElem?_getD]
+  cases hk : l[k]? with
+  | none => exact fun _ hm => by cases hm
+  | some p => exact h p (List.mem_of_getElem? hk)
+
 theorem eval_choose {c x y : Poly} (hc : Proper c.terms) (hx : Proper x.terms)
     (hy : Proper y.terms) :
     eval v (choose c x y) = eval v y + eval v c * (eval v x + eval v y) ∧
@@ -172,8 +183,8 @@ theorem pack_testBit {n c : ℕ} (hn : n ≤ 256) (hc : c < 2 ^ n) :
   intro k hk
   simp [hk]
 
-/-- `wordOf` reads the value's word face, from the word where the faces give one and from the
-bits packed where they give bits alone. -/
+/-- `wordOf` reads the value's word face, from the word where the
+faces give one and from the bits packed where they give bits alone. -/
 theorem eval_wordOf (v : ℕ → GF256) {f : Faces} {val : Graph.Value} (h : Hold v f val)
     (hv : Fits val) (hne : f.word.isSome ∨ f.bits ≠ []) :
     eval v f.wordOf = face val ∧ Proper f.wordOf.terms := by
@@ -196,6 +207,38 @@ theorem eval_wordOf (v : ℕ → GF256) {f : Faces} {val : Graph.Value} (h : Hol
     intro k hk'
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (hlen ▸ hk'), Option.getD_some,
       hk k (hlen ▸ hk')]
+
+/-- Faces in normal form whatever row reads them, each of their polynomials, with at most 256
+bits. A template asks no more of faces whose value it does not read on the row it stands on. -/
+def Formed (f : Faces) : Prop :=
+  (∀ p ∈ f.word, Proper p.terms) ∧ (∀ p ∈ f.bits, Proper p.terms) ∧ f.bits.length ≤ 256
+
+theorem Hold.formed {v : ℕ → GF256} {f : Faces} {val : Graph.Value} (h : Hold v f val)
+    (hv : Fits val) : Formed f := by
+  obtain ⟨hw, hb, hbits⟩ := h
+  refine ⟨fun p hp => (hw p hp).2, hb, ?_⟩
+  rcases hbits with h0 | ⟨hlen, -⟩
+  · rw [h0]
+    exact Nat.zero_le _
+  · exact hlen ▸ hv.2
+
+theorem Formed.wordOf {f : Faces} (h : Formed f) : Proper f.wordOf.terms := by
+  obtain ⟨hw, hb, hlen⟩ := h
+  cases hword : f.word with
+  | some p => simpa [Faces.wordOf, hword] using hw p (by rw [hword]; rfl)
+  | none => simpa [Faces.wordOf, hword] using (eval_pack (fun _ => 0) f.bits hlen hb).2
+
+theorem Formed.bit {f : Faces} (h : Formed f) (k : ℕ) : Proper (f.bits.getD k 0).terms := by
+  obtain ⟨-, hb, -⟩ := h
+  exact proper_getD hb k
+
+theorem Formed.through {f : Faces} (h : Formed f) (ar : Arena) : Formed (f.through ar) := by
+  obtain ⟨hw, hb, hlen⟩ := h
+  refine ⟨fun p hp => ?_, fun p hp => ?_, by simpa [Faces.through] using hlen⟩
+  · obtain ⟨q, hq, rfl⟩ := Option.mem_map.mp hp
+    exact symbolOf_proper ar (hw q hq)
+  · obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hp
+    exact symbolOf_proper ar (hb q hq)
 
 /-- Faces hold a value read through the arena exactly where they hold it,
 on a row where each symbol takes the value of its node's normal form. -/

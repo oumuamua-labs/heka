@@ -61,13 +61,6 @@ end Gates
 
 section Chains
 
-theorem proper_getD {l : List Poly} (h : ∀ p ∈ l, Proper p.terms) (k : ℕ) :
-    Proper (l.getD k 0).terms := by
-  rw [List.getD_eq_getElem?_getD]
-  cases hk : l[k]? with
-  | none => exact fun _ hm => by cases hm
-  | some p => exact h p (List.mem_of_getElem? hk)
-
 theorem eval_chainStep (borrow : Bool) {x y : Poly} (c : Option Poly) (hx : Proper x.terms)
     (hy : Proper y.terms) (hc : ∀ p ∈ c, Proper p.terms) :
     eval v (chainStep borrow x y c) =
