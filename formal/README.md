@@ -64,10 +64,17 @@ and no bound lets a wrong one through. `heka-check` sets the bound to the bytes 
 4. Every value G's run depends on is constrained on the rows where G computes it and is in place
    on each row where it is read, carried there by copies or, where it is a fixed column of G, held
    there by the columns Π fixes for it, every one of those rows inside its block.
-5. Buses tie each call to one block of its callee.
-6. A native's chiplet is the table its crate's `formal/` proves.
-7. The boundaries bind the public values to the cells that hold G's public vector.
-8. All of this holds at every height the verifier admits.
+5. Buses tie each call to one block of its callee, on its results
+   and on each argument but those passed by tape (item 6).
+6. G's run lays the circuit's inputs out on a tape of slots, and each slot that a cell
+   reads has one value on the trace. One cell reads the slot, or two cells do and
+   a bus holds the two equal. An argument that a call passes by tape takes no cell in
+   its caller and is read in the input cell of its callee, in the block that answers
+   the call. A slot that no cell reads, as that of such an argument on a pass its
+   call does not run on, takes a value of its reader's type that only the run reads.
+7. A native's chiplet is the table its crate's `formal/` proves.
+8. The boundaries bind the public values to the cells that hold G's public vector.
+9. All of this holds at every height the verifier admits.
 
 ## What is proved
 
@@ -79,10 +86,11 @@ and no bound lets a wrong one through. `heka-check` sets the bound to the bytes 
   `heka/Heka/Certificate.lean`). Π decodes through hekate's `Hekate.Preimage`.
 - The run's builtins compute the meaning the lowerings are proved against (`heka/Heka/Run.lean`).
   `stage-run` runs G on test inputs, and `hkc test --stage-run` holds hkc's evaluator to it.
-- The proof of the end theorem (`heka/Heka/Sound/`) builds G's run from the trace: on each seat the
-  checker accepts, every step of the run agrees with the trace (`Held/`), each call meets its
-  callee's block on Π's buses, and the tables run by induction on the fuel the checker requires
-  (`Runs.lean`).
+- The proof of the end theorem (`heka/Heka/Sound/`) builds G's run from the trace.
+  On each seat the checker accepts, every step of the run agrees with the trace
+  (`Held/`), the run's inputs are a tape whose slots hold what their readers' cells
+  hold (`MainTape.lean`), each call meets the block of its callee that answers it,
+  and the tables run by induction on the fuel the checker requires (`Runs.lean`).
 
 ## In the build
 
@@ -137,10 +145,10 @@ rechecks each of them with the pinned build.
 9. `tools/reproducible.sh`: two clean builds of `heka-check` are equal byte for byte and match the
    pin, built against the hekate model the pin names.
 10. `tools/versions.py`: heka's hekate dependencies are the releases the models transcribe, from
-    crates.io or a clean checkout of the model's own tree.
+    crates.io, a clean checkout of the model's own tree or the commit that checkout stands at.
 
-Step 8 reads the instances `hkc build` writes. From a clone of heka with hekate at its tag `v0.40.0`
-beside it, run from `heka/formal`:
+Step 8 reads the instances `hkc build` writes. From a clone of heka with hekate at
+commit `9f5ae40eba9ed1ac70672c2206b81e57b8513df5` beside it, run from `heka/formal`:
 
 ```sh
 lake exe cache get
