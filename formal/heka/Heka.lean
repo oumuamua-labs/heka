@@ -40,6 +40,7 @@ public import Heka.Sound.Dispatch
 public import Heka.Sound.Endpoints
 public import Heka.Sound.Faces
 public import Heka.Sound.Fits
+public import Heka.Sound.Formed
 public import Heka.Sound.Frames
 public import Heka.Sound.Gated
 public import Heka.Sound.Held
@@ -57,6 +58,7 @@ public import Heka.Sound.Held.Streams
 public import Heka.Sound.Hints
 public import Heka.Sound.Index
 public import Heka.Sound.Keys
+public import Heka.Sound.Lanes
 public import Heka.Sound.Link
 public import Heka.Sound.Local
 public import Heka.Sound.Loop
@@ -71,6 +73,7 @@ public import Heka.Sound.NativeLink
 public import Heka.Sound.NodeStep
 public import Heka.Sound.Nodes
 public import Heka.Sound.PairLink
+public import Heka.Sound.Passed
 public import Heka.Sound.Passes.Accepted
 public import Heka.Sound.Passes.Copies
 public import Heka.Sound.Passes.Frames
@@ -82,6 +85,8 @@ public import Heka.Sound.Passes.Stable
 public import Heka.Sound.Poly
 public import Heka.Sound.Program
 public import Heka.Sound.Publics
+public import Heka.Sound.Ranks
+public import Heka.Sound.Readers
 public import Heka.Sound.Reads
 public import Heka.Sound.Rows
 public import Heka.Sound.Runs
@@ -91,6 +96,10 @@ public import Heka.Sound.Steps
 public import Heka.Sound.Sweep
 public import Heka.Sound.Table
 public import Heka.Sound.Tape
+public import Heka.Sound.TapeBus
+public import Heka.Sound.TapeLanes
+public import Heka.Sound.TapeWalk
+public import Heka.Sound.TapeWants
 public import Heka.Sound.Theorems
 public import Heka.Sound.Total
 public import Heka.Sound.Tree

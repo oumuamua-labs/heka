@@ -16,16 +16,18 @@ every trace Π satisfies holds a run of G that publishes the trace's public vect
 Where G also has no hint, that run takes no choice (`deterministic`). Both follow from one run of
 G, which we build from the trace (`main_run`).
 
-The inputs of the run come from the main table's seat. Its trace holds a tape laid out from some
-list of inputs, each a value of the type the main table reads it at, as the run requires, and the
-tape's public inputs, split into limbs, are the values of their cells (`Held.Seat.main_tape`). The
-boundaries bind the public vector to cells (`Held.Seat.boundaries_pub`), and these are the
-inputs' cells followed by the cells of the publishes (`slots_split`). The main table runs at the
-fuel G's run starts with, and the values it publishes, split into limbs, are the values of the
-publishes' cells (`Held.Seat.top_published`). G's run returns its public inputs followed by its
-publishes (`run_eq`, `publicInputs_map`). Their limbs are therefore the values of all the bound
-cells in order, which is the trace's public vector. Where G has no hint, the run leaves its list
-of choices as it found it, and it took none (`run_keeps`).
+The inputs of the run come from the main table's seat. Its trace holds a tape laid out
+from some list of inputs, each a value of the type the main table reads it at, as the run
+requires, and the tape's public inputs, split into limbs, are the values of their cells
+(`Held.Seat.main_tape`). The same tape gives each callee the values the main table's calls
+pass it by tape (`Held.PassedHeld`), which the run of those calls reads. The boundaries
+bind the public vector to cells (`Held.Seat.boundaries_pub`), and these are the inputs'
+cells followed by the cells of the publishes (`slots_split`). The main table runs at
+the fuel G's run starts with, and the values it publishes, split into limbs, are the values
+of the publishes' cells (`Held.Seat.top_published`). G's run returns its public inputs
+followed by its publishes (`run_eq`, `publicInputs_map`). Their limbs are therefore
+the values of all the bound cells in order, which is the trace's public vector. Where G has
+no hint, the run leaves its list of choices as it found it, and it took none (`run_keeps`).
 -/
 
 @[expose] public section
@@ -114,7 +116,8 @@ theorem main_run {g : Graph} {π : Program} {c : Certificate}
   have hidx0 : H.env.index = 0 := by rw [hS.index_eq, he0]
   have hpl := placed_getElem? g h0lt
   have htab : H.env.table = g.tables[0] := by rw [hS.table_eq, he0]
-  obtain ⟨inputs, htape, hfit, htyped, vals, hvals, hincells⟩ := hS.main_tape hidx0
+  obtain ⟨inputs, htape, hpassed, hfit, htyped, vals, hvals, hincells⟩ :=
+    hS.main_tape hcheck hsat hidx0
   have hbase : H.env.base.nodes = (base g 0).nodes := by rw [hS.base_eq, he0]
   have hinputs : (inputs.all Graph.Value.fits &&
       Graph.tapeTyped ⟨g.tables[0], (base g 0).nodes, (base g 0).loops⟩
@@ -124,8 +127,8 @@ theorem main_run {g : Graph} {π : Program} {c : Certificate}
   obtain ⟨inParts, entries, pubParts, hsplit, hin, hwalk, hcells⟩ :=
     slots_split hS.facts.context hS.facts.classesOk hS.facts.loopsLen
       (congrArg Env.classIndex hS.facts.envOf) hslots
-  obtain ⟨cs, X, hrun, hX⟩ := hS.top_published hcheck hsat hidx0 hpl htape (fueled_main hfuel)
-    ⟨#[], #[], #[], []⟩ hwalk
+  obtain ⟨cs, X, hrun, hX⟩ := hS.top_published hcheck hsat hidx0 hpl htape hpassed
+    (fueled_main hfuel) ⟨#[], #[], #[], []⟩ hwalk
   obtain ⟨results, hrun0⟩ := hrun []
   simp only [List.append_nil] at hrun0
   have hvals' : ((g.tables[0].nodes.filterMap fun node =>
