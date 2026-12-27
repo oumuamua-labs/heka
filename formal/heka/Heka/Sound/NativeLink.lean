@@ -53,16 +53,16 @@ theorem laneSlots_flatten :
   rw [List.map_eq_flatMap]
   rfl
 
-/-- On a program `check` accepts, an endpoint of Π that answers on the Keccak chiplet's bus is the
-linking endpoint of a table that `natives` accepts, which `sameTable` holds to the chiplet's table
-at some count of blocks. No seat answers on that bus, because a seat answers only on its own
-table's buses. -/
+/-- On a program `check` accepts, an endpoint of Π that answers on the Keccak chiplet's
+bus is the linking endpoint of a table that `natives` accepts, which `sameTable` holds
+to the chiplet's table at some count of blocks. No seat answers on that bus, because
+a seat answers only on its own table's buses and binds its lanes on the tape bus. -/
 theorem native_response {g : Graph} {π : Program} {c : Certificate}
     (hcheck : check g π c cutBound = .ok ()) (h : Heights) {p : Placed} (hp : p ∈ π.placed h)
     (hb : p.busId = HekateKeccak.busId) (hs : p.spec.rankSide = some .response) :
     ∃ blocks, sameTable p.index p.table (HekateKeccak.table blocks) = .ok () ∧
       p.spec = HekateKeccak.linkingSpec := by
-  obtain ⟨-, -, -, -, taken, hnat, -, -, hprog⟩ := check_ok hcheck
+  obtain ⟨-, -, -, -, taken, hnat, -, -, rs, -, hwalk, -, -, -⟩ := check_ok hcheck
   rw [placed_eq] at hp
   obtain ⟨x, hx, hpx⟩ := List.mem_flatMap.mp hp
   obtain ⟨q, hq, rfl⟩ := List.getElem_of_mem hx
@@ -80,40 +80,46 @@ theorem native_response {g : Graph} {π : Program} {c : Certificate}
     obtain ⟨-, rfl⟩ := hmem
     exact ⟨blocks, hsame, rfl⟩
   · exfalso
-    obtain ⟨runs, hrun⟩ := hprog q h1 ht
+    obtain ⟨a, ha, before, -, -, hrun⟩ := hwalk.program h1 ht
     obtain ⟨e, he', hee⟩ := List.getElem_of_mem hmem
-    obtain ⟨_, _, _, hseats⟩ := program_tiles hrun
+    obtain ⟨_, _, _, rsq, hrl, -, -, -, hseats⟩ := program_tiles hrun
     obtain ⟨i, hi, hlo, hhi⟩ := seat_cover hrun he'
-    obtain ⟨calls, hc⟩ := hseats i hi
-    obtain ⟨-, -, -, hrec, -, -, -, -, nc, lcs, cl, opens, -, -, hadm, hord, hlcs, -, -,
+    obtain ⟨seen, -, hc⟩ := hseats i hi (by rw [hrl]; exact hi)
+    obtain ⟨links, -, -, -, -, hrec, -, -, -, -, nc, lcs, cl, opens, -, -, hadm, hord, hlcs, -, -,
       -, -, -, -, -, -, hbusOk, -⟩ := checkSeat_ok hc
-    obtain ⟨reqs, ans, hreqs, hans, hnext, hall⟩ :=
+    obtain ⟨reqs, ans, hreqs, hans, hnext, hall, hlane⟩ :=
       seat_endpoint hbusOk rfl hlcs (records_loops hrec) rfl hord hadm
     obtain ⟨k, rfl⟩ : ∃ k, e = (seated (Context.of g).graph c q)[i].offsets.endpoints + k :=
       ⟨e - (seated (Context.of g).graph c q)[i].offsets.endpoints, by omega⟩
-    have hk : k < (reqs.flatMap (·.1) ++ ans).length := by omega
-    obtain ⟨he'', hend⟩ := hall k hk
-    obtain ⟨hbus₀, -, -, -, hside₀, -⟩ := endpoint_ok hend
     simp only at hee
-    rw [hee] at hbus₀ hside₀
-    simp only at hbus₀ hside₀ hb hs
-    rw [hs, Option.some.injEq] at hside₀
-    have hm : nativeOf "heka_std::keccak::F1600".toList = some keccak := by simp [nativeOf]
-    rcases List.mem_append.mp (List.getElem_mem hk) with hw | hw
-    · obtain ⟨r, hr, hwr⟩ := List.mem_flatMap.mp hw
-      obtain ⟨x, -, hrq⟩ := mapM_ok_mem hreqs r hr
-      obtain ⟨callee, -, hallr⟩ := requests_buses hrq
-      rw [(hallr _ hwr).1] at hside₀
-      cases hside₀
-    · obtain ⟨-, -, hbw⟩ := answers_buses hans _ hw
-      rw [← hbus₀, hb] at hbw
-      have hapart := native_apart
-        (y := (seatEnv (Context.of g) (seated (Context.of g).graph c q)[i] lcs).table.name)
-        hm
-      rcases hbw with hbw | hbw | hbw
-      · exact hapart.1 hbw
-      · exact hapart.2.1 hbw
-      · exact hapart.2.2 hbw
+    by_cases hk : k < (reqs.flatMap (·.1) ++ ans).length
+    · obtain ⟨he'', hend⟩ := hall k hk
+      obtain ⟨hbus₀, -, -, -, hside₀, -⟩ := endpoint_ok hend
+      rw [hee] at hbus₀ hside₀
+      simp only at hbus₀ hside₀ hb hs
+      rw [hs, Option.some.injEq] at hside₀
+      have hm : nativeOf "heka_std::keccak::F1600".toList = some keccak := by simp [nativeOf]
+      rcases List.mem_append.mp (List.getElem_mem hk) with hw | hw
+      · obtain ⟨r, hr, hwr⟩ := List.mem_flatMap.mp hw
+        obtain ⟨x, -, hrq⟩ := mapM_ok_mem hreqs r hr
+        obtain ⟨callee, -, hallr⟩ := requests_buses hrq
+        rw [(hallr _ hwr).1] at hside₀
+        cases hside₀
+      · obtain ⟨-, -, hbw⟩ := answers_buses hans _ hw
+        rw [← hbus₀, hb] at hbw
+        have hapart := native_apart
+          (y := (seatEnv (Context.of g) (seated (Context.of g).graph c q)[i] lcs).table.name)
+          hm
+        rcases hbw with hbw | hbw | hbw
+        · exact hapart.1 hbw
+        · exact hapart.2.1 hbw
+        · exact hapart.2.2 hbw
+    · obtain ⟨m, rfl⟩ : ∃ m, k = (reqs.flatMap (·.1) ++ ans).length + m :=
+        ⟨k - (reqs.flatMap (·.1) ++ ans).length, by omega⟩
+      obtain ⟨he'', hbd⟩ := hlane m (by omega)
+      obtain ⟨hbus', -⟩ := bindDemand_ok hbd
+      rw [hee] at hbus'
+      exact (tape_apart (y := [])).2.2.2 (hbus'.symm.trans hb)
 
 /-- On a table that `sameTable` holds to the chiplet's at `blocks` blocks, the Keccak chiplet's
 linking endpoint emits the first and last rows of each block, block by block. -/
@@ -142,14 +148,15 @@ theorem native_link {g : Graph} {π : Program} {c : Certificate}
     (hcheck : check g π c cutBound = .ok ())
     {h : Heights} {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π h pub T)
     {q i : ℕ} (hi : i < (seated g c q).length)
-    {lcs : Array LoopClasses} (hlcs : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs)
+    {lcs : Array LoopClasses}
+    (hlcs : SeatClasses (Context.of g) c π cutBound q i (seated g c q)[i] lcs)
     {reqs : List (List Wanted × ℕ)}
     (hreqs : (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
       requests (seatEnv (Context.of g) (seated g c q)[i] lcs) (seated g c q)[i].body
         (seated g c q)[i].offsets (seated g c q)[i].height x.1
         ((seatEnv (Context.of g) (seated g c q)[i] lcs).base.calls + x.2)) = .ok reqs)
     {ci : ℕ} (hcr : ci < reqs.length) {resSl : List (List Slot)} {L : List ℕ} {a : ℕ}
-    (hes : reqs[ci].1 = [⟨HekateKeccak.busId, .request, resSl.flatten,
+    (hes : reqs[ci].1 = [⟨HekateKeccak.busId, .request, resSl.flatten, 0,
       everyBlock (seated g c q)[i].height (L.flatMap fun r => [r + a, r + a + 1])⟩])
     {blk jq : ℕ} (hblk : blk < (seated g c q)[i].height.blocks) (hjq : jq < L.length) :
     ∃ (hq : q < (tableList π h).length) (j : ℕ) (hj : j < (π.placed h).length) (blocks k : ℕ),
@@ -189,7 +196,8 @@ theorem native_link {g : Graph} {π : Program} {c : Certificate}
       HekateKeccak.busId ≠ String.ofList U ++ "::ret" :=
     fun U => ⟨(native_apart (y := U) hm).1, (native_apart (y := U) hm).2.1⟩
   have hreqEven : Even (rankBase (π.placed h) jk HekateKeccak.busId .request) :=
-    rankBase_even (placed_even hcheck h hbusNot) jk
+    rankBase_even
+      (placed_even hcheck h hbusNot fun h' => (tape_apart (y := [])).2.2.2 h'.symm) jk
   have hrespEven : ∀ jj, Even (rankBase (π.placed h) jj HekateKeccak.busId .response) :=
     rankBase_even fun p hp hpb hps => by
       obtain ⟨bl, hs, hsp⟩ := native_response hcheck h hp hpb hps
@@ -289,7 +297,7 @@ theorem native_link {g : Graph} {π : Program} {c : Certificate}
     trivial
   have hplainR : ∀ s ∈ resSl.flatten, plainSlot s := by
     obtain ⟨x, -, hrq⟩ := mapM_ok_mem hreqs reqs[ci] (List.getElem_mem hcr)
-    have := requests_plain hrq ⟨HekateKeccak.busId, .request, resSl.flatten,
+    have := requests_plain hrq ⟨HekateKeccak.busId, .request, resSl.flatten, 0,
       everyBlock (seated g c q)[i].height (L.flatMap fun r => [r + a, r + a + 1])⟩
       (by simp only [List.get_eq_getElem, hes]; exact List.mem_singleton_self _)
     exact this

@@ -34,15 +34,16 @@ runs at a fuel when, on every tape of inputs its trace holds, G's run of it succ
 slots hold each result whole on the row where the results are ready (`Held.Runs`). That row is
 where the caller reads the results. The top block starts on the fresh run `runTable` makes, which
 meets the premises of `Sim.top_block` (`Held.Seat.top_premises`). Each call steps by the induction
-hypothesis, since the table it calls needs less than its caller. A table function must also leave
-the publics as they were, and it does, because the checker refuses a publish outside the main
-table (`boundaries_publish`).
+hypothesis, since the table it calls needs less than its caller, and it passes nothing by tape
+(`Held.Seat.passedHeld_function`). A table function must also leave the publics as they were,
+and it does, because the checker refuses a publish outside the main table (`boundaries_publish`).
 
-The main table runs in the same way. G's run starts it with at least its need (`fueled_main`), and
-its calls step by `Held.Seat.runs`. The values it publishes, split into limbs, are the values of
-the cells `slots` reads each publish off, in the order G's run makes the publishes
-(`Held.Seat.top_published`). The boundaries bind these cells to the public vector, which the end
-theorems then read off this run.
+The main table runs in the same way, on a tape that also gives the callees what its
+calls pass by tape (`Held.PassedHeld`). G's run starts it with at least its need
+(`fueled_main`), and its calls step by `Held.Seat.runs`. The values it publishes,
+split into limbs, are the values of the cells `slots` reads each publish off, in
+the order G's run makes the publishes (`Held.Seat.top_published`). The boundaries
+bind these cells to the public vector, which the end theorems then read off this run.
 -/
 
 @[expose] public section
@@ -325,7 +326,7 @@ theorem Held.Seat.runs {g : Graph} {π : Program} {c : Certificate} {hs : Height
     have hcall : ∀ f'', C ≤ f'' → ∀ sc q0 it, H.env.frames.at sc q0 = some it →
         (H.sim g pl tape).CallStep f'' sc q0 it := by
       intro f'' hCf sc q0 it hit
-      refine hS.callStep hcheck hsat hpl tape
+      refine hS.callStep hcheck hsat hpl tape (hS.passedHeld_function hcheck hsat h0 tape)
         (fun cl hcl qu iu Hu hSu hidx hne plu hplu => ?_) hit
       have hn := hcalls cl hcl
       exact ih qu iu Hu hSu hne (by rw [hidx]; omega) plu hplu f'' (by rw [hidx]; omega)
@@ -410,14 +411,16 @@ theorem Held.Seat.runs {g : Graph} {π : Program} {c : Certificate} {hs : Height
       subst ho
       exact ⟨v, hot, hfit, hwhole⟩
 
-/-- On a program `check` accepts and a trace Π satisfies, the main table's seat runs at every fuel
-that covers its need. The values it appends to the publics, split into limbs, are the values of
-the cells `slots` reads each publish off, in the order `walk` lists the publishes. -/
+/-- On a program `check` accepts and a trace Π satisfies, the main table's seat runs at every
+fuel that covers its need, on a tape its trace holds that gives the callees what its calls pass by
+tape (`Held.PassedHeld`). The values it appends to the publics, split into limbs, are the values
+of the cells `slots` reads each publish off, in the order `walk` lists the publishes. -/
 theorem Held.Seat.top_published {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
     {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
     (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     (h0 : H.env.index = 0) {pl : Graph.Placed} (hpl : g.placed[0]? = some pl)
-    {tape : List (Option Graph.Value)} (htape : H.TapeHeld tape) {f : ℕ}
+    {tape : List (Option Graph.Value)} (htape : H.TapeHeld tape)
+    (hpassed : Held.PassedHeld g π c cutBound hs pub T H tape) {f : ℕ}
     (hf : ((needs g)[0]?).getD 0 ≤ f) (r : Graph.Run) {entries : List Walk}
     (hwalk : walk H.env (H.env.table.loops.length + 1) none 0 H.env.base.nodes
       (H.env.base.nodes + H.env.table.nodes.length) = .ok entries) :
@@ -441,7 +444,7 @@ theorem Held.Seat.top_published {g : Graph} {π : Program} {c : Certificate} {hs
   have hcall : ∀ f'', C ≤ f'' → ∀ sc q0 it, H.env.frames.at sc q0 = some it →
       (H.sim g pl tape).CallStep f'' sc q0 it := by
     intro f'' hCf sc q0 it hit
-    refine hS.callStep hcheck hsat hpl' tape
+    refine hS.callStep hcheck hsat hpl' tape hpassed
       (fun cl hcl qu iu Hu hSu hidx hne plu hplu => ?_) hit
     have hn := hcalls cl hcl
     exact Held.Seat.runs hcheck hsat _ qu iu Hu hSu hne le_rfl plu hplu f''

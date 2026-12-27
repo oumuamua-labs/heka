@@ -20,13 +20,14 @@ answer keys its opened states on its loop's opening row and on the row where the
 (`answers_pair`). We show that the two emits of one run meet the two rows of one block of the
 answer (`pair_link`).
 
-An ordered bus pairs each emit of a request with the emit of the bus's one answer at the same rank
-(`request_answered`). The answer emits two rows per block, which puts the rows of block `k` at
-ranks `2k` and `2k + 1`. A request's ranks start at the count of emits of the requests before it
-on the bus. Every request on a bus other than an `args` or `ret` bus emits an even count, because
-each run of its call emits twice (`wanted_even`, `table_even`, `placed_even`). The Keccak
-chiplet's endpoint does not break this count, since it answers. Every request's first rank is
-therefore even (`rankBase_even`), and the two emits of one run land on one block.
+An ordered bus pairs each emit of a request with the emit of the bus's one answer at the same
+rank (`request_answered`). The answer emits two rows per block, which puts the rows of block
+`k` at ranks `2k` and `2k + 1`. A request's ranks start at the count of emits of the requests
+before it on the bus. Every request on a bus other than the tape bus and the `args` and
+`ret` buses emits an even count, because each run of its call emits twice (`wanted_even`,
+`table_even`, `placed_even`). The endpoints of a seat's lanes sit on the tape bus, and
+the Keccak chiplet's endpoint does not break this count, since it answers. Every request's
+first rank is therefore even (`rankBase_even`), and the two emits of one run land on one block.
 
 The step also needs the arguments in the call's result cells on the call's row, where the request
 reads them. The rows a request emits on lie on its trace (`request_rows_lt`), where the roots
@@ -170,7 +171,8 @@ request, an emit of its ordered selector, lies below the table's height. -/
 theorem request_rows_lt {g : Graph} {π : Program} {c : Certificate}
     (hcheck : check g π c cutBound = .ok ()) {h : Heights} {pub : List GF256}
     {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π h pub T) {q i : ℕ} (hi : i < (seated g c q).length)
-    {lcs : Array LoopClasses} (hlcs : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs)
+    {lcs : Array LoopClasses}
+    (hlcs : SeatClasses (Context.of g) c π cutBound q i (seated g c q)[i] lcs)
     {reqs : List (List Wanted × ℕ)}
     (hreqs : (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
       requests (seatEnv (Context.of g) (seated g c q)[i] lcs) (seated g c q)[i].body
@@ -236,46 +238,53 @@ theorem wanted_even {env : Env} {b : Certificate.Body} {o : Certificate.Offsets}
   · rw [(answers_buses hans w hw).2.1] at hs
     cases hs
 
-/-- A table `program` accepts: each request it carries on a bus that is no table's `args` or
-`ret` bus emits an even count of times, at any height its shapes are read at. -/
+/-- Each request of a table `program` accepts, on a bus that is neither the tape
+bus nor a table's `args` or `ret` bus, emits an even count of times at any height
+its shapes are read at. The endpoints of its seats' lanes sit on the tape bus. -/
 theorem table_even {cx : Context} (hcx : cx = Context.of cx.graph) {c : Certificate}
-    {declared q : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (hprog : program cx c declared q t cutBound = .ok runs) (n : ℕ)
+    {declared q : ℕ} {t : Table} {before : List PassedStream}
+    {out : List (ℕ × ℕ × ℕ) × List Lane × List PassedStream}
+    (hprog : program cx c declared q t before cutBound = .ok out) (n : ℕ)
     {bus : String} (hbus : ∀ U : List Char, bus ≠ String.ofList U ++ "::args" ∧
-      bus ≠ String.ofList U ++ "::ret") :
+      bus ≠ String.ofList U ++ "::ret") (htape : bus ≠ tapeBus cx) :
     ∀ x ∈ t.buses, x.1 = bus → x.2.rankSide = some .request →
       Even (emitRows n (x.2.selector.bind t.pin)).length := by
   intro x hx hb hs
   obtain ⟨e, he, rfl⟩ := List.getElem_of_mem hx
-  obtain ⟨_, _, _, hseats⟩ := program_tiles hprog
+  obtain ⟨_, _, _, rsq, hrl, -, -, -, hseats⟩ := program_tiles hprog
   obtain ⟨i, hi, hlo, hhi⟩ := seat_cover hprog he
-  obtain ⟨calls, hc⟩ := hseats i hi
-  obtain ⟨-, -, -, hrec, -, -, -, -, nc, _, cl, opens, -, -, hadm, hord, hlcs, -, -, -,
-    -, -, -, -, -, hbusOk, -⟩ := checkSeat_ok hc
-  obtain ⟨reqs, ans, hreqs, hans, hnext, hall⟩ :=
+  obtain ⟨seen, -, hc⟩ := hseats i hi (by rw [hrl]; exact hi)
+  obtain ⟨links, -, -, -, -, hrec, -, -, -, -, nc, lcs, cl, opens, -, -, hadm, hord, hlcs,
+    -, -, -, -, -, -, -, -, hbusOk, -⟩ := checkSeat_ok hc
+  obtain ⟨reqs, ans, hreqs, hans, hnext, hall, hlane⟩ :=
     seat_endpoint hbusOk hcx hlcs (records_loops hrec) rfl hord hadm
   obtain ⟨k, rfl⟩ : ∃ k, e = ((seated cx.graph c q)[i]).offsets.endpoints + k :=
     ⟨e - ((seated cx.graph c q)[i]).offsets.endpoints, by omega⟩
-  have hk : k < (reqs.flatMap (·.1) ++ ans).length := by omega
-  obtain ⟨he', hend⟩ := hall k hk
-  obtain ⟨hbus₀, -, -, -, hside₀, c₀, shape₀, hsel₀, -, -, hpin₀, hbd₀, -, hrows₀⟩ :=
-    endpoint_ok hend
-  rw [hsel₀, Option.bind_some, hpin₀, emitRows_bounded hbd₀ n nc, hrows₀]
-  refine wanted_even hreqs hans hbus _ (List.getElem_mem hk) (by rw [← hbus₀]; exact hb) ?_
-  rw [hs] at hside₀
-  exact (Option.some.inj hside₀).symm
+  by_cases hk : k < (reqs.flatMap (·.1) ++ ans).length
+  · obtain ⟨he', hend⟩ := hall k hk
+    obtain ⟨hbus₀, -, -, -, hside₀, c₀, shape₀, hsel₀, -, -, hpin₀, hbd₀, -, hrows₀⟩ :=
+      endpoint_ok hend
+    rw [hsel₀, Option.bind_some, hpin₀, emitRows_bounded hbd₀ n nc, hrows₀]
+    refine wanted_even hreqs hans hbus _ (List.getElem_mem hk) (by rw [← hbus₀]; exact hb) ?_
+    rw [hs] at hside₀
+    exact (Option.some.inj hside₀).symm
+  · obtain ⟨m, rfl⟩ : ∃ m, k = (reqs.flatMap (·.1) ++ ans).length + m :=
+      ⟨k - (reqs.flatMap (·.1) ++ ans).length, by omega⟩
+    obtain ⟨he', hbd⟩ := hlane m (by omega)
+    obtain ⟨hbus', -⟩ := bindDemand_ok hbd
+    exact absurd (hb.symm.trans hbus') htape
 
 theorem linkingSpec_response : HekateKeccak.linkingSpec.rankSide = some .response := rfl
 
-/-- On a program `check` accepts, at any heights: each request of Π on a bus that is no table's
-`args` or `ret` bus emits an even count of times. -/
+/-- On a program `check` accepts, each request of Π on a bus that is neither the tape
+bus nor a table's `args` or `ret` bus emits an even count of times, at any heights. -/
 theorem placed_even {g : Graph} {π : Program} {c : Certificate}
     (hcheck : check g π c cutBound = .ok ())
     (h : Heights) {bus : String} (hbus : ∀ U : List Char, bus ≠ String.ofList U ++ "::args" ∧
-      bus ≠ String.ofList U ++ "::ret") :
+      bus ≠ String.ofList U ++ "::ret") (htape : bus ≠ tapeBus (Context.of g)) :
     ∀ p ∈ π.placed h, p.busId = bus → p.spec.rankSide = some .request → Even p.emits := by
   intro p hp hb hs
-  obtain ⟨-, -, -, -, taken, hnat, -, -, hprog⟩ := check_ok hcheck
+  obtain ⟨-, -, -, -, taken, hnat, -, -, rs, -, hw, -, -, -⟩ := check_ok hcheck
   rw [placed_eq] at hp
   obtain ⟨x, hx, hpx⟩ := List.mem_flatMap.mp hp
   obtain ⟨q, hq, rfl⟩ := List.getElem_of_mem hx
@@ -293,8 +302,8 @@ theorem placed_even {g : Graph} {π : Program} {c : Certificate}
     obtain ⟨-, rfl⟩ := hmem
     rw [linkingSpec_response] at hs
     cases hs
-  · obtain ⟨runs, hrun⟩ := hprog q h1 ht
-    exact table_even rfl hrun _ hbus _ hmem hb hs
+  · obtain ⟨a, ha, before, -, -, hrun⟩ := hw.program h1 ht
+    exact table_even rfl hrun _ hbus htape _ hmem hb hs
 
 theorem rankBase_even {ps : List Placed} {b : String} {s : Side}
     (h : ∀ p ∈ ps, p.busId = b → p.spec.rankSide = some s → Even p.emits) (k : ℕ) :
@@ -339,7 +348,8 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate}
     (hcheck : check g π c cutBound = .ok ())
     {h : Heights} {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hsat : Sat π h pub T)
     {q i : ℕ} (hi : i < (seated g c q).length)
-    {lcs : Array LoopClasses} (hlcs : SeatClasses (Context.of g) π cutBound q (seated g c q)[i] lcs)
+    {lcs : Array LoopClasses}
+    (hlcs : SeatClasses (Context.of g) c π cutBound q i (seated g c q)[i] lcs)
     {reqs : List (List Wanted × ℕ)}
     (hreqs : (seatEnv (Context.of g) (seated g c q)[i] lcs).table.calls.zipIdx.mapM (fun x =>
       requests (seatEnv (Context.of g) (seated g c q)[i] lcs) (seated g c q)[i].body
@@ -348,7 +358,7 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate}
     {ci : ℕ} (hcr : ci < reqs.length) {u : ℕ} {callee : Graph.Table}
     (hcallee : g.tables[u]? = some callee) (hp : callee.protocol = .pair)
     {resSl : List (List Slot)} {L : List ℕ} {a : ℕ}
-    (hes : reqs[ci].1 = [⟨String.ofList callee.name ++ "::pair", .request, resSl.flatten,
+    (hes : reqs[ci].1 = [⟨String.ofList callee.name ++ "::pair", .request, resSl.flatten, 0,
       everyBlock (seated g c q)[i].height (L.flatMap fun r => [r + a, r + a + 1])⟩])
     {blk jq : ℕ} (hblk : blk < (seated g c q)[i].height.blocks) (hjq : jq < L.length) :
     ∃ (qu iu : ℕ) (hiu : iu < (seated g c qu).length) (hqu : qu < (tableList π h).length)
@@ -356,7 +366,7 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate}
       (opensU : List ℕ) (m : ℕ) (rest : List ℕ) (slotsL : List (List Slot)) (l : ℕ)
       (LL : Graph.Loop) (exit closing G : ℕ),
       (seated g c qu)[iu].index = u ∧ (seated g c qu)[iu].table = callee ∧
-      SeatClasses (Context.of g) π cutBound qu (seated g c qu)[iu] lcsU ∧
+      SeatClasses (Context.of g) c π cutBound qu iu (seated g c qu)[iu] lcsU ∧
       pairOpened (seatEnv (Context.of g) (seated g c qu)[iu] lcsU) = .ok opensU ∧
       opensU = m :: rest ∧
       ((seatEnv (Context.of g) (seated g c qu)[iu] lcsU).scopes[m -
@@ -417,7 +427,7 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate}
   rcases answers_pair hansu hne0 hpU with ⟨-, rfl⟩ |
     ⟨m, rest, l, LL, exit, fr, closing, slotsL, hops, hl, hLL, hexitOf, hfr, hclose, hsl, hansEq⟩
   · cases hw'
-  · obtain ⟨_, _, _, _, hclU, hloopsU⟩ := id hscu
+  · obtain ⟨_, _, _, _, _, _, hclU, hloopsU⟩ := id hscu
     have hexit : (seatEnv (Context.of g) (seated g c qu)[iu] lcsU).frames.exitAt l 0 = some exit :=
       (exitOf_at (env := seatEnv (Context.of g) (seated g c qu)[iu] lcsU) hclU
         hloopsU hexitOf).symm
@@ -436,7 +446,8 @@ theorem pair_link {g : Graph} {π : Program} {c : Certificate}
           String.ofList callee.name ++ "::pair" ≠ String.ofList U ++ "::ret" :=
       fun U => ⟨fun h' => (bus_apart (x := U) (y := callee.name)).2.1 h'.symm,
         fun h' => (bus_apart (x := U) (y := callee.name)).2.2 h'.symm⟩
-    obtain ⟨r, hr⟩ := rankBase_even (placed_even hcheck h hbus) j
+    obtain ⟨r, hr⟩ := rankBase_even
+      (placed_even hcheck h hbus fun h' => tape_apart.2.2.1 h'.symm) j
     dsimp only at hkeq hkeq' hG hG'
     have hGlt : r + blk * L.length + jq < (seated g c qu)[iu].height.blocks := by
       have := hG

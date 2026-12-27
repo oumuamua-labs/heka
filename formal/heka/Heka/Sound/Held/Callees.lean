@@ -26,10 +26,12 @@ run returns its states, which its trace holds on the row where they are ready. T
 second row meets that row, and the call's result slots read the results there
 (`Held.Seat.callOne_pair`).
 
-A native call meets one block of a Keccak chiplet table (`native_link`). The block's last row is
-Keccak-f[1600] of its first (`keccak_permutes`), which is the value G's run gives the call
-(`Held.Seat.callOne_native`). With all three cases, `callStep` holds wherever the callees' tables
-run, and the induction over fuel in `Heka.Sound.Runs` supplies that.
+A native call meets one block of a Keccak chiplet table (`native_link`). The block's
+last row is Keccak-f[1600] of its first (`keccak_permutes`), which is the value G's
+run gives the call (`Held.Seat.callOne_native`). With all three cases, `callStep`
+holds wherever the callees' tables run and the seat's tape gives the callees what its
+calls pass by tape (`Held.PassedHeld`). The induction over fuel in `Heka.Sound.Runs`
+supplies the first, and takes the second for the circuit's body as a premise.
 -/
 
 @[expose] public section
@@ -273,7 +275,7 @@ theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs 
     obtain ⟨node, hrn, -⟩ := hret _ hz
     exact ⟨_, node, hrn⟩
   · have hi := hS.hi
-    have hreadA := Held.call_reads hf wf hit hci hsc hmk hmin
+    have hreadA := Held.call_reads_keyed hf wf hit hci hsc hmk hmin hcallee (.inl hp)
     have hci2 : ci < H.env.table.calls.length := (List.getElem?_eq_some_iff.mp hci).1
     have hclci : H.env.table.calls[ci] = cl := (List.getElem?_eq_some_iff.mp hci).2
     have hcr : ci < reqs.length := by rw [hrl]; simpa using hci2
@@ -382,7 +384,7 @@ theorem Held.Seat.callOne_pair {g : Graph} {π : Program} {c : Certificate} {hs 
       have hin := hf.inside
       exact Nat.mul_pos (by omega) (by omega)
     have h0U : Hu.env.index ≠ 0 := by
-      obtain ⟨_, _, _, hidx0, hne0, -, -⟩ := callee_placed hcheck hS.hi hS.classes hreqs0
+      obtain ⟨_, _, _, hidx0, hne0, -, -⟩ := callee_placed hcheck hlen hS.hi hS.classes hreqs0
         (by rw [← hS.table_eq]; exact hci2) hcr htpos (by rw [hcl_eq]; exact hcallee) hn
       rw [hidxH, ← hcl_eq, ← hidx0]
       exact hne0
@@ -625,7 +627,7 @@ theorem Held.Seat.callOne_native {g : Graph} {π : Program} {c : Certificate} {h
     obtain ⟨node, hrn, -⟩ := hret m (List.mem_range'.mpr ⟨m - cl.results.1, by omega, by omega⟩)
     exact ⟨_, node, hrn⟩
   · have hi := hS.hi
-    have hreadA := Held.call_reads hf wf hit hci hsc hmk hmin
+    have hreadA := Held.call_reads_keyed hf wf hit hci hsc hmk hmin hcallee (.inr ⟨name, hn⟩)
     have hci2 : ci < H.env.table.calls.length := (List.getElem?_eq_some_iff.mp hci).1
     have hclci : H.env.table.calls[ci] = cl := (List.getElem?_eq_some_iff.mp hci).2
     have hcr : ci < reqs.length := by rw [hrl]; simpa using hci2
@@ -840,14 +842,16 @@ theorem Held.Seat.callOne_native {g : Graph} {π : Program} {c : Certificate} {h
           ((π.placed hs)[jn].table.virtualTrace (T (π.placed hs)[jn].index))
           (k * HekateKeccak.blockRows))).length by omega)]
 
-/-- G's step of every call of a held seat's block, split by callee into a native, a table function
-that answers by `args`, and one that answers by `:pair`. It holds where each callee that is a table
-function runs at the call's fuel. -/
+/-- G's step of every call of a held seat's block, split by callee into a native,
+a table function that answers by `args`, and one that answers by `:pair`. It holds
+where the seat's tape gives the callees what its calls pass by tape (`Held.PassedHeld`)
+and each callee that is a table function runs at the call's fuel. -/
 theorem Held.Seat.callStep {g : Graph} {π : Program} {c : Certificate} {hs : Heights}
     {pub : List GF256} {T : ℕ → ℕ → ℕ → GF256} (hcheck : check g π c cutBound = .ok ())
     (hsat : Sat π hs pub T) {q i : ℕ} {H : Held} (hS : H.Seat g π c cutBound hs pub T q i)
     {pl : Graph.Placed} (hpl : g.placed[H.env.index]? = some pl)
-    (tape : List (Option Graph.Value)) {f : ℕ}
+    (tape : List (Option Graph.Value))
+    (hpassed : Held.PassedHeld g π c cutBound hs pub T H tape) {f : ℕ}
     (hruns : ∀ cl ∈ H.env.table.calls, ∀ qu iu (Hu : Held), Hu.Seat g π c cutBound hs pub T qu iu →
       Hu.env.index = cl.table → Hu.env.index ≠ 0 → ∀ plu, g.placed[Hu.env.index]? = some plu →
       Hu.Runs g plu f)
@@ -865,7 +869,8 @@ theorem Held.Seat.callStep {g : Graph} {π : Program} {c : Certificate} {hs : He
   | some name => exact hS.callOne_native hcheck hsat hpl tape hit hcl hcallee hn
   | none =>
     cases hp : callee.protocol with
-    | args => exact hS.callOne_args hcheck hsat hpl tape hit hcl hcallee hn hp (hruns cl hmem)
+    | args =>
+      exact hS.callOne_args hcheck hsat hpl tape hpassed hit hcl hcallee hn hp (hruns cl hmem)
     | pair => exact hS.callOne_pair hcheck hsat hpl tape hit hcl hcallee hn hp (hruns cl hmem)
 
 end Heka.Sound
