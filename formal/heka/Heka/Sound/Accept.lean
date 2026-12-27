@@ -495,6 +495,65 @@ theorem forIn_added {l : List α} {init res : σ} {f : α → σ → Except ε (
       · obtain ⟨a, ha, s, s'', hf, hns, hms⟩ := ih h hs'
         exact ⟨a, List.mem_cons_of_mem _ ha, s, s'', hf, hns, hms⟩
 
+/-- Loop that hands each step what the step before it gives and appends each step's two lists
+to its own, accepted. The step accepted on every element, the first from what the loop starts
+with, the loop's lists are the steps' in order, and it ends with what its last step gives. -/
+theorem forIn_thread {α β γ δ σ ε : Type} {f : α → σ → Except ε (β × List γ × σ)}
+    {g : α → β → List δ}
+    {F : α → List δ × List γ × σ → Except ε (ForInStep (List δ × List γ × σ))}
+    (hF : ∀ x s, F x s =
+      (f x s.2.2 >>= fun r => pure (.yield (s.1 ++ g x r.1, s.2.1 ++ r.2.1, r.2.2)))) :
+    ∀ (l : List α) (A : List δ) (B : List γ) (P : σ) (res : List δ × List γ × σ),
+      forIn l (A, B, P) F = .ok res →
+      ∃ rs : List (β × List γ × σ), rs.length = l.length ∧
+        res.1 = A ++ (l.zip rs).flatMap (fun xr => g xr.1 xr.2.1) ∧
+        res.2.1 = B ++ rs.flatMap (·.2.1) ∧
+        (P :: rs.map (·.2.2)).getLast? = some res.2.2 ∧
+        ∀ i (hi : i < l.length) (hr : i < rs.length),
+          ∃ before, (P :: rs.map (·.2.2))[i]? = some before ∧ f l[i] before = .ok rs[i]
+  | [], A, B, P, res, h => by
+    simp only [List.forIn_nil, pure, Except.pure, Except.ok.injEq] at h
+    subst h
+    exact ⟨[], rfl, by simp, by simp, rfl, fun i hi => absurd hi (Nat.not_lt_zero _)⟩
+  | x :: l, A, B, P, res, h => by
+    rw [List.forIn_cons, hF] at h
+    obtain ⟨s', hs', h⟩ := bind_ok.mp h
+    obtain ⟨r, hr, hs'⟩ := bind_ok.mp hs'
+    simp only [pure, Except.pure, Except.ok.injEq] at hs'
+    subst hs'
+    simp only at h
+    obtain ⟨rs, hlen, h1, h2, h3, h4⟩ := forIn_thread hF l _ _ _ res h
+    refine ⟨r :: rs, by simp [hlen], by rw [h1]; simp, by rw [h2]; simp, ?_, fun i hi hr' => ?_⟩
+    · rw [List.map_cons, List.getLast?_cons_cons]
+      exact h3
+    · cases i with
+      | zero => exact ⟨P, rfl, by simpa using hr⟩
+      | succ i =>
+        obtain ⟨before, hb, hf⟩ := h4 i (by simpa using hi) (by simpa using hr')
+        exact ⟨before, by simpa using hb, by simpa using hf⟩
+
+/-- Loop whose body leaves its state as it is on each element
+a test refuses runs as the loop over the elements the test keeps. -/
+theorem forIn_filter {p : α → Bool} {F G : α → σ → Except ε (ForInStep σ)}
+    (hF : ∀ x s, F x s = if p x = true then G x s else pure (.yield s)) :
+    ∀ (l : List α) (init : σ), forIn l init F = forIn (l.filter p) init G
+  | [], _ => rfl
+  | x :: l, init => by
+    rw [List.forIn_cons, hF]
+    cases hp : p x with
+    | true =>
+      rw [List.filter_cons_of_pos hp, List.forIn_cons]
+      simp only [↓reduceIte]
+      congr 1
+      funext r
+      cases r with
+      | done s => rfl
+      | yield s => exact forIn_filter hF l s
+    | false =>
+      rw [List.filter_cons_of_neg (by simp [hp])]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      exact forIn_filter hF l init
+
 /-- A filter that ran to its end decided each element, and its result holds each value it kept. -/
 theorem filterMapM_ok {f : α → Except ε (Option β)} :
     ∀ {l : List α} {res : List β}, l.filterMapM f = .ok res →

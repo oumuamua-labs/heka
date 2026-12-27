@@ -185,7 +185,6 @@ theorem tape_top {env : Env} (h : tape env = .ok ()) :
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
   obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
   rw [require_ok, List.all_eq_true] at h
   exact fun m hm => by simpa using h m hm

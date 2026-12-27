@@ -331,14 +331,14 @@ theorem valid_emitsAbove {shape : FixedShape} {ty : ColumnType} {n : ℕ}
       (rows_fit (2 ^ n) _ 0 hsorted hbelow (Nat.zero_le _)) rfl
   | _ => simp at hb
 
-/-- Shape Π pins on column `c`, where Π admits its table
-at `2 ^ n` rows, is valid there for a column type. -/
-theorem pin_valid {t : Table} {n c : ℕ} {shape : FixedShape} (hadm : admits t n = true)
-    (hpin : t.pin c = some shape) : ∃ ty, shape.Valid ty n := by
+/-- Shape Π pins on column `c`, where the fixed columns of its table
+are valid at `2 ^ n` rows, is valid there for a column type. -/
+theorem pin_valid {t : Table} {n c : ℕ} {shape : FixedShape}
+    (hv : FixedColumn.ValidAll t.fixed t.virtualLayout n) (hpin : t.pin c = some shape) :
+    ∃ ty, shape.Valid ty n := by
   unfold Table.pin at hpin
   obtain ⟨f, hf, rfl⟩ := Option.map_eq_some_iff.mp hpin
-  have hfit := List.forall_iff_forall_mem.mp (admits_iff.mp hadm).1.1 f
-    (List.mem_of_find?_eq_some hf)
+  have hfit := List.forall_iff_forall_mem.mp hv.1 f (List.mem_of_find?_eq_some hf)
   unfold FixedColumn.Fits at hfit
   split at hfit
   · exact ⟨_, hfit⟩
@@ -803,13 +803,36 @@ theorem find_zip_self (p : ℕ × ℕ → Bool) (hp : ∀ a, p (a, a) = false) :
     rw [List.zip_cons_cons, List.find?_cons, hp a]
     exact find_zip_self p hp l
 
+/-- Where `selectorShape` accepts, the endpoint's selector is a column of the table
+pinned to the shape given, a bounded indicator shape fitting the height. -/
+theorem selectorShape_ok {index : ℕ} {t : Table} {o next : Certificate.Offsets} {n : ℕ}
+    {what : String} {spec : BusSpec} {shape : FixedShape}
+    (h : selectorShape index t o next n what spec = .ok shape) :
+    ∃ c, spec.selector = some c ∧ o.columns ≤ c ∧ c < next.columns ∧ t.pin c = some shape ∧
+      BoundedShape shape = true ∧ OrderedShape n shape := by
+  unfold selectorShape at h
+  simp only at h
+  split at h
+  · rename_i c hc
+    obtain ⟨⟨⟩, h4, h⟩ := bind_ok.mp h
+    rw [require_ok, Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h4
+    split at h
+    · rename_i shape' hp
+      obtain ⟨⟨⟩, h5, h⟩ := bind_ok.mp h
+      rw [require_ok, Bool.and_eq_true, decide_eq_true_eq] at h5
+      simp only [pure, Except.pure, Except.ok.injEq] at h
+      subst h
+      exact ⟨c, hc, h4.1, h4.2, hp, h5.1, h5.2⟩
+    · simp [throw, throwThe, MonadExceptOf.throw] at h
+  · simp [throw, throwThe, MonadExceptOf.throw] at h
+
 /-- Where `endpointShape` accepts, the endpoint is on bus `want`, a `Permutation`
 endpoint of one selector keying `slots` then the rank of `side`, its selector
 a column of the table pinned to a bounded indicator shape fitting the height. -/
 theorem endpointShape_ok {index : ℕ} {t : Table} {o next : Certificate.Offsets} {n : ℕ}
-    {want : String} {side : Side} {slots : List Slot} {bus : String} {spec : BusSpec}
+    {want : String} {side : Side} {slots : List Slot} {left : ℕ} {bus : String} {spec : BusSpec}
     {shape : FixedShape}
-    (h : endpointShape index t o next n want side slots bus spec = .ok shape) :
+    (h : endpointShape index t o next n want side slots left bus spec = .ok shape) :
     bus = want ∧ spec.kind = .permutation ∧ spec.recvSelector = none ∧
       spec.slots = slots ++ [.emitRank] ∧ spec.rankSide = some side ∧
       ∃ c, spec.selector = some c ∧ o.columns ≤ c ∧ c < next.columns ∧ t.pin c = some shape ∧
@@ -822,24 +845,34 @@ theorem endpointShape_ok {index : ℕ} {t : Table} {o next : Certificate.Offsets
   rw [require_ok, beq_iff_eq] at h1
   rw [require_ok, Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at h2
   rw [require_ok, Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at h3
-  split at h
-  · rename_i c hc
-    obtain ⟨⟨⟩, h4, h⟩ := bind_ok.mp h
-    rw [require_ok, Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h4
-    split at h
-    · rename_i shape' hp
-      obtain ⟨⟨⟩, h5, h⟩ := bind_ok.mp h
-      rw [require_ok, Bool.and_eq_true, decide_eq_true_eq] at h5
-      simp only [pure, Except.pure, Except.ok.injEq] at h
-      subst h
-      exact ⟨h1, h2.1, h2.2, h3.1, h3.2, c, hc, h4.1, h4.2, hp, h5.1, h5.2⟩
-    · simp [throw, throwThe, MonadExceptOf.throw] at h
-  · simp [throw, throwThe, MonadExceptOf.throw] at h
+  exact ⟨h1, h2.1, h2.2, h3.1, h3.2, selectorShape_ok h⟩
 
-/-- Demand `d` holds the endpoint G demands as `w` with its rows in boxes, on one bus, side
-and slots, with as many emits, each of `w`'s rows the row of a box's emit of the same index. -/
+/-- Where `shapeEmits` accepts, the shape emits `count` times, and at each index
+tuple of each box its emit of the tuple's index is on the tuple's row. -/
+theorem shapeEmits_ok {index : ℕ} {what : String} {shape : FixedShape} {count : ℕ}
+    {boxes : List EmitBox} (h : shapeEmits index what shape count boxes cutBound = .ok ()) :
+    emitCount (emitSegments shape) = count ∧ ∀ e ∈ boxes, ∀ u ∈ ipoints e.counts,
+      emitAt (emitSegments shape) (e.rankAt u) = some (e.rowAt u) := by
+  unfold shapeEmits at h
+  simp only at h
+  obtain ⟨⟨⟩, hcnt, h⟩ := bind_ok.mp h
+  rw [require_ok, beq_iff_eq] at hcnt
+  obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
+  refine ⟨hcnt, fun e he => ?_⟩
+  have := forIn_each (by yields) h e he
+  split at this
+  · rename_i pieces hpieces
+    split at this
+    · simp [throw, throwThe, MonadExceptOf.throw] at this
+    · exact boxMiss_spec hpieces (by assumption)
+  · simp [throw, throwThe, MonadExceptOf.throw] at this
+
+/-- Demand `d` holds the endpoint G demands as `w` with its rows in boxes,
+on one bus, side and slots, its key leaving out as many arguments, with as
+many emits, each of `w`'s rows the row of a box's emit of the same index. -/
 def Covers (d : Demand) (w : Wanted) : Prop :=
-  d.bus = w.bus ∧ d.side = w.side ∧ d.slots = w.slots ∧ d.count = w.rows.length ∧
+  d.bus = w.bus ∧ d.side = w.side ∧ d.slots = w.slots ∧ d.left = w.left ∧
+    d.count = w.rows.length ∧
     ∀ k (hk : k < w.rows.length), ∃ e ∈ d.boxes, ∃ t ∈ ipoints e.counts,
       e.rankAt t = k ∧ e.rowAt t = w.rows[k]
 
@@ -850,25 +883,12 @@ theorem endpoint_of_demand {index : ℕ} {t : Table} {o next : Certificate.Offse
     (h : endpointDemand index t o next n d bus spec cutBound = .ok ())
     (hadm : admits t n = true) (hc : Covers d w) :
     endpoint index t o next n w bus spec = .ok () := by
-  obtain ⟨hb, hs, hsl, hcount, hcov⟩ := hc
+  obtain ⟨hb, hs, hsl, hleft, hcount, hcov⟩ := hc
   unfold endpointDemand at h
-  simp only at h
   obtain ⟨shape, hshape, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, hcnt, h⟩ := bind_ok.mp h
-  rw [require_ok, beq_iff_eq] at hcnt
-  obtain ⟨⟨⟩, h, -⟩ := bind_ok.mp h
-  have hbox : ∀ e ∈ d.boxes, ∀ u ∈ ipoints e.counts,
-      emitAt (emitSegments shape) (e.rankAt u) = some (e.rowAt u) := by
-    intro e he
-    have := forIn_each (by yields) h e he
-    split at this
-    · rename_i pieces hpieces
-      split at this
-      · simp [throw, throwThe, MonadExceptOf.throw] at this
-      · exact boxMiss_spec hpieces (by assumption)
-    · simp [throw, throwThe, MonadExceptOf.throw] at this
+  obtain ⟨hcnt, hbox⟩ := shapeEmits_ok h
   obtain ⟨-, -, -, -, -, _, -, -, -, hpin, hbd, -⟩ := endpointShape_ok hshape
-  obtain ⟨ty, hvalid⟩ := pin_valid hadm hpin
+  obtain ⟨ty, hvalid⟩ := pin_valid (admits_iff.mp hadm).1 hpin
   have hrows : emitRows n (some shape) = w.rows := by
     rw [emitRows_segments hbd]
     apply List.ext_getElem
@@ -882,7 +902,7 @@ theorem endpoint_of_demand {index : ℕ} {t : Table} {o next : Certificate.Offse
     rw [increasing_iff, ← hrows, emitRows_segments hbd]
     exact (emitsAbove_spec n _ none (valid_emitsAbove hbd hvalid)).2
   unfold endpoint
-  rw [← hb, ← hs, ← hsl, hshape]
+  rw [← hb, ← hs, ← hsl, ← hleft, hshape]
   simp only [bind, Except.bind, require, hinc, ↓reduceIte, pure, Except.pure, hrows]
   rw [find_zip_self _ (fun a => by simp) w.rows]
   simp
@@ -1074,9 +1094,11 @@ theorem marked_count {PL : List (List ℕ)} {FB boxes : List (List Progression)}
       exact hlenD D (hsub D hD) D' (hsub D' hD')
     rw [hcount, filter_before hT i hi, List.length_take, Nat.min_eq_left (Nat.le_of_lt hi)]
 
-/-- Where `Env.markedBoxes` accepts the frame boxes of scope `owner` a selector marks,
-`Env.runsOn` accepts the frames of their passes in G's order, as many as the boxes hold,
-the `i`-th the pass of a box before which the boxes hold `i` passes, on that pass's row. -/
+/-- Where `Env.markedBoxes` accepts the frame boxes of scope `owner` a selector
+marks, `Env.runsOn` accepts the frames of their passes in G's order, as many as
+the boxes hold. The `i`-th is the frame of a pass of a box before which the boxes hold
+`i` passes, on that pass's row, and the pass is the one the scope's list of passes
+holds at that frame. Each pass of the boxes is the pass at one of those frames. -/
 theorem runsOn_marked {env : Env} (hcx : env.cx = Context.of env.cx.graph)
     (h : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
     (hlen : env.body.loops.length = env.table.loops.length) {owner : Option ℕ}
@@ -1087,10 +1109,13 @@ theorem runsOn_marked {env : Env} (hcx : env.cx = Context.of env.cx.graph)
     boxes.Sublist (frameBoxes env.lcs owner) ∧
     ∃ frames, env.runsOn owner rows what = .ok frames ∧
       frames.length = (boxes.map fun D => (D.map (·.count)).prod).sum ∧
-      ∀ i (hi : i < frames.length), ∃ D ∈ boxes, ∃ t ∈ ipoints (D.map (·.count)),
+      (∀ i (hi : i < frames.length), ∃ D ∈ boxes, ∃ t ∈ ipoints (D.map (·.count)),
         (boxes.map fun D' => lexCount D' (pointAt D t)).sum = i ∧
           env.frameRow owner frames[i] =
-            passRow env.lcs (pointAt D t) env.table.loops.length owner := by
+            passRow env.lcs (pointAt D t) env.table.loops.length owner ∧
+          (passList env.lcs env.table.loops.length owner)[frames[i]]? = some (pointAt D t)) ∧
+      ∀ D ∈ boxes, ∀ x ∈ points D, ∃ (i : ℕ) (_ : i < frames.length),
+        (passList env.lcs env.table.loops.length owner)[frames[i]]? = some x := by
   obtain ⟨hmemPL, hsort, hnodup, ns, reads, hcut⟩ := scope_boxes h hlen owner
   have hstab := scope_marks hcx h hlen hsel
   set P : List ℕ → Bool := fun x =>
@@ -1147,7 +1172,7 @@ theorem runsOn_marked {env : Env} (hcx : env.cx = Context.of env.cx.graph)
     · cases hqq
       exact List.mem_range.mp hq'
     · cases hqq
-  refine ⟨hboxes ▸ List.filter_sublist, frames, ?_, ?_, fun i hi => ?_⟩
+  refine ⟨hboxes ▸ List.filter_sublist, frames, ?_, ?_, fun i hi => ?_, fun D hD x hx => ?_⟩
   · unfold Env.runsOn
     rw [size_eq owner]
     refine filterMapM_eq fun q hq => ?_
@@ -1168,7 +1193,6 @@ theorem runsOn_marked {env : Env} (hcx : env.cx = Context.of env.cx.graph)
       rw [← hmap, List.length_map]
       exact hi
     obtain ⟨D, hD, t, ht, hr, hpt⟩ := hrank i hi'
-    refine ⟨D, hD, t, ht, hr, ?_⟩
     have hq := hlt _ (List.getElem_mem hi)
     have hx : (passList env.lcs env.table.loops.length owner)[frames[i]] =
         ((passList env.lcs env.table.loops.length owner).filter P)[i] := by
@@ -1177,8 +1201,26 @@ theorem runsOn_marked {env : Env} (hcx : env.cx = Context.of env.cx.graph)
         List.getElem?_eq_getElem hi'] at this
       rw [← Option.some.inj this, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hq,
         Option.getD_some]
+    refine ⟨D, hD, t, ht, hr, ?_, by rw [List.getElem?_eq_getElem hq, hx, hpt]⟩
     unfold Env.frameRow
     rw [hPL _ hq, Option.getD_some, hx, hpt]
+  · have hDF := hsubB D hD
+    have hPx : P x = true := by
+      have hPD : P (pointAt D (D.map fun _ => 0)) = true := by
+        rw [hboxes] at hD
+        exact (List.mem_filter.mp hD).2
+      rw [← hPD]
+      simp only [hP]
+      rw [hstab D hDF x hx]
+    have hxm : x ∈ (passList env.lcs env.table.loops.length owner).filter P :=
+      List.mem_filter.mpr ⟨(hmemPL x).mpr ⟨D, hDF, hx⟩, hPx⟩
+    rw [← hmap] at hxm
+    obtain ⟨q, hq, hqx⟩ := List.mem_map.mp hxm
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hq
+    have hql := hlt _ (List.getElem_mem hi)
+    refine ⟨i, hi, ?_⟩
+    rw [List.getElem?_eq_getElem hql, ← hqx, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem hql, Option.getD_some]
 
 theorem everyBlock_length (h : Certificate.Height) (rows : List ℕ) :
     (everyBlock h rows).length = h.blocks * rows.length := by
@@ -1196,10 +1238,10 @@ theorem everyBlock_getElem? (h : Certificate.Height) (rows : List ℕ) {blk j : 
 /-- Boxes `answerDemands` gives an answer, one per row of a block over
 the table's blocks, cover the endpoint `answers` gives it in every block. -/
 theorem covers_blocks (h : Certificate.Height) (e : RunEnd) :
-    Covers ⟨e.bus, e.side, e.slots, h.blocks * e.rows.length,
+    Covers ⟨e.bus, e.side, e.slots, e.left, h.blocks * e.rows.length,
         e.rows.zipIdx.map fun (r, j) => ⟨[h.blocks], r, [h.block], j, [e.rows.length]⟩⟩
-      ⟨e.bus, e.side, e.slots, everyBlock h e.rows⟩ := by
-  refine ⟨rfl, rfl, rfl, (everyBlock_length h e.rows).symm, fun k hk => ?_⟩
+      ⟨e.bus, e.side, e.slots, e.left, everyBlock h e.rows⟩ := by
+  refine ⟨rfl, rfl, rfl, rfl, (everyBlock_length h e.rows).symm, fun k hk => ?_⟩
   have hk' : k < h.blocks * e.rows.length := by
     have := everyBlock_length h e.rows
     simp only at hk
@@ -1232,7 +1274,7 @@ theorem answers_of_demands {env : Env} {b : Certificate.Body} {o : Certificate.O
   obtain ⟨ends, hends, hd⟩ := bind_ok.mp hd
   simp only [pure, Except.pure, Except.ok.injEq] at hd
   subst hd
-  refine ⟨ends.map fun e => ⟨e.bus, e.side, e.slots, everyBlock h e.rows⟩, ?_, ?_⟩
+  refine ⟨ends.map fun e => ⟨e.bus, e.side, e.slots, e.left, everyBlock h e.rows⟩, ?_, ?_⟩
   · unfold answers
     rw [hends]
     rfl
@@ -1257,14 +1299,14 @@ theorem covers_frames {env : Env} {h : Certificate.Height} {owner : Option ℕ}
           a + (List.zipWith (· * ·) ms t).sum) :
     Covers (demandOf env h owner boxes (boxes.map fun D => (D.map (·.count)).prod).sum
         (fun x => (boxes.map fun D' => lexCount D' x).sum) e)
-      ⟨e.bus, e.side, e.slots, everyBlock h ((frames.map (env.frameRow owner ·)).flatMap
+      ⟨e.bus, e.side, e.slots, e.left, everyBlock h ((frames.map (env.frameRow owner ·)).flatMap
           fun r => e.rows.map (r + ·))⟩ := by
   have hR := flatMap_uniform (fun r => e.rows.map (r + ·)) (n := e.rows.length)
     (fun _ => List.length_map ..) (frames.map (env.frameRow owner ·))
   have hR1 : ((frames.map (env.frameRow owner ·)).flatMap fun r => e.rows.map (r + ·)).length =
       frames.length * e.rows.length := by
     rw [hR.1, List.length_map]
-  refine ⟨rfl, rfl, rfl, ?_, fun k hk => ?_⟩
+  refine ⟨rfl, rfl, rfl, rfl, ?_, fun k hk => ?_⟩
   · simp only [demandOf, everyBlock_length, hR1, hcount]
     ring
   · simp only at hk ⊢
@@ -1362,23 +1404,26 @@ theorem requests_of_demands {env : Env} (hcx : env.cx = Context.of env.cx.graph)
     have := hown p' hp'
     congr 1
     omega
-  obtain ⟨hsub, frames, hfr, hcount, hrank⟩ := runsOn_marked hcx h hlen hsel hboxes
+  obtain ⟨hsub, frames, hfr, hcount, hrank, -⟩ := runsOn_marked hcx h hlen hsel hboxes
   have haff := scope_affine h hlen fun D hD => hsub.subset hD
   have hranks : (env.ranksOf (c.owner.map (· - env.base.loops)) boxes).rank =
       fun x => (boxes.map fun D' => lexCount D' x).sum :=
     funext (ranksOf_rank hix h hlen hsub)
-  refine ⟨(ends.map fun e => (⟨e.bus, e.side, e.slots, everyBlock hh
+  refine ⟨(ends.map fun e => (⟨e.bus, e.side, e.slots, e.left, everyBlock hh
       ((frames.map (env.frameRow (c.owner.map (· - env.base.loops)) ·)).flatMap
         fun r => e.rows.map (r + ·))⟩ : Wanted)).filter (!·.rows.isEmpty), ?_, ?_⟩
   · unfold requests
     simp only [hfr, hends, bind, Except.bind, pure, Except.pure]
     rw [hcount]
   · refine List.rel_filter (fun d w hdw => ?_) ?_
-    · obtain ⟨-, -, -, hcnt, -⟩ := hdw
+    · obtain ⟨-, -, -, -, hcnt, -⟩ := hdw
       simp only [hcnt]
       cases w.rows <;> simp
     · rw [hranks, List.forall₂_map_left_iff, List.forall₂_map_right_iff]
-      exact List.forall₂_same.mpr fun e _ => covers_frames e hcount hrank haff
+      exact List.forall₂_same.mpr fun e _ => covers_frames e hcount
+        (fun i hi => by
+          obtain ⟨D, hD, t, ht, hr, hrow, -⟩ := hrank i hi
+          exact ⟨D, hD, t, ht, hr, hrow⟩) haff
 
 theorem mapM_requests {env : Env} (hcx : env.cx = Context.of env.cx.graph)
     (h : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)

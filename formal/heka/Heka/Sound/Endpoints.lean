@@ -18,13 +18,15 @@ which determines it (`placed_index`, `placed_at`, through `blockStart`). A table
 is tiled by its seats in column order, each from its offsets to where the next one starts
 (`program_tiles`, `seat_cover`). A seat's endpoints are its calls' requests, then its answers, and
 `endpoint` holds each of them to its bus, side, slots and emit rows (`buses_ok`, `endpoint_ok`).
-Those rows are the same at every height (`emitRows_bounded`).
+Those rows are the same at every height (`emitRows_bounded`). The endpoints of the lanes C binds
+on the seat come last, and `bindDemand` holds each of them to the tape bus (`buses_ok`).
 
-A call to a table function that answers by `args` demands an `args` request and a `ret` request
-(`requests_args`), and the callee answers each on its own bus (`answers_args`). On two buses whose
-requests come in pairs (`Paired`), a request and the one after it start at one rank
-(`rankBase_paired`, through `rankBase_sum`). This puts both requests of such a call in one block of
-its callee.
+A call to a table function that answers by `args` demands an `args` request and a `ret`
+request (`requests_args`), and the callee answers each on its own bus (`answers_args`).
+The `args` key holds the arguments that are not passed by tape (`keyedArgs`), and the key
+of the answer holds the inputs that take them. On two buses whose requests come in pairs
+(`Paired`), a request and the one after it start at one rank (`rankBase_paired`, through
+`rankBase_sum`). This puts both requests of such a call in one block of its callee.
 -/
 
 @[expose] public section
@@ -65,6 +67,42 @@ theorem endpoint_ok {index : ℕ} {t : Table} {o next : Certificate.Offsets} {n 
     rw [require_ok, beq_iff_eq] at h
     exact ⟨h1, h2, h3, h4, h5, c, shape, hc, h6, h7, hp, hbd, ho, zip_find_none h hfind⟩
 
+/-- Where `bindDemand` accepts, the endpoint Π holds is on the tape bus. It is a `Permutation`
+endpoint of one selector whose key holds the slots of the lane's cell after its three opening
+slots, its selector a column of the seat pinned to a bounded shape that emits on the lane's rows. -/
+theorem bindDemand_ok {env : Env} {t : Table} {o next : Certificate.Offsets} {n : ℕ}
+    {b : Certificate.Body} {L : Lane} {bus : String} {spec : BusSpec}
+    (h : bindDemand env t o next n b L bus spec cutBound = .ok ()) :
+    bus = tapeBus env.cx ∧ spec.kind = .permutation ∧ spec.recvSelector = none ∧
+      ownSlots env b o L.cell = .ok (spec.slots.drop 3) ∧
+      ∃ c shape, spec.selector = some c ∧ o.columns ≤ c ∧ c < next.columns ∧
+        t.pin c = some shape ∧ BoundedShape shape = true ∧ OrderedShape n shape ∧
+        emitRows n (some shape) = (List.range L.count).map fun j => L.row + L.rows * j := by
+  unfold bindDemand at h
+  simp only at h
+  obtain ⟨⟨⟩, h1, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, h2, h⟩ := bind_ok.mp h
+  obtain ⟨values, hvals, h⟩ := bind_ok.mp h
+  obtain ⟨⟨⟩, h3, h⟩ := bind_ok.mp h
+  obtain ⟨shape, hshape, h⟩ := bind_ok.mp h
+  rw [require_ok, beq_iff_eq] at h1
+  rw [require_ok, Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at h2
+  rw [require_ok, beq_iff_eq] at h3
+  obtain ⟨c, hc, h4, h5, hpin, hbd, hord⟩ := selectorShape_ok hshape
+  obtain ⟨hcnt, hbox⟩ := shapeEmits_ok h
+  refine ⟨h1, h2.1, h2.2, by rw [h3]; exact hvals, c, shape, hc, h4, h5, hpin, hbd, hord, ?_⟩
+  rw [emitRows_segments hbd]
+  apply List.ext_getElem
+  · rw [length_emitRows, hcnt, List.length_map, List.length_range]
+  · intro k hk1 hk2
+    have hk : k < L.count := by simpa using hk2
+    have hat := hbox _ (List.mem_singleton_self _) [k]
+      (mem_ipoints_cons.mpr ⟨k, hk, [], by simp [ipoints], rfl⟩)
+    simp only [EmitBox.rankAt, EmitBox.rowAt, List.zipWith_cons_cons, List.zipWith_nil_right,
+      List.sum_cons, List.sum_nil, Nat.zero_add, Nat.add_zero, Nat.one_mul] at hat
+    rw [emitAt_get n, List.getElem?_eq_getElem hk1, Option.some.injEq] at hat
+    rw [hat, List.getElem_map, List.getElem_range]
+
 /-- A bounded shape emits on the same rows at every height. -/
 theorem emitRows_bounded {shape : FixedShape}
     (hb : (shape matches .cadence .. | .segments .. | .sparse ..) = true) (n m : ℕ) :
@@ -95,13 +133,14 @@ theorem forIn_collect {α β γ δ ε : Type} {f : α → Except ε (List β × 
     refine ⟨r :: rs, ?_, by rw [h1]; simp, by rw [h2]; simp⟩
     simp [List.mapM_cons, hr, hrs, bind, Except.bind, pure, Except.pure]
 
-/-- `buses` accepted on the pass classes: the endpoints Π holds from
-the seat's offsets are, in order, its calls' requests and then its
-answers, each held by `endpoint`; the calls' times are their requests'. -/
+/-- `buses` accepted on the pass classes: the endpoints Π holds from the seat's
+offsets are, in order, its calls' requests, then its answers, each held by `endpoint`,
+then one for each lane, held by `bindDemand`; the calls' times are their requests'. -/
 theorem buses_ok {env : Env} {fixed : List FixedRead}
     {t : Table} {o next : Certificate.Offsets} {n : ℕ}
-    {h : Certificate.Height} {b : Certificate.Body} {opens : List ℕ} {runs : List (ℕ × ℕ)}
-    (hb : buses env t o next n h b opens cutBound = .ok runs)
+    {h : Certificate.Height} {b : Certificate.Body} {opens : List ℕ} {lanes : List Lane}
+    {runs : List (ℕ × ℕ)}
+    (hb : buses env t o next n h b opens lanes cutBound = .ok runs)
     (hcx : env.cx = Context.of env.cx.graph)
     (hcl : passClasses env.cx env.index env.table env.base env.body fixed cutBound = .ok env.lcs)
     (hlen : env.body.loops.length = env.table.loops.length)
@@ -111,14 +150,22 @@ theorem buses_ok {env : Env} {fixed : List FixedRead}
         requests env b o h x.1 (env.base.calls + x.2)) = .ok reqs ∧
       answers env b o h opens = .ok ans ∧
       runs = (env.table.calls.zipIdx.zip reqs).map (fun (x, r) => (env.base.calls + x.2, r.2)) ∧
-      next.endpoints - o.endpoints = (reqs.flatMap (·.1) ++ ans).length ∧
+      next.endpoints - o.endpoints = (reqs.flatMap (·.1) ++ ans).length + lanes.length ∧
       ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints)).length =
-        (reqs.flatMap (·.1) ++ ans).length ∧
-      ∀ i (hi : i < (reqs.flatMap (·.1) ++ ans).length)
+        (reqs.flatMap (·.1) ++ ans).length + lanes.length ∧
+      (∀ i (hi : i < (reqs.flatMap (·.1) ++ ans).length)
         (hi' : i < ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints)).length),
         endpoint env.index t o next n (reqs.flatMap (·.1) ++ ans)[i]
           ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints))[i].1
-          ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints))[i].2 = .ok () := by
+          ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints))[i].2 = .ok ()) ∧
+      ∀ j (hj : j < lanes.length)
+        (hj' : (reqs.flatMap (·.1) ++ ans).length + j <
+          ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints)).length),
+        bindDemand env t o next n b lanes[j]
+          ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints))[
+            (reqs.flatMap (·.1) ++ ans).length + j].1
+          ((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints))[
+            (reqs.flatMap (·.1) ++ ans).length + j].2 cutBound = .ok () := by
   have hown : ∀ c ∈ env.table.calls, ∀ l, c.owner = some l → env.base.loops ≤ l := by
     intro c hc l hl
     obtain ⟨k, hk⟩ := List.mem_iff_getElem?.mp hc
@@ -133,9 +180,10 @@ theorem buses_ok {env : Env} {fixed : List FixedRead}
   obtain ⟨dans, hdans, hb⟩ := bind_ok.mp hb
   obtain ⟨⟨⟩, hreq, hb⟩ := bind_ok.mp hb
   obtain ⟨⟨⟩, hend, hb⟩ := bind_ok.mp hb
+  obtain ⟨⟨⟩, hlane, hb⟩ := bind_ok.mp hb
   simp only [pure, Except.pure, Except.ok.injEq] at hb
   rw [require_ok, Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at hreq
-  rw [h1, List.nil_append] at hreq hend
+  rw [h1, List.nil_append] at hreq hend hlane
   obtain ⟨reqs, hreqs, hrel⟩ := mapM_requests hcx hcl hlen hix hown _
     (fun x hx => List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.mp hx)) hdreqs
   obtain ⟨ans, hans, hcov⟩ := answers_of_demands hdans
@@ -143,7 +191,7 @@ theorem buses_ok {env : Env} {fixed : List FixedRead}
     List.rel_append (List.rel_flatMap hrel fun _ _ hr => hr.1) hcov
   have hl := hall.length_eq
   refine ⟨reqs, ans, hreqs, hans, ?_, by rw [← hl]; exact hreq.1, by rw [← hl]; exact hreq.2,
-    fun i hi hi' => ?_⟩
+    fun i hi hi' => ?_, fun j hj hj' => ?_⟩
   · rw [← hb, h2, List.nil_append]
     exact map_zip_snd (fun (x : Graph.Call × ℕ) times => (env.base.calls + x.2, times)) _
       (hrel.imp fun _ _ hr => hr.2)
@@ -154,6 +202,13 @@ theorem buses_ok {env : Env} {fixed : List FixedRead}
     have := forIn_each (by yields) hend _ hmem
     obtain ⟨⟨⟩, hok, -⟩ := bind_ok.mp this
     exact endpoint_of_demand hok hadm (hall.get hi0 hi)
+  · have hmem := zip_mem (List.getElem?_eq_getElem hj)
+      (show (((t.buses.drop o.endpoints).take (next.endpoints - o.endpoints)).drop
+          (dreqs.flatMap (·.1) ++ dans).length)[j]? = some _ by
+        rw [List.getElem?_drop, hl, List.getElem?_eq_getElem hj'])
+    have := forIn_each (by yields) hlane _ hmem
+    obtain ⟨⟨⟩, hok, -⟩ := bind_ok.mp this
+    exact hok
 
 /-- Where block `q` of a list of blocks starts once they are concatenated. -/
 def blockStart {α β : Type} (L : List α) (f : α → List β) (q : ℕ) : ℕ :=
@@ -313,54 +368,6 @@ theorem rankBase_paired {ps : List Placed} {a r : String} {s : Side}
   rw [rankBase_sum, rankBase_sum, Finset.sum_range_succ', h0, Nat.add_zero]
   exact Finset.sum_congr rfl fun j _ => hshift j
 
-/-- Where seat `i` of table `p` of Π ends: where the next seat starts, the table's totals past the
-last. -/
-def seatEnd (cx : Context) (c : Certificate) (p : ℕ) (t : Table) (i : ℕ) : Certificate.Offsets :=
-  (((seated cx.graph c p).drop 1).map (fun s : Seated => s.offsets) ++
-    [(⟨t.virtualLayout.length, t.ast.roots.length, t.fixed.length, t.boundaries.length,
-      t.buses.length⟩ : Certificate.Offsets)]).getD i ⟨0, 0, 0, 0, 0⟩
-
-/-- `program` accepted: the seats of table `p` start at nothing and each is accepted up to its
-end. -/
-theorem program_tiles {cx : Context} {c : Certificate} {declared p : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t cutBound = .ok runs) :
-    ∃ first, (seated cx.graph c p).head? = some first ∧ first.offsets = ⟨0, 0, 0, 0, 0⟩ ∧
-      ∀ i (hi : i < (seated cx.graph c p).length), ∃ calls,
-        checkSeat cx declared p t (Arena.of t.ast rootCap tableBudget symbolTerms)
-          (seated cx.graph c p)[i] (seatEnd cx c p t i) cutBound = .ok calls := by
-  unfold program at h
-  simp only at h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-  split at h
-  · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  · rename_i first hfirst
-    obtain ⟨⟨⟩, h0, h⟩ := bind_ok.mp h
-    obtain ⟨⟨⟩, -, h⟩ := bind_ok.mp h
-    obtain ⟨st, hloop, -⟩ := bind_ok.mp h
-    rw [require_ok, beq_iff_eq] at h0
-    obtain ⟨ss, hlen, -, -, hstep⟩ := forIn_states (by yields) hloop
-    refine ⟨first, hfirst, h0, fun i hi => ?_⟩
-    have hz : i < ((seated cx.graph c p).zip
-        ((List.drop 1 (seated cx.graph c p)).map (·.offsets) ++
-          [⟨t.virtualLayout.length, t.ast.roots.length, t.fixed.length, t.boundaries.length,
-            t.buses.length⟩])).length := by
-      simp only [List.length_zip, List.length_append, List.length_map, List.length_drop,
-        List.length_singleton]
-      omega
-    obtain ⟨s0, s1, -, -, hf⟩ := hstep i hz
-    obtain ⟨calls, hc, -⟩ := bind_ok.mp hf
-    simp only [List.getElem_zip] at hc
-    refine ⟨calls, ?_⟩
-    have he : seatEnd cx c p t i = ((List.drop 1 (seated cx.graph c p)).map (·.offsets) ++
-        [⟨t.virtualLayout.length, t.ast.roots.length, t.fixed.length, t.boundaries.length,
-          t.buses.length⟩])[i]'(by simp; omega) := by
-      unfold seatEnd
-      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simp; omega),
-        Option.getD_some]
-    rw [he]
-    exact hc
-
 theorem seatEnd_next {cx : Context} {c : Certificate} {p : ℕ} {t : Table} {i : ℕ}
     (hi : i + 1 < (seated cx.graph c p).length) :
     seatEnd cx c p t i = ((seated cx.graph c p)[i + 1]).offsets := by
@@ -380,16 +387,12 @@ theorem seatEnd_last {cx : Context} {c : Certificate} {p : ℕ} {t : Table} {i :
 /-- The seats of a table `program` accepts tile its endpoints: each lies in one seat's, from its
 offsets to its end. -/
 theorem seat_cover {cx : Context} {c : Certificate} {declared p : ℕ} {t : Table}
-    {runs : List (ℕ × ℕ × ℕ)} (h : program cx c declared p t cutBound = .ok runs) {e : ℕ}
+    {passed : List PassedStream} {out : List (ℕ × ℕ × ℕ) × List Lane × List PassedStream}
+    (h : program cx c declared p t passed cutBound = .ok out) {e : ℕ}
     (he : e < t.buses.length) :
     ∃ i, ∃ (hi : i < (seated cx.graph c p).length),
       ((seated cx.graph c p)[i]).offsets.endpoints ≤ e ∧ e < (seatEnd cx c p t i).endpoints := by
-  obtain ⟨first, hfirst, h0, hseats⟩ := program_tiles h
-  have hle : ∀ i (hi : i < (seated cx.graph c p).length),
-      ((seated cx.graph c p)[i]).offsets.endpoints ≤ (seatEnd cx c p t i).endpoints := by
-    intro i hi
-    obtain ⟨calls, hc⟩ := hseats i hi
-    exact (checkSeat_ok hc).2.2.1
+  obtain ⟨first, hfirst, h0, -⟩ := program_tiles h
   have hlen : 0 < (seated cx.graph c p).length := by
     cases hs : seated cx.graph c p with
     | nil => rw [hs] at hfirst; cases hfirst
@@ -497,15 +500,30 @@ def calleeInputs (g : Graph) (callee : Graph.Table) (u : ℕ) : List Graph.Scala
   (inputsBySlot callee (base g u).nodes).filterMap fun m =>
     (callee.nodes[m - (base g u).nodes]?).map (·.ty)
 
+/-- Arguments of call `c` that its `args` key holds, those not passed by tape, each with
+the type of the input of `callee` that takes it and with its place in slot order. -/
+def keyedArgs (cx : Context) (c : Graph.Call) (callee : Graph.Table) :
+    List ((Graph.Arg × Graph.Scalar) × ℕ) :=
+  (c.args.zip (calleeInputs cx.graph callee c.table)).zipIdx.filter fun x =>
+    !cx.passes c.table x.2
+
+/-- Arguments of call `c` passed by tape, which no key holds, each with the type
+of the input of `callee` that takes it and with its place in slot order. -/
+def handedArgs (cx : Context) (c : Graph.Call) (callee : Graph.Table) :
+    List ((Graph.Arg × Graph.Scalar) × ℕ) :=
+  (c.args.zip (calleeInputs cx.graph callee c.table)).zipIdx.filter fun x =>
+    cx.passes c.table x.2
+
 /-- `requests` keeps end `e` where `cond` fails and some block holds a row of `R`,
 its rows in the frames starting on rows `S`, and emits it on `R` in every block. -/
 theorem expand_frames (h : Certificate.Height) (S : List ℕ) (e : RunEnd) {R : List ℕ}
     (hR : S.flatMap (fun x => e.rows.map (x + ·)) = R) (cond : Bool) :
     ((if cond = true then [] else [e]).map fun e =>
-        (⟨e.bus, e.side, e.slots, everyBlock h (S.flatMap fun x => e.rows.map (x + ·))⟩ :
-          Wanted)).filter (!·.rows.isEmpty) =
+        (⟨e.bus, e.side, e.slots, e.left,
+          everyBlock h (S.flatMap fun x => e.rows.map (x + ·))⟩ : Wanted)).filter
+          (!·.rows.isEmpty) =
       if (cond || (everyBlock h R).isEmpty) = true then []
-      else [⟨e.bus, e.side, e.slots, everyBlock h R⟩] := by
+      else [⟨e.bus, e.side, e.slots, e.left, everyBlock h R⟩] := by
   cases cond with
   | true => simp
   | false =>
@@ -518,9 +536,9 @@ theorem expand_frames (h : Certificate.Height) (S : List ℕ) (e : RunEnd) {R : 
 theorem expand_blocks (h : Certificate.Height) (e : RunEnd) (x : ℕ) (he : e.rows = [x])
     (cond : Bool) :
     (if (cond || h.blocks == 0) = true then [] else [e]).map
-        (fun e => (⟨e.bus, e.side, e.slots, everyBlock h e.rows⟩ : Wanted)) =
+        (fun e => (⟨e.bus, e.side, e.slots, e.left, everyBlock h e.rows⟩ : Wanted)) =
       if (if cond = true then [] else everyBlock h [x]).isEmpty = true then []
-      else [⟨e.bus, e.side, e.slots, if cond = true then [] else everyBlock h [x]⟩] := by
+      else [⟨e.bus, e.side, e.slots, e.left, if cond = true then [] else everyBlock h [x]⟩] := by
   have hl := everyBlock_length h [x]
   cases cond with
   | true => simp
@@ -536,8 +554,8 @@ theorem expand_blocks (h : Certificate.Height) (e : RunEnd) (x : ℕ) (he : e.ro
 
 /-- `requests` accepted on a call to a table function that answers by `args`: the call's record
 and frames, its results its callee's returning into nodes of their types on one row, its
-arguments of its callee's input types, and its requests an `args` one on the call's row and a
-`ret` one on its results' row, each where it has keys. -/
+arguments of its callee's input types, and its requests an `args` one on the call's row, keying
+the arguments not passed by tape, and a `ret` one on its results' row, each where it has keys. -/
 theorem requests_args {env : Env} {b : Certificate.Body} {o : Certificate.Offsets}
     {h : Certificate.Height} {c : Graph.Call} {i : ℕ} {es : List Wanted} {times : ℕ}
     (hr : requests env b o h c i = .ok (es, times)) {callee : Graph.Table}
@@ -556,22 +574,23 @@ theorem requests_args {env : Env} {b : Certificate.Body} {o : Certificate.Offset
           some node.ty) ∧
       (List.range' c.results.1 c.results.2).mapM (ownSlots env b o) = .ok resSl ∧
       (calleeInputs env.cx.graph callee c.table).length = c.args.length ∧
-      (c.args.zip (calleeInputs env.cx.graph callee c.table)).mapM
-        (fun x => argSlots env b o x.2 x.1) = .ok argSl ∧
+      (∀ x ∈ handedArgs env.cx c callee, typedAs env x.1.2 x.1.1 = true) ∧
+      (keyedArgs env.cx c callee).mapM (fun x => argSlots env b o x.1.2 x.1.1) = .ok argSl ∧
       (∀ m ∈ List.range' c.results.1 c.results.2,
         env.row (m - env.base.nodes) = env.row (c.results.1 - env.base.nodes)) ∧
-      es = (if (c.args.isEmpty || (everyBlock h ((frames.map fun q =>
+      es = (if ((keyedArgs env.cx c callee).isEmpty || (everyBlock h ((frames.map fun q =>
             env.frameRow (c.owner.map (· - env.base.loops)) q).map
               (· + record.row))).isEmpty) = true
           then []
           else [⟨String.ofList callee.name ++ "::args", .request, argSl.flatten,
+            (handedArgs env.cx c callee).length,
             everyBlock h ((frames.map fun q =>
               env.frameRow (c.owner.map (· - env.base.loops)) q).map (· + record.row))⟩]) ++
         (if (c.results.2 == 0 || (everyBlock h ((frames.map fun q =>
             env.frameRow (c.owner.map (· - env.base.loops)) q).map
               (· + env.row (c.results.1 - env.base.nodes)))).isEmpty) = true
           then []
-          else [⟨String.ofList callee.name ++ "::ret", .request, resSl.flatten,
+          else [⟨String.ofList callee.name ++ "::ret", .request, resSl.flatten, 0,
             everyBlock h ((frames.map fun q =>
               env.frameRow (c.owner.map (· - env.base.loops)) q).map
                 (· + env.row (c.results.1 - env.base.nodes)))⟩]) := by
@@ -592,16 +611,17 @@ theorem requests_args {env : Env} {b : Certificate.Body} {o : Certificate.Offset
     obtain ⟨⟨⟩, hlen, hends⟩ := bind_ok.mp hends
     obtain ⟨⟨⟩, hloop, hends⟩ := bind_ok.mp hends
     obtain ⟨resSl, hres, hends⟩ := bind_ok.mp hends
-    simp only [hp] at hends
+    simp only [hp, List.partition_eq_filter_filter, Function.comp_def] at hends
     obtain ⟨⟨⟩, -, hends⟩ := bind_ok.mp hends
     obtain ⟨⟨⟩, hargs, hends⟩ := bind_ok.mp hends
+    obtain ⟨⟨⟩, hhand, hends⟩ := bind_ok.mp hends
     obtain ⟨argSl, harg, hends⟩ := bind_ok.mp hends
     obtain ⟨⟨⟩, hrow, hends⟩ := bind_ok.mp hends
     simp only [pure, Except.pure, Except.ok.injEq] at hends
     rw [require_ok, beq_iff_eq] at hlen hargs
-    rw [require_ok, List.all_eq_true] at hrow
+    rw [require_ok, List.all_eq_true] at hrow hhand
     refine ⟨record, frames, resSl, argSl, hrec, hfr, htimes.symm, hlen, fun x hx => ?_, hres,
-      hargs, harg, fun m hm => by simpa using hrow m hm, ?_⟩
+      hargs, fun x hx => hhand x hx, harg, fun m hm => by simpa using hrow m hm, ?_⟩
     · have hb := forIn_each (by yields) hloop x hx
       obtain ⟨node, hnode, hb⟩ := bind_ok.mp hb
       refine ⟨node, hnode, fun u hu => ?_⟩
@@ -609,21 +629,22 @@ theorem requests_args {env : Env} {b : Certificate.Body} {o : Certificate.Offset
       obtain ⟨⟨⟩, hty, -⟩ := bind_ok.mp hb
       rw [require_ok, beq_iff_eq] at hty
       exact hty
-    · rw [← hes, ← hends, List.map_append, List.filter_append,
+    · unfold keyedArgs handedArgs calleeInputs
+      rw [← hes, ← hends, List.map_append, List.filter_append,
         expand_frames _ _ _ (List.map_eq_flatMap (f := (· + _))).symm,
         expand_frames _ _ _ (List.map_eq_flatMap (f := (· + _))).symm]
   · simp [throw, throwThe, MonadExceptOf.throw] at hends
 
-/-- `answers` accepted for a table function called by `args`: its
-answers an `args` one on its inputs' columns on the last row any of them sits on and a `ret` one
-on its results' cells on the row they are all ready on, each where it has keys; a constant result
-keyed as the one type its callers take it as. -/
+/-- `answers` accepted for a table function called by `args`: its answers an `args`
+one on the columns of its inputs not passed by tape, on the last row any of them sits
+on, and a `ret` one on its results' cells on the row they are all ready on, each where
+it has keys; a constant result keyed as the one type its callers take it as. -/
 theorem answers_args {env : Env} {b : Certificate.Body} {o : Certificate.Offsets}
     {h : Certificate.Height} {opens : List ℕ} {ans : List Wanted}
     (hr : answers env b o h opens = .ok ans) (h0 : env.index ≠ 0)
     (hp : env.table.protocol = .args) :
     ∃ (takenSl : List (List Slot)) (givenSl : List (List Slot)),
-      (inputsBySlot env.table env.base.nodes).mapM (ownSlots env b o) = .ok takenSl ∧
+      env.keyed.mapM (ownSlots env b o) = .ok takenSl ∧
       givenSl.length = env.table.results.length ∧
       (∀ k (hk : k < env.table.results.length) (hg : k < givenSl.length),
         (∀ m, env.table.results[k] = .node m → ownSlots env b o m = .ok givenSl[k]) ∧
@@ -631,18 +652,19 @@ theorem answers_args {env : Env} {b : Certificate.Body} {o : Certificate.Offsets
           argSlots env b o ty (.const cc) = .ok givenSl[k] ∧
           ∀ call ∈ env.cx.calls.toList, call.table = env.index → ∀ ty',
             (env.cx.nodes[call.results.1 + k]?).map (·.ty) = some ty' → ty' = ty)) ∧
-      ans = (if (if (inputsBySlot env.table env.base.nodes).isEmpty = true then []
-            else everyBlock h [((inputsBySlot env.table env.base.nodes).map fun m =>
+      ans = (if (if env.keyed.isEmpty = true then []
+            else everyBlock h [(env.keyed.map fun m =>
               env.row (m - env.base.nodes)).foldl max 0]).isEmpty = true then []
           else [⟨String.ofList env.table.name ++ "::args", .response, takenSl.flatten,
-            if (inputsBySlot env.table env.base.nodes).isEmpty = true then []
-            else everyBlock h [((inputsBySlot env.table env.base.nodes).map fun m =>
+            (inputsBySlot env.table env.base.nodes).length - env.keyed.length,
+            if env.keyed.isEmpty = true then []
+            else everyBlock h [(env.keyed.map fun m =>
               env.row (m - env.base.nodes)).foldl max 0]⟩]) ++
         (if (if env.table.results.isEmpty = true then []
             else everyBlock h [(env.table.results.map fun
               | .node m => (env.ready none (m - env.base.nodes)).getD 0
               | .const _ => 0).foldl max 0]).isEmpty = true then []
-          else [⟨String.ofList env.table.name ++ "::ret", .response, givenSl.flatten,
+          else [⟨String.ofList env.table.name ++ "::ret", .response, givenSl.flatten, 0,
             if env.table.results.isEmpty = true then []
             else everyBlock h [(env.table.results.map fun
               | .node m => (env.ready none (m - env.base.nodes)).getD 0
