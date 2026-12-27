@@ -17,7 +17,7 @@ use hekate_scribble::{
 use hekate_sdk::preflight::{self, PreflightReport, TableId};
 use hekate_testkit::cell;
 use hekate_testkit::fault::{Check, Fault};
-use hekate_testkit::verdict::assert_rejected;
+use hekate_testkit::verdict::{assert_rejected, assert_verifies};
 use hkc::eval::assembly::Assembly;
 use hkc::eval::layout::{Expansion, Storage};
 use hkc::eval::value::Value;
@@ -421,6 +421,320 @@ const READERS: [(&str, &[&str]); 53] = [
     ),
 ];
 
+/// Each way two streams, or stream and direct read, share one secret input.
+const SHARED: [(&str, &[&str]); 15] = [
+    (
+        "(defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (let [mixed (loop [k 0, ^u8 a (as u8 0)]\n\
+                         (if (< k 4)\n\
+                           (recur (inc k) (bit-xor (bit-xor a (nth (nth m 0) k))\n\
+                                                   (bit-xor (nth (nth m 1) k) (nth (nth m 2) k))))\n\
+                           a))]\n\
+             (loop [i 0, ^u8 sum (as u8 0)]\n\
+               (if (< i 3)\n\
+                 (recur (inc i) (reduce +% sum (nth m i)))\n\
+                 (publish [mixed sum])))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[[u8 2] 2] m ^:secret ^[[u8 2] 2] n]\n\
+           (let [mixed (loop [k 0, ^u8 a (as u8 0)]\n\
+                         (if (< k 2)\n\
+                           (recur (inc k)\n\
+                                  (bit-xor (bit-xor a (nth (nth m 0) k))\n\
+                                           (bit-xor (nth (nth m 1) k)\n\
+                                                    (bit-xor (nth (nth n 0) k) (nth (nth n 1) k)))))\n\
+                           a))]\n\
+             (loop [i 0, ^u8 sum (as u8 0)]\n\
+               (if (< i 2)\n\
+                 (recur (inc i) (reduce +% (reduce +% sum (nth m i)) (nth n i)))\n\
+                 (publish [mixed sum])))))",
+        &["[[1 2] [3 4]]", "[[5 6] [7 8]]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 4] v]\n\
+           (let [mixed (loop [i 0, ^u8 a (as u8 0)]\n\
+                         (if (< i 4) (recur (inc i) (bit-xor a (nth v i))) a))]\n\
+             (loop [i 0, ^u8 sum (as u8 0)]\n\
+               (if (< i 4) (recur (inc i) (+% sum (nth v i))) (publish [mixed sum])))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 4] v]\n\
+           (let [turned (loop [i 0, ^u8 a (as u8 0)]\n\
+                          (if (< i 4) (recur (inc i) (bit-xor (+% a a) (nth v (- 3 i)))) a))]\n\
+             (loop [i 0, ^u8 sum (as u8 0)]\n\
+               (if (< i 4) (recur (inc i) (+% sum (nth v i))) (publish [turned sum])))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[[u8 2] 3] m]\n\
+           (let [mixed (loop [i 0, ^u8 a (as u8 0)]\n\
+                         (if (< i 3) (recur (inc i) (reduce bit-xor a (nth m i))) a))]\n\
+             (loop [i 0, ^u8 sum (as u8 0)]\n\
+               (if (< i 3) (recur (inc i) (reduce +% sum (nth m i))) (publish [mixed sum])))))",
+        &["[[1 2] [3 4] [5 6]]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 8] v]\n\
+           (let [picked (loop [i 0, ^u8 a (as u8 0)]\n\
+                          (if (< i 4) (recur (inc i) (bit-xor a (nth v (* 2 i)))) a))]\n\
+             (loop [i 0, ^u8 sum (as u8 0)]\n\
+               (if (< i 8) (recur (inc i) (+% sum (nth v i))) (publish [picked sum])))))",
+        &["[1 2 3 4 5 6 7 8]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 4] v]\n\
+           (loop [i 0, ^u8 a (as u8 0), ^u8 sum (as u8 0)]\n\
+             (if (< i 4)\n\
+               (recur (inc i) (bit-xor a (nth v i)) (+% sum (nth v i)))\n\
+               (publish [a sum]))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 4] v]\n\
+           (loop [i 0, ^u8 sum (nth v 2)]\n\
+             (if (< i 4) (recur (inc i) (+% sum (nth v i))) (publish sum))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 8] v]\n\
+           (loop [i 0, ^u8 sum (+% (nth v 1) (nth v 5))]\n\
+             (if (< i 8) (recur (inc i) (+% sum (nth v i))) (publish sum))))",
+        &["[1 2 3 4 5 6 7 8]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 4] v]\n\
+           (loop [i 0, ^u8 sum (as u8 0)]\n\
+             (if (< i 4)\n\
+               (recur (inc i) (+% sum (+% (nth v i) (nth v 3))))\n\
+               (publish sum))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 8] v]\n\
+           (let [whole (loop [i 0, ^u8 sum (nth v 6)]\n\
+                         (if (< i 8) (recur (inc i) (+% sum (nth v i))) sum))]\n\
+             (loop [i 0, ^u8 mix whole]\n\
+               (if (< i 4)\n\
+                 (recur (inc i) (bit-xor (+% mix mix) (nth v i)))\n\
+                 (publish mix)))))",
+        &["[1 2 3 4 5 6 7 8]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 8] v]\n\
+           (let [mix (loop [i 0, ^u8 mix (as u8 0)]\n\
+                       (if (< i 4) (recur (inc i) (bit-xor (+% mix mix) (nth v i))) mix))]\n\
+             (loop [i 0, ^u8 sum mix]\n\
+               (if (< i 8) (recur (inc i) (+% sum (nth v i))) (publish sum)))))",
+        &["[1 2 3 4 5 6 7 8]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 4] v]\n\
+           (let [odd (loop [i 0, ^u8 a (as u8 0)]\n\
+                       (if (< i 4)\n\
+                         (recur (inc i) (if (= i 1) a (bit-xor (+% a a) (nth v i))))\n\
+                         a))]\n\
+             (loop [i 0, ^u8 sum odd]\n\
+               (if (< i 4) (recur (inc i) (+% sum (nth v i))) (publish sum)))))",
+        &["[1 2 3 4]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 8] v]\n\
+           (loop [i 0, ^u8 sum (nth v 4)]\n\
+             (if (< i 4) (recur (inc i) (+% sum (nth v i))) (publish sum))))",
+        &["[1 2 3 4 5 6 7 8]"],
+    ),
+    (
+        "(defcircuit c [^:secret ^[u8 8] v]\n\
+           (let [mix (loop [i 0, ^u8 mix (as u8 0)]\n\
+                       (if (< i 4) (recur (inc i) (bit-xor (+% mix mix) (nth v i))) mix))]\n\
+             (loop [i 0, ^u8 sum mix]\n\
+               (if (< i 4) (recur (inc i) (+% sum (nth v i))) (publish sum)))))",
+        &["[1 2 3 4 5 6 7 8]"],
+    ),
+];
+
+/// Each way a table function is the only reader of a secret input's stream.
+const PASSED: [(&str, &[&str]); 13] = [
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (loop [i 0, ^u8 done (as u8 0)]\n\
+             (if (< i 3) (recur (inc i) (+% done (summed (nth m i)))) (publish done))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (let [mixed (loop [k 0, ^u8 a (as u8 0)]\n\
+                         (if (< k 4)\n\
+                           (recur (inc k) (bit-xor (bit-xor a (nth (nth m 0) k))\n\
+                                                   (bit-xor (nth (nth m 1) k) (nth (nth m 2) k))))\n\
+                           a))]\n\
+             (loop [i 0, ^u8 done mixed]\n\
+               (if (< i 3) (recur (inc i) (+% done (summed (nth m i)))) (publish done)))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 4] m]\n\
+           (loop [i 0, ^u8 done (as u8 0)]\n\
+             (if (< i 4)\n\
+               (recur (inc i) (if (< i 2) (+% done (summed (nth m i))) done))\n\
+               (publish done))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12] [13 14 15 16]]"],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 4] m]\n\
+           (let [lead (loop [k 0, ^u8 a (as u8 0)]\n\
+                        (if (< k 4) (recur (inc k) (bit-xor (+% a a) (nth (nth m k) 0))) a))]\n\
+             (loop [i 0, ^u8 done lead]\n\
+               (if (< i 4)\n\
+                 (recur (inc i) (if (= i 2) done (+% done (summed (nth m i)))))\n\
+                 (publish done)))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12] [13 14 15 16]]"],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m ^:secret ^[[u8 4] 2] w]\n\
+           (let [a (loop [i 0, ^u8 done (as u8 0)]\n\
+                     (if (< i 3) (recur (inc i) (+% done (summed (nth m i)))) done))]\n\
+             (loop [i 0, ^u8 done a]\n\
+               (if (< i 2) (recur (inc i) (+% done (summed (nth w i)))) (publish done)))))",
+        &[
+            "[[1 2 3 4] [5 6 7 8] [9 10 11 12]]",
+            "[[13 14 15 16] [17 18 19 20]]",
+        ],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (let [a (loop [i 0, ^u8 done (as u8 0)]\n\
+                     (if (< i 3) (recur (inc i) (+% done (summed (nth m i)))) done))]\n\
+             (loop [i 0, ^u8 done a]\n\
+               (if (< i 3)\n\
+                 (recur (inc i) (bit-xor done (summed (nth m i))))\n\
+                 (publish done)))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defn ^:table scaled [^[u8 4] column ^u8 k] (reduce +% k column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (loop [i 0, ^u8 done (as u8 1)]\n\
+             (if (< i 3) (recur (inc i) (scaled (nth m i) done)) (publish done))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defn ^:table folded [^[u32 4] column] (reduce bit-xor (as u32 0) column))\n\
+         (defcircuit c [^:secret ^[[u32 4] 3] m]\n\
+           (let [lead (loop [k 0, ^u32 a (as u32 0)]\n\
+                        (if (< k 3) (recur (inc k) (bit-xor (+% a a) (nth (nth m k) 3))) a))]\n\
+             (loop [i 0, ^u32 done lead]\n\
+               (if (< i 3)\n\
+                 (recur (inc i) (bit-xor (+% done done) (folded (nth m i))))\n\
+                 (publish done)))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defn ^:mount inlaid [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (loop [i 0, ^u8 done (as u8 0)]\n\
+             (if (< i 3) (recur (inc i) (+% done (inlaid (nth m i)))) (publish done))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defn ^:mount inlaid [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (let [lead (loop [k 0, ^u8 a (as u8 0)]\n\
+                        (if (< k 3) (recur (inc k) (bit-xor (+% a a) (nth (nth m k) 1))) a))]\n\
+             (loop [i 0, ^u8 done lead]\n\
+               (if (< i 3) (recur (inc i) (+% done (inlaid (nth m i)))) (publish done)))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (loop [i 0, ^u8 done (+% (nth (nth m 1) 2) (nth (nth m 2) 0))]\n\
+             (if (< i 3) (recur (inc i) (+% done (summed (nth m i)))) (publish done))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+    ),
+    (
+        "(defn ^:table blended [^[gf256 2] column]\n\
+           (reduce + (as gf256 [(as gf128 0) (as gf128 0)]) column))\n\
+         (defcircuit c [^:secret ^[[gf256 2] 3] m]\n\
+           (let [lead (loop [k 0, ^gf256 a (as gf256 [(as gf128 0) (as gf128 0)])]\n\
+                        (if (< k 3) (recur (inc k) (+ a (nth (nth m k) 1))) a))]\n\
+             (loop [i 0, ^gf256 done lead]\n\
+               (if (< i 3) (recur (inc i) (+ done (blended (nth m i)))) (publish done)))))",
+        &[
+            "[[(as gf256 [(as gf128 1) (as gf128 2)]) (as gf256 [(as gf128 3) (as gf128 4)])] \
+             [(as gf256 [(as gf128 5) (as gf128 6)]) (as gf256 [(as gf128 7) (as gf128 8)])] \
+             [(as gf256 [(as gf128 9) (as gf128 10)]) (as gf256 [(as gf128 11) (as gf128 12)])]]",
+        ],
+    ),
+    (
+        HALVED,
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12] [13 14 15 16] [17 18 19 20] [21 22 23 24]]"],
+    ),
+];
+
+const HALVED: &str = "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+                      (defcircuit c [^:secret ^[[u8 4] 6] m]\n\
+                        (let [lead (loop [k 0, ^u8 a (as u8 0)]\n\
+                                     (if (< k 3)\n\
+                                       (recur (inc k) (bit-xor (+% a a) (nth (nth m (* 2 k)) 0)))\n\
+                                       a))]\n\
+                          (loop [i 0, ^u8 done lead]\n\
+                            (if (< i 6)\n\
+                              (recur (inc i) (if (= i 3) done (+% done (summed (nth m i)))))\n\
+                              (publish done)))))";
+
+/// Each way an argument that reads a secret input's stream stays keyed.
+const KEYED: [(&str, &[&str], &[KeyCounts]); 4] = [
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (let [a (loop [i 0, ^u8 done (as u8 0)]\n\
+                     (if (< i 3) (recur (inc i) (+% done (summed (nth m i)))) done))]\n\
+             (publish (summed [a a a a]))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+        &[("user/summed::args", &[4, 4])],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (loop [i 0, ^u8 done (as u8 0)]\n\
+             (if (< i 3)\n\
+               (recur (inc i) (let [row (nth m i)] (+% done (+% (summed row) (nth row 0)))))\n\
+               (publish done))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+        &[("user/summed::args", &[1])],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defn ^:table wrapped [^[u8 4] column] (+% (summed column) (as u8 1)))\n\
+         (defcircuit c [^:secret ^[[u8 4] 3] m]\n\
+           (loop [i 0, ^u8 done (as u8 0)]\n\
+             (if (< i 3) (recur (inc i) (+% done (wrapped (nth m i)))) (publish done))))",
+        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+        &[("user/wrapped::args", &[]), ("user/summed::args", &[4])],
+    ),
+    (
+        "(defn ^:table summed [^[u8 4] column] (reduce +% (as u8 0) column))\n\
+         (defcircuit c [^:secret ^[[u8 4] 2] m]\n\
+           (loop [i 0, ^u8 done (as u8 0)]\n\
+             (if (< i 2)\n\
+               (recur (inc i)\n\
+                 (loop [j 0, ^u8 a done]\n\
+                   (if (< j 2) (recur (inc j) (+% a (summed (nth m j)))) a)))\n\
+               (publish done))))",
+        &["[[1 2 3 4] [5 6 7 8]]"],
+        &[("user/summed::args", &[4])],
+    ),
+];
+
 const WORD_STEP: &str = "(bit-xor (bit-xor a f) (bit-and x f))";
 const FIELD_STEP: &str = "(+ (+ a x) (* x f))";
 
@@ -712,6 +1026,9 @@ const MOUNTED: &str = "(defn ^:mount ^{:protocol :pair} twice [^u32 x]\n\
                          (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) (+% a x)) a)))\n\
                        (defcircuit c [^:secret ^u32 x] (publish (twice x)) (publish (thrice x)))";
 
+/// Bus with the count of keys each of its requests holds in the report.
+type KeyCounts = (&'static str, &'static [usize]);
+
 struct Session {
     sources: SourceMap,
     interp: Interpreter,
@@ -918,15 +1235,45 @@ impl Session {
     }
 }
 
-fn corpus(source: &str, inputs: &[&str]) {
+fn agreed(source: &str, inputs: &[&str]) -> Session {
     let mut session = Session::new(&[("test.hk", source)]);
-
     let publics = session.witnessed("c", &[], inputs);
-    assert_eq!(publics, session.published("c", &[], inputs), "{source}");
 
+    assert_eq!(publics, session.published("c", &[], inputs), "{source}");
     assert_eq!(session.swept("c", inputs), [], "{source}");
 
-    session.scribbled("c", &[], inputs);
+    session
+}
+
+fn corpus(source: &str, inputs: &[&str]) {
+    agreed(source, inputs).scribbled("c", &[], inputs);
+}
+
+fn proved(source: &str, inputs: &[&str]) {
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let assembly = session.assembly("c", &[]);
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+    let (instance, witness) = session.statement(&assembly, inputs);
+
+    assert_verifies(&program, (&instance, &witness), &config());
+}
+
+fn key_counts(report: &str, bus: &str) -> Vec<usize> {
+    let request = format!("[:bus {bus} :request ");
+
+    report
+        .lines()
+        .filter_map(|line| line.strip_prefix(request.as_str()))
+        .map(|rest| {
+            let keys = rest
+                .split(['[', ']'])
+                .nth(1)
+                .unwrap_or_else(|| panic!("request of {bus} lists no key: {rest}"));
+
+            keys.split_whitespace().count()
+        })
+        .collect()
 }
 
 fn words(trace: &ColumnTrace) -> impl Iterator<Item = usize> + '_ {
@@ -1009,6 +1356,15 @@ fn failures(report: &PreflightReport<Block256>) -> String {
         text.push_str(&format!(
             "fixed {} row {} column {} {:?}\n",
             violation.pin_idx, violation.row_idx, violation.col_idx, violation.table
+        ));
+    }
+
+    for bus in report.bus_diagnostics.iter().take(8) {
+        let rows = &bus.mismatching_rows[..bus.mismatching_rows.len().min(8)];
+
+        text.push_str(&format!(
+            "bus {} imbalance {} rows {:?} clocks {:?} conflict {} inert {}\n",
+            bus.bus_id, bus.bus_imbalance, rows, bus.clock_collisions, bus.kind_conflict, bus.inert
         ));
     }
 
@@ -1182,6 +1538,312 @@ fn reader_corpus() {
     for (source, inputs) in READERS {
         corpus(source, inputs);
     }
+}
+
+#[test]
+fn shared_corpus() {
+    for (source, inputs) in SHARED {
+        corpus(source, inputs);
+        proved(source, inputs);
+    }
+}
+
+#[test]
+fn passed_corpus() {
+    for (source, inputs) in PASSED {
+        corpus(source, inputs);
+        proved(source, inputs);
+    }
+}
+
+#[test]
+fn keyed_corpus() {
+    for (source, inputs, buses) in KEYED {
+        corpus(source, inputs);
+        proved(source, inputs);
+
+        let mut session = Session::new(&[("test.hk", source)]);
+        let report = session.assembly("c", &[]).render().to_string();
+
+        for &(bus, keys) in buses {
+            assert_eq!(key_counts(&report, bus), keys, "{bus}\n{report}");
+        }
+    }
+}
+
+#[test]
+fn bind_splits_where_callee_rows_break() {
+    let mut session = Session::new(&[("test.hk", HALVED)]);
+    let report = session.assembly("c", &[]).render().to_string();
+
+    let ends = |side: &str| {
+        let endpoint = format!("[:bus user/c::tape {side} ");
+
+        report
+            .lines()
+            .filter(|line| line.starts_with(endpoint.as_str()))
+            .count()
+    };
+
+    // The first loop reads rows 0, 2 and 4 of `m`. `summed` skips row 3 and holds
+    // them in blocks 0, 2 and 3, a step no one bind takes, which splits it in two.
+    assert_eq!((ends(":request"), ends(":response")), (2, 2), "{report}");
+}
+
+#[test]
+fn tape_only_callee_witness() {
+    let source = "(defn ^:table matched [^[u8 2] pair]\n\
+                    (assert= (nth pair 0) (nth pair 1))\n\
+                    (as u32 1))\n\
+                  (defcircuit c [^:secret ^[[u8 2] 8] m]\n\
+                    (loop [i 0, ^u32 done (as u32 0)]\n\
+                      (if (< i 8) (recur (inc i) (+% done (matched (nth m i)))) (publish done))))";
+    let inputs = ["[[1 1] [2 2] [3 3] [4 4] [5 5] [6 6] [7 7] [8 8]]"];
+
+    agreed(source, &inputs);
+    proved(source, &inputs);
+}
+
+#[test]
+fn empty_last_row_witness() {
+    let source = "(defcircuit c [^:secret ^[[u8 2] 8] m]\n\
+                    (loop [i 0, ^u32 done (as u32 0)]\n\
+                      (if (< i 8)\n\
+                        (do (assert= ((m i) 0) ((m i) 1))\n\
+                          (publish ((m i) 0))\n\
+                          (recur (inc i) (+% done 1)))\n\
+                        done)))";
+    let inputs = ["[[1 1] [2 2] [3 3] [4 4] [5 5] [6 6] [7 7] [8 8]]"];
+
+    corpus(source, &inputs);
+    proved(source, &inputs);
+}
+
+#[test]
+fn shared_slot_forgery() {
+    let crossed = "(defcircuit c [^:secret ^[[u32 4] 3] m]\n\
+                     (let [mixed (loop [k 0, ^u32 a 0]\n\
+                                   (if (< k 4)\n\
+                                     (recur (inc k) (bit-xor (bit-xor a (nth (nth m 0) k))\n\
+                                                             (bit-xor (nth (nth m 1) k) (nth (nth m 2) k))))\n\
+                                     a))]\n\
+                       (loop [i 0, ^u32 b 252645135]\n\
+                         (if (< i 3)\n\
+                           (recur (inc i) (reduce bit-xor b (nth m i)))\n\
+                           (publish [mixed b])))))";
+
+    let turned = "(defcircuit c [^:secret ^[u32 4] v]\n\
+                    (let [mixed (loop [i 0, ^u32 a 0]\n\
+                                  (if (< i 4) (recur (inc i) (bit-xor a (nth v i))) a))]\n\
+                      (loop [i 0, ^u32 b 252645135]\n\
+                        (if (< i 4)\n\
+                          (recur (inc i) (bit-xor b (nth v (- 3 i))))\n\
+                          (publish [mixed b])))))";
+
+    let passed = "(defn ^:table folded [^[u32 4] column] (reduce bit-xor (as u32 0) column))\n\
+                  (defcircuit c [^:secret ^[[u32 4] 3] m]\n\
+                    (let [sums (loop [i 0, ^u32 a 0]\n\
+                                 (if (< i 3) (recur (inc i) (bit-xor a (folded (nth m i)))) a))]\n\
+                      (loop [k 0, ^u32 b 252645135]\n\
+                        (if (< k 3)\n\
+                          (recur (inc k) (bit-xor b (nth (nth m k) 0)))\n\
+                          (publish [sums b])))))";
+
+    let cases = [
+        (
+            crossed,
+            "[[17 18 19 20] [33 34 35 36] [49 50 51 52]]",
+            (17, 33),
+            3,
+        ),
+        (
+            turned,
+            "[286331153 572662306 858993459 1145324612]",
+            (1_145_324_612, 858_993_459),
+            4,
+        ),
+        (
+            passed,
+            "[[17 18 19 20] [33 34 35 36] [49 50 51 52]]",
+            (17, 33),
+            3,
+        ),
+    ];
+
+    for (source, input, reads, passes) in cases {
+        let mut session = Session::new(&[("test.hk", source)]);
+
+        let assembly = session.assembly("c", &[]);
+        let program = assembly.build::<Block256>(&session.interp).unwrap();
+        let honest = session.statement(&assembly, &[input]);
+        let (instance, mut witness) = session.statement(&assembly, &[input]);
+
+        let trace = &witness.trace;
+        let rows = instance.num_rows();
+
+        let (stream, first) = words(trace)
+            .flat_map(|column| (0..rows - 1).map(move |row| (column, row)))
+            .find(|&(column, row)| {
+                let read = |row| cell::b32_at(trace, column, row);
+
+                (read(row), read(row + 1)) == reads
+            })
+            .unwrap();
+
+        let state = words(trace)
+            .find(|&column| cell::b32_at(trace, column, first) == 252_645_135)
+            .unwrap();
+
+        let last = first + passes - 1;
+        let folded = cell::b32_at(trace, state, last + 1);
+        let held = (last + 1..rows)
+            .take_while(|&row| cell::b32_at(trace, state, row) == folded)
+            .count();
+
+        cell::xor_b32(&mut witness.trace, stream, last, 1);
+
+        for row in last + 1..=last + held {
+            cell::xor_b32(&mut witness.trace, state, row, 1);
+        }
+
+        let mut publics = instance.public_inputs().to_vec();
+        publics[1] = Block256::from(u128::from(folded ^ 1));
+
+        let forged = ProgramInstance::new(instance.num_rows(), publics);
+        let fault = Fault {
+            buses: &["user/c::tape"],
+            ..Fault::NONE
+        };
+
+        assert_rejected(
+            &program,
+            (&honest.0, &honest.1),
+            (&forged, &witness),
+            fault,
+            &config(),
+        );
+    }
+}
+
+#[test]
+fn shared_input_forgery() {
+    let source = "(defcircuit c [^:secret ^[u32 4] v]\n\
+                    (loop [i 0, ^u32 b 252645135]\n\
+                      (if (< i 4)\n\
+                        (recur (inc i) (bit-xor (+% b b) (nth v i)))\n\
+                        (publish [(nth v 3) b]))))";
+    let input = "[286331153 572662306 858993459 1145324612]";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let assembly = session.assembly("c", &[]);
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+    let honest = session.statement(&assembly, &[input]);
+    let (instance, mut witness) = session.statement(&assembly, &[input]);
+
+    let trace = &witness.trace;
+    let rows = instance.num_rows();
+
+    let (stream, first) = words(trace)
+        .flat_map(|column| (0..rows - 1).map(move |row| (column, row)))
+        .find(|&(column, row)| {
+            let read = |row| cell::b32_at(trace, column, row);
+
+            (read(row), read(row + 1)) == (286_331_153, 572_662_306)
+        })
+        .unwrap();
+
+    assert_eq!(cell::b32_at(trace, stream, first + 3), 1_145_324_612);
+
+    let direct: Vec<(usize, usize)> = words(trace)
+        .filter(|&column| column != stream)
+        .flat_map(|column| (0..rows).map(move |row| (column, row)))
+        .filter(|&(column, row)| cell::b32_at(trace, column, row) == 1_145_324_612)
+        .collect();
+
+    for (column, row) in direct {
+        cell::xor_b32(&mut witness.trace, column, row, 1);
+    }
+
+    let mut publics = instance.public_inputs().to_vec();
+    publics[0] = Block256::from(1_145_324_613u128);
+
+    let forged = ProgramInstance::new(instance.num_rows(), publics);
+    let fault = Fault {
+        buses: &["user/c::tape"],
+        ..Fault::NONE
+    };
+
+    assert_rejected(
+        &program,
+        (&honest.0, &honest.1),
+        (&forged, &witness),
+        fault,
+        &config(),
+    );
+}
+
+#[test]
+fn shared_swap_forgery() {
+    // Publishing `v` in order leaves the forged fold true for no secret.
+    let source = "(defcircuit c [^:secret ^[u32 4] v]\n\
+                    (let [mixed (loop [i 0, ^u32 a 0]\n\
+                                  (if (< i 4)\n\
+                                    (let [x (nth v i)]\n\
+                                      (publish x)\n\
+                                      (recur (inc i) (bit-xor a x)))\n\
+                                    a))]\n\
+                      (loop [i 0, ^u32 b 252645135]\n\
+                        (if (< i 4)\n\
+                          (recur (inc i) (bit-xor (+% b b) (nth v i)))\n\
+                          (publish [mixed b])))))";
+    let input = "[286331153 572662306 858993459 1145324612]";
+    let swapped = "[572662306 286331153 858993459 1145324612]";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+
+    let assembly = session.assembly("c", &[]);
+    let program = assembly.build::<Block256>(&session.interp).unwrap();
+    let honest = session.statement(&assembly, &[input]);
+    let (instance, mut witness) = session.statement(&assembly, &[swapped]);
+
+    let rows = instance.num_rows();
+    let second_loop = words(&witness.trace)
+        .flat_map(|column| (0..rows).map(move |row| (column, row)))
+        .filter(|&(column, row)| cell::b32_at(&witness.trace, column, row) == 252_645_135)
+        .map(|(_, row)| row)
+        .min()
+        .unwrap();
+
+    let columns: Vec<usize> = words(&witness.trace).collect();
+    for column in columns {
+        for row in 0..second_loop {
+            let kept = cell::b32_at(&honest.1.trace, column, row);
+
+            cell::set_b32(&mut witness.trace, column, row, kept);
+        }
+    }
+
+    let mut publics = honest.0.public_inputs().to_vec();
+    let folded = publics.len() - 1;
+
+    assert_ne!(publics[folded], instance.public_inputs()[folded]);
+
+    publics[folded] = instance.public_inputs()[folded];
+
+    let forged = ProgramInstance::new(instance.num_rows(), publics);
+    let fault = Fault {
+        buses: &["user/c::tape"],
+        ..Fault::NONE
+    };
+
+    assert_rejected(
+        &program,
+        (&honest.0, &honest.1),
+        (&forged, &witness),
+        fault,
+        &config(),
+    );
 }
 
 #[test]
