@@ -407,7 +407,7 @@ refused "version tie on a hekate of the model's version from elsewhere" \
   "heka links hekate-core from git+https://example.invalid/hekate, neither crates.io nor a commit" \
   "${tie_check[@]}"
 
-# The layout's hekate becomes a git checkout of one commit, which heka's lock then names.
+# The layout's hekate as a git checkout of one commit, with heka's lock naming it or another commit.
 tie_layout 0.40.0 0.40.0 0.13.0 0.13.0 0.13.0 0.13.0
 git -C "$tie/hekate" init -q
 git -C "$tie/hekate" -c user.name=control -c user.email=control@example.invalid \

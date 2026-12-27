@@ -129,8 +129,8 @@ The checks run in order and refuse at the first departure, naming it (`Refusal`)
   a cell for each reader, an input or a stream that reads the tape. C binds the two readers
   of a shared slot, one as holder and the other as its follower, and Π holds for each bind
   a `Permutation` endpoint on the `tape` bus of the circuit's body (`bindDemand`). Its key
-  opens with three numbers that name one cell of the holder, the holder's row, the follower's
-  row and a channel, and ends with the reader's value, which lets the bus balance only where
+  opens with the holder's row, the follower's row and a channel, three numbers that name one
+  cell of the holder, and ends with the reader's value, which lets the bus balance only where
   the two cells hold one value. Each number is a constant, the row of the emit, or a column Π
   fixes. The checker reads such a column on every emit, and refuses a bind that reads one on
   more emits than `cutBound` (`bindLane`). A slot three readers read is refused. A stream that

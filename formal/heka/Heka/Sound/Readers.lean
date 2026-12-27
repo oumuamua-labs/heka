@@ -705,10 +705,10 @@ theorem meets_iff {P A : TapeReader} {s : ℕ} :
   rw [← shared_mem]
   exact exists_congr fun I => and_congr_right fun _ => decide_eq_true_iff
 
-/-- Follower lane of a reader, among readers apart from each other of whose
-lanes `loose` finds none, emits on as many slots as it has emits, on each once.
-Each of those slots a reader of the node the lane names and a reader of another
-node both read as the first slot of an element, and the two are bound on it. -/
+/-- Where readers `rs` are apart from each other and `loose` finds none of their lanes,
+follower lane `f` of reader `B` among them emits on as many slots as it has emits, on
+each once. A reader of `B`'s node and a reader of another node both read each of those
+slots as the first slot of an element, and the two readers are bound on that slot. -/
 theorem loose_cover {rs : List TapeReader} (hap : rs.Pairwise Apart) (h : loose rs = none)
     {B : TapeReader} (hB : B ∈ rs) {f : Lane} (hf : f ∈ B.lanes) (hr : f.role = .follower) :
     (List.range' f.emits.first f.emits.count f.emits.step).Nodup ∧ f.emits.count = f.count ∧

@@ -78,11 +78,11 @@ def Held.Runs (g : Graph) (H : Held) (pl : Graph.Placed) (f : ℕ) : Prop :=
         wholeOf ty (sl.map (slotOn (H.t.virtualTrace H.P)
           (H.blk * H.h.block + readyRow H.env))) = face v
 
-/-- Values the calls of a held seat pass by tape, held by their callees. Each run of
-a call has a seat of its callee holding the block that answers it, the block as many past
-the first rank C records for the call as the run. Each input the call passes by tape takes
-a node among its operands, and every value good for that node in the frame of the run
-(`Held.good`) is one the readers of the input hold in that block (`Held.InputWant`). -/
+/-- Values the calls of a held seat pass by tape, held by their callees. Each run of a call
+has a seat of its callee holding the block that answers it, as many blocks past the first rank
+C records for the call as runs of the call come before that run. Each input the call passes
+by tape takes a node among its operands, and every value good for that node in the frame of
+the run (`Held.good`) is one the readers of the input hold in that block (`Held.InputWant`). -/
 def Held.PassedHeld (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ) (hs : Heights)
     (pub : List GF256) (T : ℕ → ℕ → ℕ → GF256) (H : Held)
     (tape : List (Option Graph.Value)) : Prop :=

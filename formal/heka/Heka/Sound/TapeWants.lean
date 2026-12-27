@@ -33,13 +33,13 @@ the demand is free (`TapeWalk.Tied`, `Held.Seat.node_cell`). The value in one re
 therefore meets the demand of the other (`TapeWalk.tied_bound`), and all the readers that
 read a slot as the first slot of an element have a common value (`TapeWalk.claims_met`).
 
-`Held.Seat.slot_value` reads this off the readers `bindings` checks on the circuit's
-body (`Readers`). Every node with a demand on a slot has a reader that reads the slot
-as the first slot of an element. The whole tape of a stream passed by tape is the one
-exception. Its demand is on its type alone, and `bindings` types it like every reader
-it meets. The value of the slot is the one the main table's tape holds there. A `gf256`
-value takes the next slot too, which no reader reads as the first slot of an element,
-and the demand of a stream passed by tape is what hands each callee its inputs.
+`Held.Seat.slot_value` reads this off the readers `bindings` checks on the circuit's body
+(`Readers`). Every node with a demand on a slot has a reader that reads the slot as the first
+slot of an element. One kind of reader stands outside `TapeWalk.claims_met`, the whole
+tape of a stream passed by tape. Its demand is on its type alone, and `bindings` types it
+like every reader it meets. The value of the slot is the one the main table's tape holds
+there. A `gf256` value takes the next slot too, which no reader reads as the first slot of
+an element, and the demand of a stream passed by tape is what hands each callee its inputs.
 -/
 
 @[expose] public section
