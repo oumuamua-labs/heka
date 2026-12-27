@@ -54,3 +54,13 @@
              (if (< i n)
                (recur (inc i) (if (bit i 0) (+% a 1) a))
                a))))
+
+(defcircuit paced [^:static n ^:secret ^u32 x]
+  (publish (loop [j 0, ^u32 acc x]
+             (if (< j 4)
+               (recur (inc j) (let [a (loop [i 0, ^u32 a acc]
+                                        (if (< i n)
+                                          (recur (inc i) (+% a 1))
+                                          a))]
+                                (if (bit j 0) (+% a 1) a)))
+               acc))))

@@ -152,4 +152,49 @@ name = "alternating"
 circuit = "app.loops/alternating"
 statics = ["16"]
 
+[[package.metadata.heka.instance]]
+name = "paced"
+circuit = "app.loops/paced"
+statics = ["4"]
+
+[[package.metadata.heka.instance]]
+name = "words"
+circuit = "app.tapes/words"
+
+[[package.metadata.heka.instance]]
+name = "held"
+circuit = "app.tapes/held"
+
+[[package.metadata.heka.instance]]
+name = "mixed"
+circuit = "app.tapes/mixed"
+
+[[package.metadata.heka.instance]]
+name = "rowed"
+circuit = "app.tapes/rowed"
+
+[[package.metadata.heka.instance]]
+name = "uneven"
+circuit = "app.tapes/uneven"
+
+[[package.metadata.heka.instance]]
+name = "crossed"
+circuit = "app.tapes/crossed"
+
+[[package.metadata.heka.instance]]
+name = "halved"
+circuit = "app.tapes/halved"
+
+[[package.metadata.heka.instance]]
+name = "sited"
+circuit = "app.tapes/sited"
+
+[[package.metadata.heka.instance]]
+name = "reread"
+circuit = "app.tapes/reread"
+
+[[package.metadata.heka.instance]]
+name = "handed"
+circuit = "app.tapes/handed"
+
 [workspace]

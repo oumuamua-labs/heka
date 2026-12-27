@@ -1,0 +1,93 @@
+;; SPDX-FileCopyrightText: 2026 Andrei Kochergin <andrei@oumuamua.dev>
+;; SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
+;; SPDX-License-Identifier: MIT OR Apache-2.0
+
+(ns app.tapes)
+
+(defn ^:table summed [^[u8 4] column]
+  (reduce +% (as u8 0) column))
+
+(defn ^:table scaled [^[u8 4] column ^u8 k]
+  (reduce +% k column))
+
+(defn ^:table xored [^[u8 4] column]
+  (reduce bit-xor (as u8 0) column))
+
+(defn ^:table blended [^[gf256 2] column]
+  (reduce + (as gf256 [(as gf128 0) (as gf128 0)]) column))
+
+(defn ^:table wrapped [^[u8 4] column]
+  (+% (summed column) (as u8 1)))
+
+(defcircuit words [^:secret ^[u32 4] v]
+  (loop [i 0, ^u32 acc (v 0)]
+    (if (< i 4)
+      (recur (inc i) (bit-xor (+% acc acc) (v i)))
+      (publish [acc (v 3)]))))
+
+(defcircuit held [^:secret ^[[u8 4] 3] m]
+  (loop [c 0, ^u8 done (+% (nth (nth m 1) 2) (nth (nth m 2) 0))]
+    (if (< c 3)
+      (recur (inc c) (+% done (summed (nth m c))))
+      (publish done))))
+
+(defcircuit mixed [^:secret ^[[u8 4] 3] m]
+  (loop [c 0, ^u8 done (as u8 1)]
+    (if (< c 3)
+      (recur (inc c) (scaled (nth m c) done))
+      (publish done))))
+
+(defcircuit rowed [^:secret ^[[u8 4] 4] m ^:secret ^[[u8 4] 4] n]
+  (let [lead (loop [c 0, ^u8 a (as u8 0)]
+               (if (< c 4)
+                 (recur (inc c) (bit-xor (+% a (nth (nth m 0) c)) (nth (nth n 0) c)))
+                 a))]
+    (loop [c 0, ^u8 done lead]
+      (if (< c 4)
+        (recur (inc c) (bit-xor (+% done (summed (nth m c))) (xored (nth n c))))
+        (publish done)))))
+
+(defcircuit uneven [^:secret ^[[u8 4] 5] m]
+  (let [lead (loop [c 0, ^u8 a (as u8 0)]
+               (if (< c 5)
+                 (recur (inc c) (bit-xor (+% a a) (nth (nth m c) 0)))
+                 a))]
+    (loop [c 0, ^u8 done lead]
+      (if (< c 5)
+        (recur (inc c) (if (= c 3) done (+% done (summed (nth m c)))))
+        (publish done)))))
+
+(defcircuit crossed [^:secret ^[[gf256 2] 3] m]
+  (loop [c 0, ^gf256 done (nth (nth m 2) 0)]
+    (if (< c 3)
+      (recur (inc c) (if (= c 2) done (+ done (blended (nth m c)))))
+      (publish done))))
+
+(defcircuit halved [^:secret ^[[u8 4] 6] m]
+  (let [lead (loop [k 0, ^u8 a (as u8 0)]
+               (if (< k 3)
+                 (recur (inc k) (bit-xor (+% a a) (nth (nth m (* 2 k)) 0)))
+                 a))]
+    (loop [i 0, ^u8 done lead]
+      (if (< i 6)
+        (recur (inc i) (if (= i 3) done (+% done (summed (nth m i)))))
+        (publish done)))))
+
+(defcircuit sited [^:secret ^[[u8 4] 3] m]
+  (let [a (loop [i 0, ^u8 done (as u8 0)]
+            (if (< i 3)
+              (recur (inc i) (+% done (summed (nth m i))))
+              done))]
+    (publish (summed [a a a a]))))
+
+(defcircuit reread [^:secret ^[[u8 4] 3] m]
+  (loop [i 0, ^u8 done (as u8 0)]
+    (if (< i 3)
+      (recur (inc i) (let [row (nth m i)] (+% done (+% (summed row) (nth row 0)))))
+      (publish done))))
+
+(defcircuit handed [^:secret ^[[u8 4] 3] m]
+  (loop [i 0, ^u8 done (as u8 0)]
+    (if (< i 3)
+      (recur (inc i) (+% done (wrapped (nth m i))))
+      (publish done))))
