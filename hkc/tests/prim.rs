@@ -12,6 +12,7 @@ use heka_rt::divide;
 use heka_rt::field::Tower;
 use heka_rt::fill;
 use heka_rt::kernel::{Cell, Index, Kernel, Lowering, Operand};
+use hekate_core::errors;
 use hekate_core::trace::{ColumnType, TraceBuilder};
 use hekate_math::{
     Bit, Block8, Block16, Block32, Block64, Block128, Block256, Flat, HardwareField, TowerField,
@@ -438,7 +439,8 @@ impl<'a> Backend for Quiet<'a> {
         _: &[Self::Expr],
         _: &[Self::Expr],
         _: Schoolbook<'_, Self::Expr>,
-    ) {
+    ) -> Result<(), Refusal> {
+        Ok(())
     }
 
     fn constrain(&mut self, _: &'static str, _: Self::Expr) {}
@@ -1940,6 +1942,73 @@ fn entries_refuse_short_faces_and_counts() {
             got: 1
         })
     );
+}
+
+#[test]
+fn build_refuses_cells_off_schoolbook_layout() {
+    let cs = ConstraintSystem::<F>::new();
+    let mut backend = Build::new(&cs);
+
+    let cells: Vec<Expr<'_, F>> = (0..14).map(|at| cs.col(at)).collect();
+    let (x, rest) = cells.split_at(2);
+    let (y, rest) = rest.split_at(2);
+    let (pp0, rest) = rest.split_at(2);
+    let (carry, product) = rest.split_at(4);
+
+    let whole = Schoolbook {
+        pp0,
+        sums: &[],
+        carries: &[carry],
+    };
+
+    let refused = [
+        (&x[..0], y, product, whole),
+        (x, &y[..0], product, whole),
+        (x, &y[..1], product, whole),
+        (x, y, &product[..3], whole),
+        (
+            x,
+            y,
+            product,
+            Schoolbook {
+                pp0: &pp0[..1],
+                ..whole
+            },
+        ),
+        (
+            x,
+            y,
+            product,
+            Schoolbook {
+                sums: &[carry],
+                ..whole
+            },
+        ),
+        (
+            x,
+            y,
+            product,
+            Schoolbook {
+                carries: &[&carry[..3]],
+                ..whole
+            },
+        ),
+    ];
+
+    for (x, y, product, scratch) in refused {
+        assert!(matches!(
+            backend.schoolbook_mul(x, y, product, scratch),
+            Err(Refusal::Shape(errors::Error::Protocol {
+                protocol: "int_arith",
+                ..
+            }))
+        ));
+    }
+
+    assert_eq!(cs.num_roots(), 0);
+
+    assert_eq!(backend.schoolbook_mul(x, y, product, whole), Ok(()));
+    assert_ne!(cs.num_roots(), 0);
 }
 
 #[test]

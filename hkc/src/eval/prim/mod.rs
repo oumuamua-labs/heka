@@ -8,7 +8,8 @@ mod linear;
 
 use heka_rt::field::{self, Limbs};
 use heka_rt::kernel::{Cell, Gate, Index, Kernel, Lowering};
-use hekate_gadgets::atoms::int_arith::{self, SchoolbookMulWitness};
+use hekate_core::errors;
+use hekate_gadgets::atoms::int_arith::{self, SchoolbookMul, SchoolbookMulWitness};
 use hekate_math::{Block256, TowerField};
 use hekate_program::constraint::builder::{ConstraintSystem, Expr};
 
@@ -16,7 +17,7 @@ use super::term::{Op, Scalar};
 
 /// Destination of the constraints the primitive table writes.
 /// The in-process build hands each call to hekate's constraint
-/// system, and the Rust emitter prints the same calls as source.
+/// system, and layout runs the same calls to count their terms.
 pub trait Backend {
     /// Handle to one expression the backend holds, copied freely.
     type Expr: Copy;
@@ -55,16 +56,16 @@ pub trait Backend {
         borrow: Option<Self::Expr>,
     ) -> Self::Expr;
 
-    /// Constrains `product` to the full product `x · y` over the
-    /// stage cells in `scratch`, as `int_arith::schoolbook_mul`
-    /// does. `y` is the multiplier, one stage per bit.
+    /// Constrains `product` to the full product `x · y` over the stage cells
+    /// in `scratch`, as `int_arith::schoolbook_mul` does, one stage per bit
+    /// of multiplier `y`. Refuses the widths `SchoolbookMul::new` refuses.
     fn schoolbook_mul(
         &mut self,
         x: &[Self::Expr],
         y: &[Self::Expr],
         product: &[Self::Expr],
         scratch: Schoolbook<'_, Self::Expr>,
-    );
+    ) -> Result<(), Refusal>;
 
     /// Adds constraint `x = 0`. When it fails, preflight names it
     /// by `label`, which leads the report back to the `.hk` source.
@@ -153,14 +154,18 @@ impl<'a, F: TowerField + From<Block256>> Backend for Build<'a, F> {
         y: &[Expr<'a, F>],
         product: &[Expr<'a, F>],
         scratch: Schoolbook<'_, Expr<'a, F>>,
-    ) {
+    ) -> Result<(), Refusal> {
         let witness = SchoolbookMulWitness {
             pp0: scratch.pp0,
             sums: scratch.sums,
             carries: scratch.carries,
         };
 
-        int_arith::schoolbook_mul(self.cs, x, y, product, &witness);
+        let shape = SchoolbookMul::new(x, y, product, &witness).map_err(Refusal::Shape)?;
+
+        int_arith::schoolbook_mul(self.cs, &shape);
+
+        Ok(())
     }
 
     fn constrain(&mut self, label: &'static str, x: Expr<'a, F>) {
@@ -300,7 +305,15 @@ impl Backend for TermCount {
         }
     }
 
-    fn schoolbook_mul(&mut self, _: &[Terms], _: &[Terms], _: &[Terms], _: Schoolbook<'_, Terms>) {}
+    fn schoolbook_mul(
+        &mut self,
+        _: &[Terms],
+        _: &[Terms],
+        _: &[Terms],
+        _: Schoolbook<'_, Terms>,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
 
     fn constrain(&mut self, _: &'static str, _: Terms) {}
 }
@@ -406,6 +419,10 @@ pub enum Refusal {
 
     /// Cells counted other than the bits and elements of `cells()`.
     Cells { expected: usize, got: usize },
+
+    /// Operands or cells off the widths the backend's
+    /// `schoolbook_mul` takes, with hekate's error.
+    Shape(errors::Error),
 }
 
 /// One row of the primitive table, one op on operands of one type.
@@ -619,9 +636,9 @@ impl Entry {
         })
     }
 
-    /// Emits this entry's constraints, its checks last, and its result faces,
-    /// and returns how many checks it wrote. Refuses operand faces short of
-    /// `reads`, cells other than `cells()` counts and faces past `gives()`.
+    /// Emits this entry's constraints, its checks last, and its result faces, and
+    /// returns how many checks it wrote. Refuses faces short of `reads` or past
+    /// `gives()`, cells other than `cells()` counts and widths the backend refuses.
     pub fn constrain<B: Backend>(
         self,
         backend: &mut B,
@@ -652,14 +669,16 @@ impl Entry {
             Lowering::Sub { checked } => chain::sum(&mut site, true, checked),
             Lowering::Negate { checked: true } => chain::zero(&mut site, self.width()),
             Lowering::Negate { checked: false } => chain::negate(&mut site),
-            Lowering::Mul { checked: true } => chain::schoolbook(&mut site),
+            Lowering::Mul { checked: true } => chain::schoolbook(&mut site)?,
             Lowering::Mul { checked: false } => chain::truncated(&mut site),
             Lowering::Below { swap, flip } => chain::below(&mut site, swap, flip),
             Lowering::Extreme { max } => chain::extreme(&mut site, max),
             Lowering::Equal => inverse::equal(&mut site, self.width()),
             Lowering::Inverse => inverse::inverse(&mut site),
             Lowering::Divide => inverse::divide(&mut site),
-            Lowering::Quotient { remainder } => chain::quotient(&mut site, self.width(), remainder),
+            Lowering::Quotient { remainder } => {
+                chain::quotient(&mut site, self.width(), remainder)?
+            }
             Lowering::QuotientBy { remainder, divisor } => {
                 chain::quotient_by(&mut site, self.width(), remainder, divisor)
             }

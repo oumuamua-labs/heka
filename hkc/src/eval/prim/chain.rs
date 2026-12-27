@@ -4,7 +4,10 @@
 
 use heka_rt::kernel::mask;
 
-use super::{Backend, Schoolbook, Site, choose, inverse, pack, word_of};
+use super::{Backend, Refusal, Schoolbook, Site, choose, inverse, pack, word_of};
+
+/// Cells of one full product, and the cells after them in their run.
+type Split<'c, E> = (&'c [E], &'c [E]);
 
 /// Constrains `x + y`, or `x - y` when `borrow`, over the operands' bits.
 /// Carries below the top are committed cells, and `checked` also holds
@@ -132,31 +135,37 @@ pub(super) fn extreme<B: Backend>(site: &mut Site<'_, '_, B>, max: bool) {
 
 /// Multiplies through `schoolbook_mul` and holds the
 /// product's high half at zero, the overflow check of `*`.
-pub(super) fn schoolbook<B: Backend>(site: &mut Site<'_, '_, B>) {
+pub(super) fn schoolbook<B: Backend>(site: &mut Site<'_, '_, B>) -> Result<(), Refusal> {
     let (x, y) = (site.operands[0], site.operands[1]);
     let n = x.bits.len();
     let cells = site.cells;
 
-    let (full, _) = product(site, x.bits, y.bits, cells);
+    let (full, _) = product(site, x.bits, y.bits, cells)?;
 
     for &high in &full[n..] {
         site.check(high);
     }
 
     site.give(&full[..n]);
+
+    Ok(())
 }
 
 /// Divides `x` by `y` over committed quotient `q` and remainder `r`,
 /// its roots definitions on every row: `q·y + r = x` with no step
 /// overflowing, `r < y` where `y ≠ 0`, and `q` all ones where `y = 0`.
-pub(super) fn quotient<B: Backend>(site: &mut Site<'_, '_, B>, width: u16, remainder: bool) {
+pub(super) fn quotient<B: Backend>(
+    site: &mut Site<'_, '_, B>,
+    width: u16,
+    remainder: bool,
+) -> Result<(), Refusal> {
     let (x, y) = (site.operands[0], site.operands[1]);
     let n = usize::from(width);
     let cells = site.cells;
 
     let (q, rest) = cells.split_at(n);
     let (r, rest) = rest.split_at(n);
-    let (full, rest) = product(site, q, y.bits, rest);
+    let (full, rest) = product(site, q, y.bits, rest)?;
     let (low, high) = full.split_at(n);
 
     let chain = n.saturating_sub(1);
@@ -205,6 +214,8 @@ pub(super) fn quotient<B: Backend>(site: &mut Site<'_, '_, B>, width: u16, remai
         true => site.give(r),
         false => site.give(q),
     }
+
+    Ok(())
 }
 
 /// Divides `x` by constant `divisor` over committed quotient `q` and
@@ -399,7 +410,7 @@ fn product<'c, B: Backend>(
     x: &[B::Expr],
     y: &[B::Expr],
     cells: &'c [B::Expr],
-) -> (&'c [B::Expr], &'c [B::Expr]) {
+) -> Result<Split<'c, B::Expr>, Refusal> {
     let n = x.len();
 
     let (pp0, mut rest) = cells.split_at(n);
@@ -430,9 +441,9 @@ fn product<'c, B: Backend>(
         carries: &carries,
     };
 
-    site.backend.schoolbook_mul(x, y, full, scratch);
+    site.backend.schoolbook_mul(x, y, full, scratch)?;
 
-    (full, rest)
+    Ok((full, rest))
 }
 
 /// Defines each cell of `cells` as the carry of `x + y` at
