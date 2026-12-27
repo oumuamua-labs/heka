@@ -139,9 +139,9 @@ rechecks each of them with the pinned build.
    one-place change to Π, C or G that breaks what the checker requires, and its cap, budgets and
    bound on its cuts tightened below what the instance needs, with the refusal the change
    expects, accepts each change that breaks nothing within the bounds, and fails on a change no
-   instance has. It runs first on tables built by hand, which give a site to the checks no
-   instance reaches, such as those of a fixed column of G placed as a word or read past the row
-   of its node.
+   instance has. It runs first on tables built by hand, which give a site to the refusals no
+   change of an instance reaches, such as those of a fixed column of G placed as a word or read
+   past the row of its node.
 9. `tools/reproducible.sh`: two clean builds of `heka-check` are equal byte for byte and match the
    pin, built against the hekate model the pin names.
 10. `tools/versions.py`: heka's hekate dependencies are the releases the models transcribe, from

@@ -29,12 +29,12 @@ holds no loop, the cut of its blocks (`squeezed`) or of its emits (`clipped`) to
 and each must be refused in that bound's words. G with every node marked fixed (`phases`)
 must be accepted, because G's run reads no phase and the checker may not read one either.
 
-Some departures come from no mutant of an instance. The suite's programs hold loops
-inside loops, a stream of listed elements and fixed columns of G placed on one bit
-column or as one-hot bits, but none placed as a word and none read past its node's own
-row. A bind that departs in its lane or its type and in nothing else has no site in
-an instance either, where a change of one place meets an earlier check. Tables of G
-built by hand give those departures a site and run first, each described by its own doc.
+Some departures come from no mutant of an instance. The suite's programs hold loops inside loops,
+a stream of listed elements and fixed columns of G placed on one bit column or as one-hot bits,
+one of them read past its node's own row, but none placed as a word, and no mutant changes what
+a column that Π fixes holds on one row alone. A bind that departs in its lane or its type and in
+nothing else has no site in an instance either, where a change of one place meets an earlier check.
+Tables of G built by hand give those departures a site and run first, each described by its own doc.
 
 - Liveness (`caseLiveness`) must accept two cases in which the passes of loop `O` differ only in
   how a loop inside it runs, and refuse each, in the words of a guard that does not mark, once its
