@@ -1360,7 +1360,9 @@ impl Demand {
         let kept = cover.reach(&self.selection, first, &published);
         let admits = kept.map_or(1, |row| (row + 1).next_power_of_two());
 
-        if admits < rows {
+        // The assembly fills a native's table with
+        // its chiplet's columns and reads no selector.
+        if table.native.is_none() && admits < rows {
             let every = Band {
                 scope: None,
                 rows: Rows::Every,
