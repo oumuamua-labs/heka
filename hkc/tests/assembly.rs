@@ -518,7 +518,8 @@ fn table_function_on_no_bus_holds_its_height() {
         .and_then(|rest| rest.split("[:table ").next());
 
     // `matched` takes both inputs by tape and returns no node, which leaves it
-    // no bus. Its 8 one-row blocks fill its table, where no gate keeps a bit.
+    // no bus. Its 8 one-row blocks fill its table, where no gate keeps the bit
+    // of a selector, and the selector hkc adds on every row holds its height.
     assert!(!report.contains("[:bus "), "{report}");
     assert!(
         table.is_some_and(|rows| rows.contains("(cadence 1 8 0 [1])]")),
