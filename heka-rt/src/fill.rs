@@ -5,23 +5,24 @@
 use std::{fmt, mem};
 
 use hekate_core::errors;
-use hekate_core::trace::{ColumnTrace, ColumnType, TraceBuilder};
-use hekate_math::{Bit, Block8, Block16, Block32, Block64, Block128, Flat, TowerField};
+use hekate_core::trace::{ColumnTrace, TraceBuilder};
+use hekate_math::TowerField;
 use hekate_program::{ProgramInstance, ProgramWitness};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::field::{self, Limbs, Tower};
-use super::kernel::{Cell, Kernel, Operand};
-use super::plan::{Arg, Columns, Node, Op, Place, Plan, Rows, Strided};
+use super::field::{Limbs, Tower};
+use super::frame::{self, Control, Frame, Scratch};
+use super::kernel::{Kernel, Operand};
+use super::plan::{Arg, Op, Plan, Rows, Strided};
 use super::shape::range;
 
 /// Fault of the filler, a trace hekate refuses or a plan at odds with itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Table height `TraceBuilder` refuses.
+    /// Table height that is no power of two or that `TraceBuilder` refuses.
     Rows,
 
-    /// Cell `TraceBuilder` refuses to set.
+    /// Cell past the height of its trace.
     Trace,
 
     /// Node or call whose arguments or results the plan miscounts.
@@ -58,8 +59,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rows => f.write_str("table height `TraceBuilder` refuses"),
-            Self::Trace => f.write_str("cell `TraceBuilder` refuses to set"),
+            Self::Rows => {
+                f.write_str("table height that is no power of two or that `TraceBuilder` refuses")
+            }
+            Self::Trace => f.write_str("cell past the height of its trace"),
             Self::Miscount => {
                 f.write_str("node or call whose arguments or results the plan miscounts")
             }
@@ -108,12 +111,45 @@ pub struct Native {
     pub tables: usize,
 }
 
+/// Values of one row by local node, none
+/// where the plan holds the value at zero.
+struct Held {
+    values: Zeroizing<Vec<Limbs>>,
+    live: Vec<bool>,
+}
+
+impl Held {
+    fn new(nodes: usize) -> Self {
+        Self {
+            values: Zeroizing::new(vec![[0, 0]; nodes]),
+            live: vec![false; nodes],
+        }
+    }
+
+    fn get(&self, node: usize) -> Option<Limbs> {
+        self.live[node].then(|| self.values[node])
+    }
+
+    fn set(&mut self, node: usize, value: Option<Limbs>) {
+        self.live[node] = value.is_some();
+
+        if let Some(value) = value {
+            self.values[node] = value;
+        }
+    }
+}
+
 struct Tape {
-    builder: Option<TraceBuilder>,
-    flat: Vec<bool>,
-    row: Zeroizing<Vec<u128>>,
-    now: Zeroizing<Vec<Limbs>>,
-    before: Zeroizing<Vec<Limbs>>,
+    trace: Option<ColumnTrace>,
+    row: Scratch,
+    now: Held,
+    before: Held,
+    control: Control,
+
+    /// Control of the row before in the trace,
+    /// whichever row was filled before in time.
+    former: Control,
+
     cells: Zeroizing<Vec<Limbs>>,
     operands: Zeroizing<Vec<Operand>>,
     inputs: Zeroizing<Vec<u128>>,
@@ -124,17 +160,24 @@ struct Tape {
 }
 
 impl Tape {
-    fn new(plan: &Plan<'_>, at: usize, inputs: Zeroizing<Vec<u128>>) -> Result<Self, Error> {
+    fn new(
+        plan: &Plan<'_>,
+        at: usize,
+        frame: &Frame,
+        inputs: Zeroizing<Vec<u128>>,
+    ) -> Result<Self, Error> {
         let table = &plan.tables[at];
         let types = &plan.types[range(table.types)];
 
-        let builder = match (table.native, table.rows) {
+        let trace = match (table.native, table.rows) {
             (Some(_), _) | (None, 0) => None,
-            (None, rows) => {
+            (None, rows) if rows.is_power_of_two() => {
                 let vars = rows.trailing_zeros() as usize;
+                let builder = TraceBuilder::new_secret(types, vars).map_err(|_| Error::Rows)?;
 
-                Some(TraceBuilder::new_secret(types, vars).map_err(|_| Error::Rows)?)
+                Some(builder.build())
             }
+            (None, _) => return Err(Error::Rows),
         };
 
         let asked = match table.native {
@@ -149,13 +192,6 @@ impl Tape {
             }
             None => Vec::new(),
         };
-
-        let mut flat = vec![false; types.len()];
-        for &place in &plan.places[range(table.places)] {
-            if let Place::Flat(column) = place {
-                flat[column as usize] = true;
-            }
-        }
 
         // A refill past capacity frees the old buffer unwiped.
         let (cells, operands) = plan.nodes[range(table.nodes)]
@@ -172,11 +208,12 @@ impl Tape {
             });
 
         Ok(Self {
-            builder,
-            flat,
-            row: Zeroizing::new(vec![0; types.len()]),
-            now: Zeroizing::new(vec![[0, 0]; table.nodes.1 as usize]),
-            before: Zeroizing::new(vec![[0, 0]; table.nodes.1 as usize]),
+            trace,
+            row: Scratch::new(types.len()),
+            now: Held::new(table.nodes.1 as usize),
+            before: Held::new(table.nodes.1 as usize),
+            control: Control::new(frame),
+            former: Control::new(frame),
             cells: Zeroizing::new(Vec::with_capacity(cells)),
             operands: Zeroizing::new(Vec::with_capacity(operands)),
             inputs,
@@ -197,10 +234,8 @@ enum Row {
 struct Filler<'f> {
     plan: &'f Plan<'f>,
     natives: &'f [Native],
+    frames: Vec<Frame>,
     tapes: Vec<Tape>,
-    publics: Vec<u128>,
-    order: Vec<u32>,
-    next: usize,
 }
 
 impl Filler<'_> {
@@ -219,7 +254,7 @@ impl Filler<'_> {
 
             for (at, leaf) in leaves.iter().enumerate() {
                 if leaf.ready == offset {
-                    results[at] = self.arg(table, leaf.arg, Row::Now);
+                    results[at] = self.read(table, leaf.arg);
                 }
             }
         }
@@ -227,10 +262,19 @@ impl Filler<'_> {
         Ok(())
     }
 
-    fn padding(&mut self, table: usize) -> Result<(), Error> {
+    fn finish(&mut self, table: usize) -> Result<(), Error> {
         let data = self.plan.tables[table];
-        for row in data.block * data.blocks..data.rows {
+        let settled = self.frames[table].settled;
+
+        for row in data.block * data.blocks..data.rows.min(settled + 1) {
             self.row(table, row, None)?;
+        }
+
+        if let Some(trace) = &mut self.tapes[table].trace {
+            let frame = &self.frames[table];
+
+            frame.repeat(&mut trace.columns, settled as usize);
+            frame.fix(self.plan, &mut trace.columns);
         }
 
         Ok(())
@@ -239,41 +283,31 @@ impl Filler<'_> {
     fn row(&mut self, table: usize, row: u32, place: Option<(u32, u32)>) -> Result<(), Error> {
         let plan = self.plan;
         let data = &plan.tables[table];
-        let places = &plan.places[range(data.places)];
-
+        let frame = &self.frames[table];
         let tape = &mut self.tapes[table];
 
         mem::swap(&mut tape.now, &mut tape.before);
-        tape.row.fill(0);
+        mem::swap(&mut tape.control, &mut tape.former);
+
+        let previous = row.checked_sub(1);
+        if tape.former.row != previous {
+            tape.former.read(plan, frame, previous, None);
+        }
+
+        let offset = place.map(|(_, offset)| offset);
+
+        tape.control.read(plan, frame, Some(row), offset);
 
         for node in range(data.nodes).map(|node| node as u32) {
-            let value = match plan.nodes[node as usize].op {
-                Op::Input(slot) => {
-                    let inputs = &self.tapes[table].inputs;
-                    let field = plan.nodes[node as usize].field;
+            let value = self.value(table, node, row, place)?;
 
-                    let leaf = match place {
-                        Some(_) => slotted(inputs, slot as usize, field)?,
-                        None => [0, 0],
-                    };
-
-                    self.free(table, node, row, place, leaf)
-                }
-                _ => self.value(table, node, row, place)?,
-            };
-
+            let local = (node - data.nodes.0) as usize;
             let tape = &mut self.tapes[table];
-            let Node {
-                commits,
-                values,
-                field,
-                ..
-            } = plan.nodes[node as usize];
 
-            tape.now[(node - data.nodes.0) as usize] = value;
+            tape.now.set(local, value);
 
-            if commits {
-                write(&mut tape.row, places, values, field, value);
+            if let Some(value) = value {
+                self.frames[table].write(local, &mut tape.row, value);
             }
         }
 
@@ -281,31 +315,15 @@ impl Filler<'_> {
             self.calls(table, block, offset)?;
         }
 
+        let frame = &self.frames[table];
         let tape = &mut self.tapes[table];
 
-        for pin in range(data.pins).map(|pin| pin as u32) {
-            let column = plan.pins[pin as usize].column;
-            put(&mut tape.row, places[column as usize], plan.pin(pin, row));
+        frame.pins(plan, &mut tape.row, row);
+
+        match &mut tape.trace {
+            Some(trace) => frame.flush(&mut trace.columns, &mut tape.row, row as usize),
+            None => Ok(()),
         }
-
-        let types = &plan.types[range(data.types)];
-
-        if let Some(builder) = &mut tape.builder {
-            flush(builder, types, &tape.flat, &tape.row, row)?;
-        }
-
-        if table == 0 {
-            while let Some(&slot) = self.order.get(self.next)
-                && plan.slots[slot as usize].1 == row
-            {
-                let (column, _) = plan.slots[slot as usize];
-
-                self.publics[slot as usize] = read(&tape.row, types, places[column as usize]);
-                self.next += 1;
-            }
-        }
-
-        Ok(())
     }
 
     fn value(
@@ -314,61 +332,71 @@ impl Filler<'_> {
         node: u32,
         row: u32,
         place: Option<(u32, u32)>,
-    ) -> Result<Limbs, Error> {
+    ) -> Result<Option<Limbs>, Error> {
         let plan = self.plan;
-        let data = plan.nodes[node as usize];
+        let data = &plan.nodes[node as usize];
         let args = &plan.args[range(data.args)];
 
         let value = match data.op {
-            Op::Fixed(series) => plan.fixed(series, table, row),
-            Op::State(at) => self.state(table, node, at, row, place),
+            Op::Input(slot) => {
+                let inputs = &self.tapes[table].inputs;
+                let own = match place {
+                    Some(_) => Some(slotted(inputs, slot as usize, data.field)?),
+                    None => None,
+                };
+
+                self.free(table, node, place, own)
+            }
+            Op::Fixed(series) => Some(plan.fixed(series, table, row)),
+            Op::State(at) => self.state(table, node, at, place),
             Op::Hint => {
                 let own = self.arg(table, args[0], Row::Now);
 
-                self.free(table, node, row, place, own)
+                self.free(table, node, place, own)
             }
             Op::Stream => {
                 let own = self.element(table, node, place)?;
 
-                self.free(table, node, row, place, own)
+                self.free(table, node, place, own)
             }
             Op::Tape(at) => {
                 let own = self.element(table, node, place)?;
+                let control = &self.tapes[table].control;
+                let binds = &plan.binds[range(plan.strided[at as usize].binds)];
 
-                match plan.bound(at, row) {
+                match binds.iter().any(|&gate| control.on(gate)) {
                     true => own,
-                    false => self.free(table, node, row, place, own),
+                    false => self.free(table, node, place, own),
                 }
             }
-            Op::Returned(call) => self.returned(table, node, call, row, place)?,
+            Op::Returned(call) => self.returned(table, node, call, place)?,
             Op::Entry(kernel) => {
-                let computed = self.entry(table, node, kernel, row)?;
+                let computed = self.entry(table, node, kernel)?;
 
-                self.defined(table, node, row, computed)
+                self.defined(table, node, computed)
             }
             Op::Gather => {
                 let [at, elements @ ..] = args else {
                     return Err(Error::Miscount);
                 };
 
-                let index = match self.arg(table, *at, Row::Now) {
+                let index = match self.read(table, *at) {
                     [low, 0] => usize::try_from(low).ok(),
                     _ => None,
                 };
 
-                let computed = match index.and_then(|index| elements.get(index)) {
-                    Some(&element) => self.arg(table, element, Row::Now),
-                    None => [0, 0],
-                };
+                let computed = index
+                    .and_then(|index| elements.get(index))
+                    .and_then(|&element| self.arg(table, element, Row::Now));
 
-                self.defined(table, node, row, computed)
+                self.defined(table, node, computed)
             }
             Op::Commit => {
                 let computed = self.arg(table, args[0], Row::Now);
 
-                self.defined(table, node, row, computed)
+                self.defined(table, node, computed)
             }
-            Op::Input(_) | Op::Zero => [0, 0],
+            Op::Zero => None,
         };
 
         Ok(value)
@@ -378,110 +406,94 @@ impl Filler<'_> {
         &self,
         table: usize,
         node: u32,
-        row: u32,
         place: Option<(u32, u32)>,
-        own: Limbs,
-    ) -> Limbs {
+        own: Option<Limbs>,
+    ) -> Option<Limbs> {
         let plan = self.plan;
-        let data = plan.nodes[node as usize];
+        let data = &plan.nodes[node as usize];
 
         if !data.commits {
             return own;
         }
 
-        let arises = place
-            .and_then(|(_, offset)| self.iteration_of(node, offset))
+        let arises = self
+            .iteration_of(table, node, place)
             .is_some_and(|iteration| plan.marks(data.guard, iteration));
 
         match arises {
             true => own,
-            false => self.carried(table, node, row),
+            false => self.carried(table, node),
         }
     }
 
-    fn defined(&self, table: usize, node: u32, row: u32, computed: Limbs) -> Limbs {
-        let plan = self.plan;
-        let data = plan.nodes[node as usize];
-
-        if !data.commits {
-            return computed;
-        }
-
-        match plan.on(data.define, row) {
+    fn defined(&self, table: usize, node: u32, computed: Option<Limbs>) -> Option<Limbs> {
+        let data = &self.plan.nodes[node as usize];
+        match !data.commits || self.tapes[table].control.on(data.define) {
             true => computed,
-            false => self.carried(table, node, row),
+            false => self.carried(table, node),
         }
     }
 
-    fn carried(&self, table: usize, node: u32, row: u32) -> Limbs {
+    fn carried(&self, table: usize, node: u32) -> Option<Limbs> {
         let plan = self.plan;
-        let copy = plan.nodes[node as usize].copy;
-        let first = plan.tables[table].nodes.0;
+        let tape = &self.tapes[table];
+        let local = (node - plan.tables[table].nodes.0) as usize;
 
-        match row.checked_sub(1) {
-            Some(previous) if plan.on(copy, previous) => {
-                self.tapes[table].before[(node - first) as usize]
-            }
-            _ => [0, 0],
+        match tape.former.on(plan.nodes[node as usize].copy) {
+            true => tape.before.get(local),
+            false => None,
         }
     }
 
-    fn state(
-        &self,
-        table: usize,
-        node: u32,
-        at: u32,
-        row: u32,
-        place: Option<(u32, u32)>,
-    ) -> Limbs {
+    fn state(&self, table: usize, node: u32, at: u32, place: Option<(u32, u32)>) -> Option<Limbs> {
         let plan = self.plan;
-
-        let Some(scope) = plan.nodes[node as usize].scope else {
-            return [0, 0];
-        };
-
+        let scope = plan.nodes[node as usize].scope?;
         let looped = &plan.loops[scope as usize];
-        let start = plan.states[range(looped.states)][at as usize].start;
 
-        let opening = place
-            .and_then(|(_, offset)| self.iteration_of(node, offset))
+        let opening = self
+            .iteration_of(table, node, place)
             .is_some_and(|iteration| iteration % (looped.trip + 1) == 0);
 
         if opening {
+            let start = plan.states[range(looped.states)][at as usize].start;
+
             return self.arg(table, start, Row::Now);
         }
 
-        if let Some(previous) = row.checked_sub(1) {
-            for path in &plan.paths[range(looped.paths)] {
-                if plan.on(path.gate, previous) {
-                    let next = plan.args[range(path.next)][at as usize];
-                    return self.arg(table, next, Row::Before);
-                }
-            }
-        }
+        let former = &self.tapes[table].former;
+        let taken = plan.paths[range(looped.paths)]
+            .iter()
+            .find(|path| former.on(path.gate));
 
-        self.carried(table, node, row)
+        match taken {
+            Some(path) => {
+                let next = plan.args[range(path.next)][at as usize];
+
+                self.arg(table, next, Row::Before)
+            }
+            None => self.carried(table, node),
+        }
     }
 
-    fn element(&self, table: usize, node: u32, place: Option<(u32, u32)>) -> Result<Limbs, Error> {
+    fn element(
+        &self,
+        table: usize,
+        node: u32,
+        place: Option<(u32, u32)>,
+    ) -> Result<Option<Limbs>, Error> {
         let plan = self.plan;
-        let data = plan.nodes[node as usize];
+        let data = &plan.nodes[node as usize];
 
-        let (Some((_, offset)), Some(scope)) = (place, data.scope) else {
-            return Ok([0, 0]);
-        };
-
-        let Some(iteration) = self.iteration_of(node, offset) else {
-            return Ok([0, 0]);
+        let (Some(scope), Some(iteration)) = (data.scope, self.iteration_of(table, node, place))
+        else {
+            return Ok(None);
         };
 
         let step = iteration % (plan.loops[scope as usize].trip + 1);
 
         let Op::Tape(at) = data.op else {
-            return Ok(match plan.args[range(data.args)].get(step as usize) {
-                Some(&element) => self.arg(table, element, Row::Now),
-                None => [0, 0],
-            });
+            let element = plan.args[range(data.args)].get(step as usize);
+            return Ok(element.and_then(|&element| self.arg(table, element, Row::Now)));
         };
 
         let Strided {
@@ -493,13 +505,13 @@ impl Filler<'_> {
         } = plan.strided[at as usize];
 
         let Some(read) = step.checked_sub(first).filter(|&read| read < count) else {
-            return Ok([0, 0]);
+            return Ok(None);
         };
 
         let slot = i64::from(base) + i64::from(stride) * i64::from(read);
         let slot = usize::try_from(slot).map_err(|_| Error::Miscount)?;
 
-        slotted(&self.tapes[table].inputs, slot, data.field)
+        slotted(&self.tapes[table].inputs, slot, data.field).map(Some)
     }
 
     fn returned(
@@ -507,10 +519,10 @@ impl Filler<'_> {
         table: usize,
         node: u32,
         call: u32,
-        row: u32,
         place: Option<(u32, u32)>,
-    ) -> Result<Limbs, Error> {
+    ) -> Result<Option<Limbs>, Error> {
         let plan = self.plan;
+        let data = &plan.nodes[node as usize];
         let site = plan.calls[call as usize];
         let first = plan.tables[table].calls.0;
 
@@ -519,14 +531,15 @@ impl Filler<'_> {
             None => site.selector != Rows::Never,
         };
 
-        let fires = place
-            .and_then(|(_, offset)| self.iteration_of(node, offset))
-            .is_some_and(fired);
+        let fires = self.iteration_of(table, node, place).is_some_and(fired);
 
         let port = plan.tables[site.table as usize].pair
             && place
-                .and_then(|(_, offset)| self.iteration_of(node, offset + 1))
-                .is_some_and(fired);
+                .and_then(|(_, offset)| match data.scope {
+                    Some(scope) => plan.position(scope, offset + 1),
+                    None => Some((0, offset + 1)),
+                })
+                .is_some_and(|(iteration, row)| row == data.row && fired(iteration));
 
         if port {
             let arg = plan.args[range(site.args)]
@@ -538,7 +551,7 @@ impl Filler<'_> {
         }
 
         if !fires {
-            return Ok(self.carried(table, node, row));
+            return Ok(self.carried(table, node));
         }
 
         if let (Some((block, offset)), true) = (place, node == site.results.0) {
@@ -550,6 +563,7 @@ impl Filler<'_> {
         results
             .get((node - site.results.0) as usize)
             .copied()
+            .map(Some)
             .ok_or(Error::Miscount)
     }
 
@@ -574,16 +588,16 @@ impl Filler<'_> {
         let site = plan.calls[call as usize];
         let local = (call - plan.tables[table].calls.0) as usize;
 
-        let iteration = match site.owner {
-            None => (offset == site.row && site.selector != Rows::Never).then_some(0),
-            Some(owner) => plan.iteration(owner, offset).filter(|&iteration| {
-                let start = plan.start(owner, iteration);
+        let control = &self.tapes[table].control;
 
-                offset == start + site.row && plan.marks(site.selector, iteration)
+        let fires = match site.owner {
+            None => offset == site.row && site.selector != Rows::Never,
+            Some(owner) => control.position(owner).is_some_and(|(iteration, row)| {
+                row == site.row && plan.marks(site.selector, iteration)
             }),
         };
 
-        if iteration.is_none() || site.early != early {
+        if !fires || site.early != early {
             return Ok(());
         }
 
@@ -621,7 +635,7 @@ impl Filler<'_> {
                 Arg::Const(at) => plan.consts[at as usize].field,
             };
 
-            let value = self.arg(table, arg, Row::Now);
+            let value = self.read(table, arg);
             inputs.extend_from_slice(&value[..field.map_or(1, Tower::limbs) as usize]);
         }
 
@@ -658,7 +672,7 @@ impl Filler<'_> {
             .ok_or(Error::Miscount)?;
 
         for (leaf, &arg) in slot.iter_mut().zip(args) {
-            *leaf = self.arg(table, arg, Row::Now);
+            *leaf = self.read(table, arg);
         }
 
         results.zeroize();
@@ -694,102 +708,69 @@ impl Filler<'_> {
         Ok(())
     }
 
-    fn entry(&mut self, table: usize, node: u32, kernel: Kernel, row: u32) -> Result<Limbs, Error> {
+    fn entry(&mut self, table: usize, node: u32, kernel: Kernel) -> Result<Option<Limbs>, Error> {
         let plan = self.plan;
-        let data = plan.nodes[node as usize];
-        let places = &plan.places[range(plan.tables[table].places)];
-
-        let mut result = self.evaluate(table, node, kernel)?;
-
-        let tape = &mut self.tapes[table];
-
-        if kernel.zeroed() && !plan.on(data.check, row) {
-            tape.cells.fill([0, 0]);
-
-            result = [0, 0];
-        }
-
-        let cells = data.cells;
-
-        let mut bit = cells.bits.0;
-        for (group, &value) in kernel.cells().zip(tape.cells.iter()) {
-            match (group, cells.field) {
-                (Cell::Bits(count), _) if cells.bits.1 > 0 => {
-                    for k in 0..u32::from(count) {
-                        put(
-                            &mut tape.row,
-                            places[bit as usize],
-                            field::bits(value, k, 1),
-                        );
-
-                        bit += 1;
-                    }
-                }
-                (Cell::Field(tower), Some(field)) => {
-                    for limb in 0..tower.limbs() {
-                        let place = places[(field + limb) as usize];
-                        put(&mut tape.row, place, value[limb as usize]);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Ok(result)
-    }
-
-    fn evaluate(&mut self, table: usize, node: u32, kernel: Kernel) -> Result<Limbs, Error> {
-        let plan = self.plan;
-        let data = plan.nodes[node as usize];
+        let data = &plan.nodes[node as usize];
+        let args = &plan.args[range(data.args)];
         let first = plan.tables[table].nodes.0;
+        let local = (node - first) as usize;
 
-        let tape = &mut self.tapes[table];
+        let frame = &self.frames[table];
+        let Tape {
+            row,
+            now,
+            control,
+            cells,
+            operands,
+            ..
+        } = &mut self.tapes[table];
 
-        tape.operands.clear();
+        let held = |at: u32| now.get((at - first) as usize);
 
-        for &arg in &plan.args[range(data.args)] {
-            let operand = match arg {
-                Arg::Node(at) => Operand {
-                    value: tape.now[(at - first) as usize],
-                    width: plan.nodes[at as usize].width,
-                    field: plan.nodes[at as usize].field,
-                },
-                Arg::Const(at) => {
-                    let constant = plan.consts[at as usize];
+        let unchecked = kernel.zeroed() && !control.on(data.check);
+        let idle = frame.keeps_zero(local)
+            && args.iter().all(|&arg| match arg {
+                Arg::Node(at) => held(at).is_none(),
+                Arg::Const(_) => true,
+            });
 
-                    Operand {
-                        value: constant.value,
-                        width: constant.width,
-                        field: constant.field,
-                    }
-                }
-            };
-
-            tape.operands.push(operand);
+        if unchecked || idle {
+            return Ok(None);
         }
 
-        tape.cells.clear();
-        tape.cells.resize(kernel.cells().count(), [0, 0]);
+        operands.clear();
+        operands.extend(
+            args.iter()
+                .map(|&arg| plan.operand(arg, |at| held(at).unwrap_or_default())),
+        );
 
-        kernel
-            .fill(&tape.operands, &mut tape.cells)
-            .ok_or(Error::Narrowing)
+        cells.clear();
+        cells.resize(frame.groups(local), [0, 0]);
+
+        let result = kernel.fill(operands, cells).ok_or(Error::Narrowing)?;
+
+        frame.cells(local, row, cells);
+
+        Ok(Some(result))
     }
 
-    fn iteration_of(&self, node: u32, offset: u32) -> Option<u32> {
-        let plan = self.plan;
-        let data = plan.nodes[node as usize];
+    fn iteration_of(&self, table: usize, node: u32, place: Option<(u32, u32)>) -> Option<u32> {
+        let (_, offset) = place?;
+        let data = &self.plan.nodes[node as usize];
 
-        let Some(scope) = data.scope else {
-            return (offset == data.row).then_some(0);
+        let (iteration, row) = match data.scope {
+            Some(scope) => self.tapes[table].control.position(scope)?,
+            None => (0, offset),
         };
 
-        let iteration = plan.iteration(scope, offset)?;
-
-        (offset == plan.start(scope, iteration) + data.row).then_some(iteration)
+        (row == data.row).then_some(iteration)
     }
 
-    fn arg(&self, table: usize, arg: Arg, row: Row) -> Limbs {
+    fn read(&self, table: usize, arg: Arg) -> Limbs {
+        self.arg(table, arg, Row::Now).unwrap_or_default()
+    }
+
+    fn arg(&self, table: usize, arg: Arg, row: Row) -> Option<Limbs> {
         let plan = self.plan;
         match arg {
             Arg::Node(node) => {
@@ -797,11 +778,11 @@ impl Filler<'_> {
                 let local = (node - plan.tables[table].nodes.0) as usize;
 
                 match row {
-                    Row::Now => tape.now[local],
-                    Row::Before => tape.before[local],
+                    Row::Now => tape.now.get(local),
+                    Row::Before => tape.before.get(local),
                 }
             }
-            Arg::Const(at) => plan.consts[at as usize].value,
+            Arg::Const(at) => Some(plan.consts[at as usize].value),
         }
     }
 }
@@ -827,27 +808,26 @@ pub fn fill<F: TowerField>(
         });
     }
 
+    let mut frames = Vec::with_capacity(plan.tables.len());
     let mut tapes = Vec::with_capacity(plan.tables.len());
+
     for at in 0..plan.tables.len() {
         let own = match at {
             0 => mem::take(&mut inputs),
             _ => Zeroizing::new(Vec::with_capacity(plan.inputs(at))),
         };
 
-        tapes.push(Tape::new(plan, at, own)?);
+        let frame = Frame::new(plan, at);
+
+        tapes.push(Tape::new(plan, at, &frame, own)?);
+        frames.push(frame);
     }
-
-    let mut order: Vec<u32> = (0..plan.slots.len() as u32).collect();
-
-    order.sort_by_key(|&slot| plan.slots[slot as usize].1);
 
     let mut filler = Filler {
         plan,
         natives,
+        frames,
         tapes,
-        publics: vec![0; plan.slots.len()],
-        order,
-        next: 0,
     };
 
     let mut results: Zeroizing<Vec<Limbs>> = Zeroizing::default();
@@ -856,19 +836,30 @@ pub fn fill<F: TowerField>(
 
     for table in 0..plan.tables.len() {
         if plan.tables[table].native.is_none() {
-            filler.padding(table)?;
+            filler.finish(table)?;
         }
     }
 
     let rows = main.rows as usize;
-    let publics = filler.publics.iter().map(|&value| F::from(value)).collect();
+    let places = &plan.places[range(main.places)];
+    let trace = filler.tapes[0].trace.as_ref().ok_or(Error::NoRows)?;
+
+    let publics = plan
+        .slots
+        .iter()
+        .map(|&(column, row)| {
+            frame::read(&trace.columns, places[column as usize], row as usize)
+                .map(F::from)
+                .ok_or(Error::Trace)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut answers = Vec::with_capacity(plan.tables.len());
     let mut traces = Vec::with_capacity(plan.tables.len());
 
     for (table, tape) in filler.tapes.into_iter().enumerate() {
         answers.push(answered(plan, natives, table, &tape)?);
-        traces.push(tape.builder.map(TraceBuilder::build));
+        traces.push(tape.trace);
     }
 
     let main = merged(plan, &mut traces, 0)?.ok_or(Error::NoRows)?;
@@ -897,38 +888,6 @@ pub fn word(value: u128, width: u8) -> Result<u128, Error> {
     }
 }
 
-fn write(row: &mut [u128], places: &[Place], columns: Columns, flat: Option<Tower>, value: Limbs) {
-    let word = columns.word.map(|word| places[word as usize]);
-    let (first, count) = columns.bits;
-
-    let coordinates = match flat {
-        Some(tower) if count > 0 || !matches!(word, None | Some(Place::Flat(_))) => {
-            field::coordinates(tower, value)
-        }
-        _ => value,
-    };
-
-    if let Some(word) = columns.word {
-        for limb in 0..flat.map_or(1, Tower::limbs) {
-            let place = places[(word + limb) as usize];
-            let held = match place {
-                Place::Flat(_) => value[limb as usize],
-                _ => coordinates[limb as usize],
-            };
-
-            put(row, place, held);
-        }
-    }
-
-    for k in 0..count {
-        put(
-            row,
-            places[(first + k) as usize],
-            field::bits(coordinates, k, 1),
-        );
-    }
-}
-
 /// Reads the leaf on `slot` of tape `inputs`, two slots,
 /// low half first, for an element of `gf256`.
 fn slotted(inputs: &[u128], slot: usize, field: Option<Tower>) -> Result<Limbs, Error> {
@@ -940,74 +899,6 @@ fn slotted(inputs: &[u128], slot: usize, field: Option<Tower>) -> Result<Limbs, 
             Ok([low, high])
         }
         _ => Ok([low, 0]),
-    }
-}
-
-fn put(row: &mut [u128], place: Place, value: u128) {
-    match place {
-        Place::Whole(column) | Place::Flat(column) => row[column as usize] |= value,
-        Place::Bit(column, bit) => row[column as usize] |= (value & 1) << bit,
-    }
-}
-
-fn read(row: &[u128], types: &[ColumnType], place: Place) -> u128 {
-    match place {
-        Place::Whole(column) => row[column as usize],
-        Place::Flat(column) => {
-            let column = column as usize;
-
-            field::coordinates(tower(types[column]), [row[column], 0])[0]
-        }
-        Place::Bit(column, bit) => (row[column as usize] >> bit) & 1,
-    }
-}
-
-fn flush(
-    builder: &mut TraceBuilder,
-    types: &[ColumnType],
-    flat: &[bool],
-    row: &[u128],
-    at: u32,
-) -> Result<(), Error> {
-    let at = at as usize;
-    for (column, ((&ty, &flat), &value)) in types.iter().zip(flat).zip(row).enumerate() {
-        let written = match (ty, flat) {
-            (ColumnType::Bit, _) => builder.set_bit(column, at, Bit::new(value as u8)),
-            (ColumnType::B8, false) => builder.set_b8(column, at, Block8::from(value as u8)),
-            (ColumnType::B8, true) => {
-                builder.set_b8_flat(column, at, Flat::from_raw(Block8::from(value as u8)))
-            }
-            (ColumnType::B16, false) => builder.set_b16(column, at, Block16::from(value as u16)),
-            (ColumnType::B16, true) => {
-                builder.set_b16_flat(column, at, Flat::from_raw(Block16::from(value as u16)))
-            }
-            (ColumnType::B32, false) => builder.set_b32(column, at, Block32::from(value as u32)),
-            (ColumnType::B32, true) => {
-                builder.set_b32_flat(column, at, Flat::from_raw(Block32::from(value as u32)))
-            }
-            (ColumnType::B64, false) => builder.set_b64(column, at, Block64::from(value as u64)),
-            (ColumnType::B64, true) => {
-                builder.set_b64_flat(column, at, Flat::from_raw(Block64::from(value as u64)))
-            }
-            (ColumnType::B128, false) => builder.set_b128(column, at, Block128::from(value)),
-            (ColumnType::B128, true) => {
-                builder.set_b128_flat(column, at, Flat::from_raw(Block128::from(value)))
-            }
-        };
-
-        written.map_err(|_| Error::Trace)?;
-    }
-
-    Ok(())
-}
-
-fn tower(ty: ColumnType) -> Tower {
-    match ty {
-        ColumnType::Bit | ColumnType::B8 => Tower::B8,
-        ColumnType::B16 => Tower::B16,
-        ColumnType::B32 => Tower::B32,
-        ColumnType::B64 => Tower::B64,
-        ColumnType::B128 => Tower::B128,
     }
 }
 

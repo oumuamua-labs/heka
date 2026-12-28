@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use hekate_core::trace::ColumnType;
 
 use super::field::{Limbs, Tower};
-use super::kernel::Kernel;
+use super::kernel::{Kernel, Operand};
 use super::shape::{Pack, Settled, Shape, Store, range};
 
 /// Recipe the filler fills every table of one instance from.
@@ -77,15 +77,6 @@ pub struct Plan<'p> {
 }
 
 impl Plan<'_> {
-    /// Tells whether `gate` holds on `row` of its table.
-    pub fn on(&self, gate: Gate, row: u32) -> bool {
-        match gate {
-            Gate::Always => true,
-            Gate::Never => false,
-            Gate::Pin(pin) => self.pin(pin, row) != 0,
-        }
-    }
-
     /// Reads the value `pin` holds on `row` of its table.
     pub fn pin(&self, pin: u32, row: u32) -> u128 {
         let pin = self.pins[pin as usize];
@@ -108,13 +99,6 @@ impl Plan<'_> {
         }
     }
 
-    /// Tells whether stream `tape` of `strided` is bound on `row` of its table.
-    pub fn bound(&self, tape: u32, row: u32) -> bool {
-        self.binds[range(self.strided[tape as usize].binds)]
-            .iter()
-            .any(|&gate| self.on(gate, row))
-    }
-
     /// Reads the value `series` holds on `row` of `table`,
     /// as the tape holds it, zero past the table's blocks.
     pub fn fixed(&self, series: u32, table: usize, row: u32) -> Limbs {
@@ -125,7 +109,7 @@ impl Plan<'_> {
         }
 
         let fixed = self.series[series as usize];
-        let Some(iteration) = self.iteration(fixed.owner, row % data.block) else {
+        let Some((iteration, _)) = self.position(fixed.owner, row % data.block) else {
             return [0, 0];
         };
 
@@ -142,8 +126,9 @@ impl Plan<'_> {
         }
     }
 
-    /// Finds the iteration of loop `looped` whose rows hold `row` of one block.
-    pub fn iteration(&self, looped: u32, row: u32) -> Option<u32> {
+    /// Finds the iteration of loop `looped` whose rows hold
+    /// `row` of one block, and which row of that iteration it is.
+    pub fn position(&self, looped: u32, row: u32) -> Option<(u32, u32)> {
         let data = &self.loops[looped as usize];
         let origins = &self.origins[range(data.origins)];
 
@@ -151,9 +136,35 @@ impl Plan<'_> {
             .partition_point(|&origin| origin <= row)
             .checked_sub(1)?;
 
-        let step = (row - origins[run]).checked_div(data.block)?;
+        let past = row - origins[run];
+        let step = past.checked_div(data.block)?;
 
-        (step <= data.trip).then_some(run as u32 * (data.trip + 1) + step)
+        (step <= data.trip).then_some((run as u32 * (data.trip + 1) + step, past % data.block))
+    }
+
+    /// Builds the operand `arg` gives an entry,
+    /// the value of each node read through `held`.
+    pub fn operand(&self, arg: Arg, held: impl Fn(u32) -> Limbs) -> Operand {
+        match arg {
+            Arg::Node(at) => {
+                let node = &self.nodes[at as usize];
+
+                Operand {
+                    value: held(at),
+                    width: node.width,
+                    field: node.field,
+                }
+            }
+            Arg::Const(at) => {
+                let constant = &self.consts[at as usize];
+
+                Operand {
+                    value: constant.value,
+                    width: constant.width,
+                    field: constant.field,
+                }
+            }
+        }
     }
 
     /// Gives the length of the tape of `table`, one past the last
@@ -176,14 +187,6 @@ impl Plan<'_> {
             })
             .max()
             .unwrap_or(0)
-    }
-
-    /// Gives the row of one block `iteration` of loop `looped` starts on.
-    pub fn start(&self, looped: u32, iteration: u32) -> u32 {
-        let data = &self.loops[looped as usize];
-        let per = data.trip + 1;
-
-        self.origins[(data.origins.0 + iteration / per) as usize] + (iteration % per) * data.block
     }
 
     fn value(&self, series: u32, iteration: u32) -> Limbs {
@@ -308,7 +311,7 @@ pub enum Op {
     /// Committed value this kernel fills.
     Entry(Kernel),
 
-    /// Argument its first argument picks among the rest.
+    /// Argument its first argument, which is fixed, picks among the rest.
     Gather,
 
     /// Its argument, committed.
