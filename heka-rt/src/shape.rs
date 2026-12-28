@@ -220,6 +220,74 @@ impl Shape {
         }
     }
 
+    /// Visits each run of rows below `height` on which the shape names one
+    /// value, by its first row and count. Every row it leaves out holds zero.
+    pub fn walk(
+        self,
+        pack: Pack,
+        (store, runs, rows): (&Store, &[(u32, u32)], &[u32]),
+        height: u32,
+        mut visit: impl FnMut(u32, u32, Limbs),
+    ) {
+        let mut run = |start: u32, count: u32, at: u32| {
+            let count = count.min(height.saturating_sub(start));
+            if count > 0 {
+                visit(start, count, store.get(pack, at));
+            }
+        };
+
+        match self {
+            Self::Cadence {
+                stride,
+                count,
+                origin,
+                values,
+            } => {
+                let span = stride
+                    .saturating_mul(count)
+                    .min(height.saturating_sub(origin));
+
+                for offset in 0..span {
+                    run(origin + offset, 1, values.0 + offset % stride);
+                }
+            }
+            Self::Segments { runs: at, values } => {
+                for (&(origin, count), at) in runs[range(at)].iter().zip(values.0..) {
+                    run(origin, count, at);
+                }
+            }
+            Self::Sparse { rows: at, values } => {
+                for (&row, at) in rows[range(at)].iter().zip(values.0..) {
+                    run(row, 1, at);
+                }
+            }
+            Self::Dense(values) => {
+                for (row, at) in (0..values.1).zip(values.0..) {
+                    run(row, 1, at);
+                }
+            }
+        }
+    }
+
+    /// Gives the row past the last one the shape names, from which on it holds zero.
+    pub fn end(self, runs: &[(u32, u32)], rows: &[u32]) -> u32 {
+        match self {
+            Self::Cadence {
+                stride,
+                count,
+                origin,
+                ..
+            } => origin.saturating_add(stride.saturating_mul(count)),
+            Self::Segments { runs: at, .. } => runs[range(at)]
+                .last()
+                .map_or(0, |&(origin, count)| origin.saturating_add(count)),
+            Self::Sparse { rows: at, .. } => rows[range(at)]
+                .last()
+                .map_or(0, |&row| row.saturating_add(1)),
+            Self::Dense(values) => values.1,
+        }
+    }
+
     /// Tells whether the shape pairs each stride row, run or row with
     /// one value, its runs and rows ascending apart below `u32::MAX`.
     pub fn well_formed(self, runs: &[(u32, u32)], rows: &[u32]) -> bool {
@@ -284,4 +352,101 @@ pub enum Settled {
 
 pub fn range((start, len): (u32, u32)) -> Range<usize> {
     start as usize..(start + len) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pack, Shape, Store, range};
+
+    const RUNS: [(u32, u32); 3] = [(1, 2), (3, 1), (7, 4)];
+    const ROWS: [u32; 4] = [0, 2, 3, 9];
+
+    fn store() -> Store<'static> {
+        let mut store = Store::default();
+        for value in 1..=8 {
+            store.push(Pack::Word, [value, 0]);
+        }
+
+        store
+    }
+
+    fn shapes() -> Vec<Shape> {
+        let mut shapes = vec![
+            Shape::Segments {
+                runs: (0, 3),
+                values: (1, 3),
+            },
+            Shape::Segments {
+                runs: (0, 0),
+                values: (0, 0),
+            },
+            Shape::Sparse {
+                rows: (0, 4),
+                values: (2, 4),
+            },
+            Shape::Sparse {
+                rows: (0, 0),
+                values: (0, 0),
+            },
+            Shape::Dense((3, 5)),
+            Shape::Dense((0, 0)),
+        ];
+
+        for stride in 1..=4 {
+            for count in 0..=3 {
+                for origin in 0..=5 {
+                    shapes.push(Shape::Cadence {
+                        stride,
+                        count,
+                        origin,
+                        values: (1, stride),
+                    });
+                }
+            }
+        }
+
+        shapes
+    }
+
+    #[test]
+    fn walk_visits_rows_as_at_reads_them() {
+        let store = store();
+        let values = (&store, &RUNS[..], &ROWS[..]);
+
+        let endless = Shape::Cadence {
+            stride: 2,
+            count: u32::MAX,
+            origin: 3,
+            values: (1, 2),
+        };
+
+        for shape in shapes().into_iter().chain([endless]) {
+            for height in 0..=20 {
+                let mut held = vec![[0, 0]; height as usize];
+
+                shape.walk(Pack::Word, values, height, |start, count, value| {
+                    held[range((start, count))].fill(value);
+                });
+
+                let read: Vec<_> = (0..height)
+                    .map(|row| shape.at(Pack::Word, values, row))
+                    .collect();
+
+                assert_eq!(held, read, "{shape:?} below {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn end_follows_last_named_row() {
+        let store = store();
+        let values = (&store, &RUNS[..], &ROWS[..]);
+
+        for shape in shapes() {
+            let last = (0..40).rfind(|&row| shape.at(Pack::Word, values, row) != [0, 0]);
+            if let Some(last) = last {
+                assert_eq!(shape.end(&RUNS, &ROWS), last + 1, "{shape:?}");
+            }
+        }
+    }
 }
