@@ -9,7 +9,6 @@ use crate::eval::Interpreter;
 use crate::eval::fault::{Error, Fault, Tag};
 use crate::eval::layout::BUDGET;
 use crate::eval::layout::fault::LayoutFault;
-use crate::eval::schedule::ScheduleFault;
 use crate::syntax::forest::Sym;
 
 /// Tells why assembly stopped on a fault no earlier pass raises.
@@ -39,6 +38,9 @@ pub(crate) enum AssemblyFault {
 
     /// Witness cell its trace does not hold.
     Trace,
+
+    /// Table the schedule gave height that is no power of two.
+    Height,
 
     /// Main table the schedule gave no rows.
     NoRows,
@@ -86,7 +88,8 @@ impl AssemblyFault {
             Self::Reused => String::from(
                 "internal: layout reads column whole that one value does not fill alone",
             ),
-            Self::Trace => String::from("internal: witness writes cell outside its trace"),
+            Self::Trace => String::from("internal: witness cell outside its trace"),
+            Self::Height => String::from("internal: table height is no power of two"),
             Self::NoRows => String::from("internal: main table has no rows"),
             Self::MountRows(table) => {
                 format!("internal: mounted table {table} and its host differ in height")
@@ -120,7 +123,7 @@ impl From<AssemblyFault> for Error {
 impl From<fill::Error> for Fault {
     fn from(error: fill::Error) -> Self {
         match error {
-            fill::Error::Rows => Self::Schedule(ScheduleFault::TableRows),
+            fill::Error::Rows => Self::Assembly(AssemblyFault::Height),
             fill::Error::Trace => Self::Assembly(AssemblyFault::Trace),
             fill::Error::Miscount => Self::Layout(LayoutFault::Miscount("call")),
             fill::Error::Inputs { expected, got } => Self::Length {
