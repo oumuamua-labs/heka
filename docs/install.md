@@ -14,6 +14,21 @@ Cargo package that holds your program. At the end, the package is ready for its 
   describes the binary in full.
 - `curl`, which `hkc build` runs to download heka-check, the checker it runs before it pins an id.
 
+## Hardware multiply on Linux and Android
+
+On Linux and Android, turn on the `aes` target feature before the first
+build. Without it, Rust compiles Hekate's field multiplication in software,
+which runs many times slower. macOS and iOS have it on by default.
+
+```toml
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+aes"]
+```
+
+Put these lines in `~/.cargo/config.toml` or in the package's `.cargo/config.toml`. Android's table
+is `[target.aarch64-linux-android]`. If `RUSTFLAGS` is set, Cargo ignores these lines, and the flag
+goes in the variable. [hekate-math's README][hardware] lists the feature for each architecture.
+
 ## Install hkc
 
 `hkc` compiles, tests and reports Heka programs. Install it from a checkout of Heka's repository.
@@ -129,4 +144,5 @@ goes in the same manifest, as [Your first Heka program](payment.md#prove-it) sho
 build writes.
 
 [installation]: https://oumuamua.dev/hekate/docs/getting-started/installation
+[hardware]: https://github.com/oumuamua-labs/hekate-math#hardware-support
 [elan]: https://github.com/leanprover/elan
