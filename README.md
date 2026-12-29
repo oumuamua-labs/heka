@@ -6,10 +6,9 @@
 
 Heka is a Lisp for zero-knowledge proofs, and it has no virtual machine.
 hkc compiles each program into its own [Hekate](https://github.com/oumuamua-labs/hekate) zero-knowledge circuit and
-writes it out as
-Rust: the tables and their constraints, the
-wiring between tables, the code that fills the
-trace and the program's id, all from the one source you wrote. A proof therefore costs what your program does.
+writes it into your Rust package: the tables and their constraints, the
+wiring between tables, the plan that fills the trace and the program's id,
+all from the one source you wrote. A proof therefore costs what your program does.
 
 The proof is Hekate's, and it is post-quantum: it rests on hash functions, with no elliptic curves and no trusted
 setup. It proves with or without zero knowledge, client-side on the user's own device or at the edge, where the private
@@ -25,12 +24,10 @@ data already lives.
 
 ## Crates
 
-- [hkc](hkc) compiles a package of Heka sources into Hekate circuits, runs and proves them, and pins
-  each program's id once heka-check, a checker written in Lean, accepts its circuit.
-- [heka-rt](heka-rt) is the runtime through which the Rust that hkc writes builds each circuit's
-  Hekate program and fills its witness.
-- [heka-std](heka-std) lets a Heka program call Hekate's Keccak-f[1600] chiplet, and holds the
-  interface further chiplets bind through.
+- [hkc](hkc) is the compiler. It also tests and proves circuits, and
+  pins each one once heka-check, a checker written in Lean, accepts it.
+- [heka-rt](heka-rt) is the runtime that builds compiled circuits and fills their witnesses.
+- [heka-std](heka-std) gives Heka programs Hekate's Keccak-f[1600] chiplet, and the interface for binding more.
 
 ## ⚠️ Security Warning
 
@@ -40,9 +37,7 @@ USE AT YOUR OWN RISK!
 
 ## Example: proving a BLAKE3 hash preimage
 
-The program below proves that its prover knows a secret whose BLAKE3 hash is a public digest,
-which is how someone shows they know a password or a committed secret without revealing it. Made
-with zero knowledge, the proof shows the verifier the digest alone.
+The program below proves in zero knowledge that you know the secret behind a BLAKE3 hash, such as a password.
 
 ```clojure
 (ns app.preimage)
@@ -96,24 +91,17 @@ with zero knowledge, the proof shows the verifier the digest alone.
 ;; run (preimage secret digest)
 ```
 
-The definitions up to `compress` are BLAKE3's compression function, written in Heka. `g` mixes two
-message words into four words of the 16-word state, `round` applies it to the columns and diagonals
-of the state as a 4×4 matrix, and `compress` runs seven rounds, permuting the message between them,
-before it xors the state's halves, and its upper half with `h`, into its output. `^:table` gives
-`compress` a table of its own beside the circuit's main table. `blake3` hashes a 32-byte message as
-BLAKE3 hashes any message of up to 64 bytes, in one compression of a zero-padded block whose flags,
-11, mark it as the whole message. `preimage` takes the secret as a witness only the prover holds
-and the digest as a public input, and `assert=` constrains the secret's hash to equal the digest.
+The definitions up to `compress` are BLAKE3 itself, written in Heka. `^:table` gives `compress` a table
+of its own, and `blake3` hashes a 32-byte message in one call to it. `preimage` keeps the secret with
+the prover, takes the digest as a public input and asserts that the secret hashes to the digest.
 
-The last line is a run, and Heka's tests carry it out, prove it and verify the proof. A different
-secret fails the `assert=`, and the digest is BLAKE3's own, as
-`printf 'my seed phrase stays on my phone' | b3sum` shows.
+The last line runs the circuit. Heka's tests run it too, prove it and verify the proof,
+and `printf 'my seed phrase stays on my phone' | b3sum` prints the same digest.
 
 ### Run it yourself
 
-The example runs on an ARM64 machine, macOS on Apple Silicon or Linux, with Rust 1.89 or newer and
-network access for the first build. Install hkc from a checkout of this repository, and make a
-package for the program beside it:
+You need an ARM64 machine with macOS or Linux, Rust 1.89 or newer and network access for the first
+build. Install hkc from a checkout of this repository and create a package beside it.
 
 ```sh
 git clone https://github.com/oumuamua-labs/heka
@@ -121,10 +109,8 @@ cargo install --locked --path heka/hkc
 cargo new --lib preimage
 ```
 
-Save the program above as `preimage/hk/app/preimage.hk`, and replace `preimage/src/lib.rs`
-with the one line `pub mod heka;`, the module hkc writes the circuit into. The package's
-manifest lists the crates the circuit builds against, takes Hekate's from the commit hkc
-is built against, and gives an instance, the circuit with the inputs it is checked on:
+Save the program as `preimage/hk/app/preimage.hk`, put the one line `pub mod heka;` into `preimage/src/lib.rs`,
+and give the package this manifest. Its last table lists the circuit with the inputs to test it on.
 
 ```toml
 [package]
@@ -173,10 +159,8 @@ refused = [[
 ]]
 ```
 
-Inside `preimage/`, `hkc build` writes the circuit's Rust and pins its program id once heka-check
-accepts it, and `hkc test` proves the accepted input with and without zero knowledge and checks that
-the evaluator refuses the other. [Install Heka](docs/install.md) covers the rest of the setup, such
-as the Xcode command line tools on macOS.
+Inside `preimage/`, `hkc build` compiles the circuit, and `hkc test` proves it on the accepted input
+and checks that the other one is refused. [Install Heka](docs/install.md) covers the rest of the setup.
 
 ## License
 

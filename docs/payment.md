@@ -1,19 +1,15 @@
 # Your first Heka program
 
-This guide takes you from an empty file to a proof of a private payment. Alice holds a note worth
-100 on a private ledger and pays Bob 30 of it, and her proof convinces the ledger that the payment
-follows its rules while the amounts, both parties and the note she spent stay on her device.
-Hekate's guide [Your First ZK Program][guide] builds the same proof in Rust and writes its table,
-its constraints and the filling of its trace by hand. In Heka you write the rules once, and the
-circuit comes from them.
+Alice holds a note worth 100 on a private ledger and pays Bob 30 of it.
+You will write the program that proves her payment follows the ledger's
+rules, while the amounts, both parties and the note stay on her device.
 
-You will define the hashes the ledger uses, state the payment's rules as one circuit, run it on
-Alice's values, prove it, watch an overspend fail before any proof, and read what the proof costs.
-At the end the whole payment fits in two short files, and `hkc test` proves it.
+Hekate's guide [Your First ZK Program][guide] builds
+the same proof in Rust and writes every constraint by hand.
 
 ## The rules of a payment
 
-The ledger accepts Alice's payment when five rules hold, the same five the Rust guide proves:
+The ledger accepts the payment when five rules hold.
 
 1. Alice's secret hashes to the owner of a note.
 2. That note's commitment is a leaf of the tree with the published root.
@@ -23,9 +19,8 @@ The ledger accepts Alice's payment when five rules hold, the same five the Rust 
 
 ## The notes and their hashes
 
-Four of the five rules are statements about hashes, and the program begins by defining the hash the
-ledger uses, SHA3-256 through one call to Hekate's Keccak chiplet, together with the records it
-hashes.
+Four of the five rules are about hashes. The program begins
+with the ledger's hash, SHA3-256, and the records it hashes.
 
 ```clojure
 (ns app.payment
@@ -51,29 +46,21 @@ hashes.
     (vec (take 4 (keccak/f1600 (vec (concat block (repeat 8 0))))))))
 ```
 
-A 32-byte value travels as four `u64` lanes, the unit Keccak works in. Each hash opens with a tag
-that names its job, and the tags keep a nullifier and a tree node, which both hash 72 bytes, from
-passing for each other. A `Note` holds its owner's address, a nonce that makes it different from
-every other note, and its value. A `Path` holds, for each of the tree's four levels, the sibling's
-hash and whether Alice's node is the right child, which places her note among 16.
+A 32-byte value is four `u64` lanes. Tags such as `NOTE` keep hashes made
+for different purposes apart. A `Path` holds, for each of the tree's four
+levels, the sibling's hash and whether Alice's node is the right child.
 
-`sha3` absorbs the message in one block of 17 lanes. SHA3's padding follows the message, `0x06`
-right after it and the byte `0x80` at the end of the block, the 8 lanes of capacity start at zero,
-and the digest is the first 4 lanes of the permutation's output. A block holds up to 15 lanes of
-message, and the payment's longest hash, a note, takes 10. `keccak/f1600` binds Hekate's audited
-Keccak chiplet: the evaluator computes the permutation, and the proof calls the chiplet once for
-every hash. The empty message shows that `sha3` is the standard hash.
+`sha3` pads the message to one block and calls Hekate's Keccak chiplet on it. For the empty
+message it gives SHA3-256's digest, `a7ffc6f8…80f8434a`, as four little-endian lanes.
 
 ```clojure
 (sha3 [])
 ;=> [(as u64 7410425521722818471) (as u64 7121987202003222865) (as u64 18035012034529034485) (as u64 5351394012144785538)]
 ```
 
-The four words are SHA3-256's digest of the empty message, `a7ffc6f8…80f8434a`, read as
-little-endian lanes. Every `;=>` line on these pages states what the form above it gives, and the
-documentation's tests check each of them.
+A `;=>` line gives the value of the form above it. Heka's tests check every one.
 
-The wallet's hashes come next, each of them the guide's.
+The wallet's hashes come next.
 
 ```clojure
 (defn address [secret]
@@ -95,17 +82,13 @@ The wallet's hashes come next, each of them the guide's.
         h))))
 ```
 
-An address is the hash of a secret, a commitment the hash of a note, and a nullifier the hash of a
-secret and a nonce. `root` climbs from a leaf to the root of the tree, and at each level it puts the
-sibling on the side the path names and hashes the pair. These functions serve twice. The evaluator
-runs them on Alice's values to give her an address and her notes their commitments, and the circuit
-below proves the same functions. The Rust guide lays out every hash twice, once for the wallet and
-again in the circuit's constraints, and here one definition serves both.
+`root` climbs from a leaf to the root of the tree. At each level it puts
+the sibling on the side the path names and hashes the pair. Alice's
+wallet runs these functions, and the circuit below proves the same ones.
 
 ## The circuit
 
-With the hashes defined, the five rules become one `defcircuit`. Its parameters are what Alice keeps
-to herself, and its body states the rules.
+The five rules become one `defcircuit`.
 
 ```clojure
 (defcircuit pay
@@ -122,17 +105,14 @@ to herself, and its body states the rules.
   (publish (commitment change)))
 ```
 
-`^:secret` keeps every argument with Alice, and the network sees only what the circuit publishes.
-The first `assert=` is rule 1. The second is rule 5, since `+` on words fails on overflow, and
-without a wrap around 2^64 the payment and the change sum to the note's value only when neither
-exceeds it. The four `publish` forms hand the network the root, the nullifier and the two
-commitments, which it checks against its tree and records, and they state rules 2, 3 and 4.
+`^:secret` keeps an argument with Alice, and the network sees only what the circuit publishes.
+The first `assert=` is rule 1. The second is rule 5, because `+` refuses to overflow and
+neither part can then exceed the note. The four `publish` forms are rules 2, 3 and 4.
 
 ## Run it
 
-Before anything is proved, run the circuit on Alice's values to see what it publishes. Her wallet
-holds these values, and as in the guide the tree is a stand-in, with four fixed siblings in place of
-the ledger's other notes.
+Run the circuit on Alice's values before you prove it.
+The tree here is a stand-in, with four fixed siblings.
 
 ```clojure
 (ns app.alice
@@ -154,15 +134,13 @@ the ledger's other notes.
 ;=> [(as u64 9285209160976368264) (as u64 18328998321028666499) (as u64 11331105803377509752) (as u64 1535396138125707746)]
 ```
 
-The `;; run` line runs `pay` in the evaluator, and the four lines under it are what the run
-publishes, the root, the nullifier, Bob's commitment and Alice's change. These four values are all
-the network learns about the payment.
+The `;; run` line runs `pay` in the evaluator. The network learns only the four
+values below it, the root, the nullifier and the two published commitments.
 
 ## Prove it
 
-To prove the payment, make it an instance of the package [Install Heka](install.md#a-package) sets
-up. Put the two namespaces in `hk/app/payment.hk` and `hk/app/alice.hk`, and list the payment with
-Alice's values in the package's `Cargo.toml`.
+Put the two namespaces into `hk/app/payment.hk` and `hk/app/alice.hk` of
+[the package you set up](install.md#a-package), and add the payment to its `Cargo.toml`.
 
 ```toml
 [[package.metadata.heka.instance]]
@@ -177,15 +155,7 @@ accepted = [[
 ]]
 ```
 
-Each string in a vector is Heka source for one argument of the circuit,
-here read from Alice's namespace, and `accepted` holds the evaluator to
-accepting the vector. A `.hkd` file of the package can list the vectors instead,
-`accepted = { file = "vectors/pay.hkd" }`, its one `ns` form requiring `app.alice` for
-all of them and its value the vectors, `[[a/secret a/note a/path a/payment a/change]]`.
-
-`hkc build` compiles the payment into the package's Rust, which exports its program id as
-`PROGRAM_ID`, and pins the id in `heka.lock`. `hkc test` holds the Rust to the pin, and a deployment
-passes `PROGRAM_ID` to hekate's verifier, which refuses a program that hashes otherwise.
+Each string is Heka source for one argument, read here from Alice's namespace.
 
 ```sh
 hkc eval --instance pay
@@ -193,17 +163,18 @@ hkc build
 hkc test --instance pay
 ```
 
-`hkc eval` runs the vector in the evaluator alone and prints what the payment publishes,
-compiling nothing. `hkc test` runs the payment in the evaluator, fills the witness, checks it
-with preflight and proves it with and without zero knowledge. Then it checks that preflight
-catches 128 random mutations of each table and that the verifier rejects one tampered trace.
+- `hkc eval` runs the payment and prints what it publishes.
+- `hkc build` compiles it and pins its program id in `heka.lock`.
+- `hkc test` proves it with and without zero knowledge. Then it corrupts the trace,
+  128 times per table, and checks that each corruption is caught.
+
+In production, give `heka::pay::PROGRAM_ID` to Hekate's verifier, which refuses any other program.
 
 ## Try to cheat
 
-A proof is worth the rules it holds, and the Rust guide's own attack tests rule 5. There, Alice pays
-Bob 130 out of her 100 by wrapping her change around 2^64, and the commitments still balance. Only
-the comparison the guide adds for the purpose catches her, in preflight. In Heka the `+` of rule 5
-is checked, and the evaluator refuses the run before any witness exists.
+Alice now tries to pay Bob 130 out of her 100. With a change of 2^64 minus 30, the two
+add up to 100 once the sum wraps around. The Rust guide needs an extra comparison to
+catch her. In Heka `+` is checked, and the run is refused before anything is proved.
 
 ```clojure
 (def greedy {:owner bob :nonce [31 32 33 34] :value 130})
@@ -213,13 +184,11 @@ is checked, and the evaluator refuses the run before any witness exists.
 ;! error: `+` leaves the range of u64: write `+%` to wrap
 ```
 
-`0xFFFFFFFFFFFFFFE2` is 2^64 minus 30, the change that makes 130 plus the change equal 100 modulo
-2^64. Wrapping arithmetic has its own operator, `+%`, and a payment never needs it.
+Arithmetic that should wrap has its own operator, `+%`.
 
 ## What it costs
 
-Before you prove, `hkc report` tells you what the proof costs. It lists every table the proof
-commits, and three of its lines carry the cost.
+`hkc report` shows what a proof costs before you make it.
 
 ```text report
 app.payment/pay: 11 rows of 16, 1628 bytes per row
@@ -227,18 +196,16 @@ app.payment/pay: 11 rows of 16, 1628 bytes per row
 hekate.keccak/f1600: 225 rows of 256, 0 bytes per row
 ```
 
-The first two lines give the payment's own table, the rows it fills of its height, the bytes each
-row commits, its constraints and their degree. The nine hashes run in the Keccak chiplet, 25 rows
-each, and its columns belong to Hekate's chiplet, outside the bytes the program lays out.
+The payment's table fills 11 rows of 16 and commits 1,628 bytes in each. The nine hashes
+run in Hekate's Keccak chiplet, 25 rows each, whose columns the report does not count.
 
-On an Apple M3 Max, with a release build of Hekate's constant-time prover 0.18.0, the payment
-proves in 34 ms with zero knowledge and verifies in 5.6 ms. The proof is about 490 KiB, and the run
-peaks at 55 MiB of memory.
+On an Apple M3 Max, with a release build of Hekate's constant-time prover
+0.18.0, the payment proves in 34 ms with zero knowledge and verifies in 5.6
+ms. The proof takes about 490 KiB, and proving peaks at 55 MiB of memory.
 
 ## What it leaves out
 
-The program proves the rules of one payment, and a payment network needs more around it. The
-guide's section [What the example leaves out][leaves-out] applies here as it stands.
+The program proves one payment. A payment network also needs [what the guide lists][leaves-out].
 
 [guide]: https://oumuamua.dev/hekate/docs/getting-started/your-first-zk-program
 [leaves-out]: https://oumuamua.dev/hekate/docs/getting-started/your-first-zk-program#what-the-example-leaves-out
