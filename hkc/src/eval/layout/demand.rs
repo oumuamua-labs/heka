@@ -1439,9 +1439,9 @@ impl Demand {
         input && self.streams[at] == 1 && self.needs[at] == Need::default()
     }
 
-    /// Override of stream `at` whose elements all are leaves of
-    /// one pinned binding, refusing pin whose leaf this stream
-    /// holds among other values with no column of its own.
+    /// Override of stream `at` whose elements on the passes its guard
+    /// marks all are leaves of one pinned binding, refusing pin whose
+    /// leaf it holds among other values with no column of its own.
     fn stream_pin<'a>(
         &self,
         staged: &Staged,
@@ -1454,17 +1454,23 @@ impl Demand {
             return Ok(overrides.iter().find(|pin| pin.binding == node.seed.span));
         }
 
-        let elements = &staged.args()[range(node.args)];
+        let guard = staged.guard(at as u32);
+
+        let mut read = staged.args()[range(node.args)]
+            .iter()
+            .zip(0..)
+            .filter(|&(_, pass)| staged.marks(guard, pass))
+            .map(|(&arg, _)| arg);
 
         let pinned = |arg: Arg| leaf_pin(staged, arg, overrides);
 
-        let lead = elements.first().and_then(|&arg| pinned(arg));
+        let lead = read.clone().next().and_then(pinned);
 
-        if lead.is_some() && elements.iter().all(|&arg| pinned(arg) == lead) {
+        if lead.is_some() && read.clone().all(|arg| pinned(arg) == lead) {
             return Ok(lead);
         }
 
-        let lone = elements.iter().find_map(|&arg| match arg {
+        let lone = read.find_map(|arg| match arg {
             Arg::Term(term) if self.streamed_only(staged, term.index()) => pinned(arg),
             _ => None,
         });

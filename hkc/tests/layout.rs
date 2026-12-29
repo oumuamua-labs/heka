@@ -596,6 +596,28 @@ fn streamed_parameter_override_lands_on_its_stream() {
 }
 
 #[test]
+fn stream_takes_override_past_skipped_pass() {
+    let mut session = Session::new(&[(
+        "test.hk",
+        "(defcircuit named [^:secret ^{:store b64 :views #{:bits :word}} ^[u32 2] v]\n\
+           (publish v)\n\
+           (loop [i 0, ^u32 a 0] (if (< i 1) (recur (inc i) (+% a (nth v i))) (publish a))))\n\
+         (defcircuit unnamed [^:secret ^{:store b64 :views #{:bits :word}} ^[u32 2] v]\n\
+           (publish v)\n\
+           (loop [i 0, ^u32 a 0]\n\
+             (if (< i 3) (recur (inc i) (if (> i 0) (+% a (nth v (- i 1))) a)) (publish a))))",
+    )]);
+
+    for (name, stream) in [("named", 3), ("unnamed", 4)] {
+        let text = session.layout(name, &[]);
+        assert!(
+            text.contains(&format!("[{stream} u32 :both :override]")),
+            "{name}: {text}"
+        );
+    }
+}
+
+#[test]
 fn overrides_without_witness_column_are_refused() {
     let refused = |source: &str| Session::new(&[]).loaded("test.hk", source).unwrap_err();
 
