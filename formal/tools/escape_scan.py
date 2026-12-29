@@ -17,6 +17,7 @@ since only the syntax around a string makes it interpolated.
 A lakefile uses only the workspace's keys, and a package that builds sets exactly LEAN_OPTIONS.
 """
 
+import os
 import pathlib
 import re
 import sys
@@ -287,18 +288,29 @@ def lakefile(path: pathlib.Path) -> list[str]:
     return hits
 
 
+def sources(root: pathlib.Path) -> list[pathlib.Path]:
+    """Every file under `root` but those of a .lake folder, where other jobs write meanwhile."""
+    def unread(error: OSError) -> None:
+        raise error
+
+    found = []
+    for directory, inner, files in os.walk(root, onerror=unread):
+        inner[:] = [name for name in inner if name != ".lake"]
+        found += [pathlib.Path(directory, name) for name in files]
+    return sorted(found)
+
+
 def scan(root: pathlib.Path) -> list[str]:
     hits = []
-    for path in sorted(root.rglob("lakefile.*")):
-        if ".lake" in path.relative_to(root).parts:
-            continue
+    files = sources(root)
+    for path in files:
         if path.name == "lakefile.toml":
             hits += lakefile(path)
-        else:
+        elif path.name.startswith("lakefile."):
             hits.append(f"{path}: a lakefile other than lakefile.toml, which runs code of its own")
     scanned = 0
-    for path in sorted(root.rglob("*.lean")):
-        if ".lake" in path.relative_to(root).parts:
+    for path in files:
+        if not path.name.endswith(".lean"):
             continue
         scanned += 1
         source = path.read_text(encoding="utf-8")

@@ -23,6 +23,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -441,11 +442,23 @@ def built(workspace: pathlib.Path) -> dict[str, list[pathlib.Path]]:
     return packages
 
 
+def sources(root: pathlib.Path) -> list[pathlib.Path]:
+    """Every file under `root` but those of a .lake folder, where other jobs write meanwhile."""
+    def unread(error: OSError) -> None:
+        raise error
+
+    found = []
+    for directory, inner, files in os.walk(root, onerror=unread):
+        inner[:] = [name for name in inner if name != ".lake"]
+        found += [pathlib.Path(directory, name) for name in files]
+    return sorted(found)
+
+
 def citations(dirs: list[pathlib.Path]) -> list[tuple[pathlib.Path, int, str]]:
     found = []
     for directory in dirs:
-        for file in sorted(directory.rglob("*.lean")):
-            if ".lake" in file.relative_to(directory).parts:
+        for file in sources(directory):
+            if not file.name.endswith(".lean"):
                 continue
             text = file.read_text()
             for match in CITATION.finditer(text):
