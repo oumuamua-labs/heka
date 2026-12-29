@@ -99,13 +99,20 @@ whose `heka.lock` entry this machine's checker accepted before, recorded under
 `~/.cache/hkc/accepted`. `hkc build --check` reruns the checker on every entry. By default hkc runs
 only the build `hkc/checker.txt` pins by SHA-256, downloaded from the release bucket or taken from
 the file `HEKA_CHECK` names, and keeps it in `~/.cache/hkc`, where it runs it. `heka.lock` records
-per id the hashes of G, of C, of the statement fingerprints and of the pin file, and `checker.txt`
-pins the hekate model its builds were made from.
+per id the hashes of G, of C, of the statement fingerprints and of the pin file, and the number of
+unsafe hints in the circuit. `checker.txt` pins the hekate model its builds were made from.
 
 An hkc built with its `unpinned-checker` feature runs the build `HEKA_CHECK_UNPINNED` names instead,
 which brings a change to the checker to hkc before the pin moves. Its lock entries record that
 build's SHA-256, marked unpinned, in place of the pin file's, and an hkc without the feature
-rechecks each of them with the pinned build.
+rechecks each of them with the pinned build. These commands set both up, run beside the checkout.
+
+```sh
+cargo install --locked --path heka/hkc --features unpinned-checker
+cd heka/formal
+lake build heka-check
+export HEKA_CHECK_UNPINNED="$PWD/heka/.lake/build/bin/heka-check"
+```
 
 ## Layout
 
