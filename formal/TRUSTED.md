@@ -39,10 +39,10 @@ reach. It refuses every constant of heka's packages and hekate's models that com
 than the kernel checks, but Lean's generated constructor index and a function a `@[csimp]` theorem
 of heka's replaces in the binary with one it proves equal.
 
-The fingerprint gate keeps `statement/` as it was reviewed. It hashes each definition as it
-elaborates, and the statements of the end theorems and of `Heka.Sound.verdict_sound` with
-`Heka.bytesOf`, and refuses any hash `fingerprints.txt` does not hold. Proofs stay free to change,
-and the 64-bit hash catches drift, never a collision made on purpose: a reviewer reads the diff.
+The fingerprint gate keeps the claims as they were reviewed. `fingerprints.txt` holds
+the SHA-256 of every definition in `statement/`, of `Heka.bytesOf` and of the statements
+of the end theorems and `Heka.Sound.verdict_sound`, and the gate fails where one
+differs. Proofs are free to change, and a reviewer reads the diff of that file.
 
 The kernel gate checks the build twice more. The toolchain's exporter writes every declaration with
 all it rests on; Lean's kernel replays it into an empty environment, and nanoda checks it admitting

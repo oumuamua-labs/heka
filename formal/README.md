@@ -94,18 +94,17 @@ and no bound lets a wrong one through. `heka-check` sets the bound to the bytes 
 
 ## In the build
 
-`hkc build` runs `heka-check` on every instance before it writes the instance's id, and skips one
-whose `heka.lock` entry this machine's checker accepted before, recorded under
-`~/.cache/hkc/accepted`. `hkc build --check` reruns the checker on every entry. By default hkc runs
-only the build `hkc/checker.txt` pins by SHA-256, downloaded from the release bucket or taken from
-the file `HEKA_CHECK` names, and keeps it in `~/.cache/hkc`, where it runs it. `heka.lock` records
-per id the hashes of G, of C, of the statement fingerprints and of the pin file, and the number of
-unsafe hints in the circuit. `checker.txt` pins the hekate model its builds were made from.
+`hkc build` writes a program id only after `heka-check` accepts the circuit. It skips an entry
+of `heka.lock` that this machine has already checked, and `hkc build --check` skips none.
 
-An hkc built with its `unpinned-checker` feature runs the build `HEKA_CHECK_UNPINNED` names instead,
-which brings a change to the checker to hkc before the pin moves. Its lock entries record that
-build's SHA-256, marked unpinned, in place of the pin file's, and an hkc without the feature
-rechecks each of them with the pinned build. These commands set both up, run beside the checkout.
+The checker must be the build that `hkc/checker.txt` pins by SHA-256. hkc downloads
+it, or takes the file you name in `HEKA_CHECK`, and keeps it in `~/.cache/hkc`.
+
+Each entry of `heka.lock` holds the hashes of G, C, `fingerprints.txt`
+and `checker.txt`, and the number of unsafe hints in the circuit.
+
+To try your own change to the checker, run this from the folder that holds your checkout.
+The entries that hkc then writes are marked unpinned, and a normal hkc checks them again.
 
 ```sh
 cargo install --locked --path heka/hkc --features unpinned-checker
@@ -128,34 +127,25 @@ export HEKA_CHECK_UNPINNED="$PWD/heka/.lake/build/bin/heka-check"
 
 ## The gate
 
-`./check.sh` runs, in order:
+`./check.sh` runs every job below and prints the time each one took. To run a few,
+name them, as in `./check.sh scan axioms`. All of them pass before a change is merged.
 
-1. `tools/escape_scan.py`: no construct the kernel does not check, no code run at build time and
-   no option that weakens the build, in a source file or a lakefile.
-2. `tools/pins.py`: every Rust item a theorem or a meaning cites is pinned in `pins.txt`; a changed
-   item fails until reviewed.
-3. The build, every warning an error.
-4. `tools/axioms.sh`: every declaration rests on `propext`, `Classical.choice` and `Quot.sound`, and
-   none of heka's, its executables' or the models' compiles to other code than the kernel checks.
-5. `tools/fingerprints.sh`: `statement/`'s definitions and the end theorems' statements match
-   `fingerprints.txt`.
-6. `tools/export.sh` and `tools/kernels.sh`: Lean's kernel replays every declaration from nothing,
-   and nanoda, an independent kernel, checks it again.
-7. `tools/controls.sh`: each check refuses a violation planted for it.
-8. `heka-check` accepts every instance `heka.lock` lists. On them `heka-mutants` refuses each
-   one-place change to Π, C or G that breaks what the checker requires, and its cap, budgets and
-   bound on its cuts tightened below what the instance needs, with the refusal the change
-   expects, accepts each change that breaks nothing within the bounds, and fails on a change no
-   instance has. It runs first on tables built by hand, which give a site to the refusals no
-   change of an instance reaches, such as those of a fixed column of G placed as a word or read
-   past the row of its node.
-9. `tools/reproducible.sh`: two clean builds of `heka-check` are equal byte for byte and match the
-   pin, built against the hekate model the pin names.
-10. `tools/versions.py`: heka's hekate dependencies are the releases the models transcribe, from
-    crates.io, a clean checkout of the model's own tree or the commit that checkout stands at.
+| job            | passes when                                                            | after a change to              |
+|:---------------|:-----------------------------------------------------------------------|:-------------------------------|
+| `build`        | everything compiles without a warning                                  | any Lean file                  |
+| `scan`         | no file holds `sorry`, an axiom or another way around the kernel       | any Lean file                  |
+| `axioms`       | every proof uses only Lean's three standard axioms                     | any Lean file                  |
+| `kernels`      | Lean's kernel and nanoda, an independent one, accept every proof again | any Lean file                  |
+| `instances`    | the checker accepts every circuit of the test suite                    | the checker                    |
+| `mutants`      | the checker refuses those circuits once something in them is broken    | the checker                    |
+| `reproducible` | two clean builds of the checker equal the pinned one                   | the checker or hekate          |
+| `fingerprints` | the theorems still claim what was reviewed                             | `statement/` or an end theorem |
+| `pins`         | the Rust code that the proofs cite is as reviewed                      | that Rust code                 |
+| `versions`     | heka links the hekate release that the proofs are about                | hekate                         |
+| `controls`     | the checks refuse mistakes planted for them                            | `tools/`                       |
 
-Step 8 reads the instances `hkc build` writes. From a clone of heka with hekate at
-commit `1e1f918743141a19f6d2d3c0a99b2df954b95492` beside it, run from `heka/formal`:
+Some jobs read the circuits of the test suite, which hkc builds. Clone hekate beside
+heka at commit `1e1f918743141a19f6d2d3c0a99b2df954b95492` and run from `heka/formal`:
 
 ```sh
 lake exe cache get
