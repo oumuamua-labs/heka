@@ -67,8 +67,8 @@ and `heka.lock` pins the program id each instance's values give.
   (publish (reduce +% (as u32 0) xs)))
 ```
 
-An instance in the package's `Cargo.toml` names the static values once, and each vector it lists
-under `accepted` is the input of one proof.
+An instance in the package's `Cargo.toml` names the static
+values once, for every vector it lists under `accepted`.
 
 ```toml
 [[package.metadata.heka.instance]]

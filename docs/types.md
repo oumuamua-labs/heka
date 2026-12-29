@@ -115,7 +115,7 @@ its bits in hex.
 
 ### `gf128`
 
-`gf128` is the type of elements of GF(2^128), the field Hekate commits its columns over.
+`gf128` is the type of elements of GF(2^128).
 
 ```clojure
 (as gf128 0x80000000000000000000000000000000)
