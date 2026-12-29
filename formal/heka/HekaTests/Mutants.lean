@@ -581,6 +581,26 @@ def drifted (g : Graph) (c : Certificate) (π : Program) (cutBound : ℕ) :
   let row ← b.rows[k]?
   pure ({ c with seats := .placed 0 o h { b with rows := b.rows.set k (row + 1) } :: rest }, π)
 
+/-- Main table's first input that C commits nowhere and a stream reads,
+moved one row on, off the row of the stream's cell that holds it. -/
+def displaced (g : Graph) (c : Certificate) (π : Program) (cutBound : ℕ) :
+    Option (Certificate × Program) := do
+  let .placed 0 o h b :: rest := c.seats | none
+  let t ← g.tables[0]?
+  let cx := Context.of g
+  let base := Check.base g 0
+  let n ← numVars h.height
+  let env := Env.of cx 0 t base b
+    (← (passClasses cx 0 t base b (seatReadsOf g c π o h n b) cutBound).toOption)
+  let cl ← (classLiveness env).toOption
+  let k ← cl.reads.toList.findSome? fun r => do
+    let node ← t.nodes[r.node - base.nodes]?
+    guard (node.op matches .input _)
+    guard (!b.faces.any (·.index == r.node))
+    pure (r.node - base.nodes)
+  let row ← b.rows[k]?
+  pure ({ c with seats := .placed 0 o h { b with rows := b.rows.set k (row + 1) } :: rest }, π)
+
 /-- Main table's first loop record giving its run one row more than its passes take. -/
 def overrun (c : Certificate) (π : Program) : Option (Certificate × Program) := do
   let .placed 0 o h b :: rest := c.seats | none
@@ -1210,7 +1230,7 @@ def expected : String → List String
   | "astray" => ["'s guard runs on a column of a loop it is not in"]
   | "skipped" => ["'s loop does not run"]
   | "evicted" => ["live outside the column's loop"]
-  | "drifted" => ["kept in no column, is read on row"]
+  | "drifted" | "displaced" => ["kept in no column, is read on row"]
   | "drifting" => ["kept in no column, drifts off its own row"]
   | "spanned" | "edged" => ["rows its checks read"]
   | "dropped" | "deferred" | "cleared" | "faded" => ["leaves what it holds on the node's own row"]
@@ -1396,6 +1416,7 @@ def checked (g : Graph) (π : Program) (c : Certificate) (cutBound : ℕ) :
         fun (name, m) => (name, m.map fun m (_ : Unit) => Check.check m π c cutBound)) ++
     ([("short", short c π), ("loose", loose c π), ("equated", equated g c π cutBound),
       ("late", late g c π cutBound), ("drifted", drifted g c π cutBound),
+      ("displaced", displaced g c π cutBound),
       ("unrun", unrun c π), ("tight", tight c π), ("overrun", overrun c π),
       ("renumbered", renumbered c π), ("lifted", lifted g c π), ("worded", worded c π)].map
         fun (name, m) => (name, m.map fun (c', π') (_ : Unit) => Check.check g π' c' cutBound)) ++

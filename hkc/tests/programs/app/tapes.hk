@@ -91,3 +91,12 @@
     (if (< i 3)
       (recur (inc i) (+% done (wrapped (nth m i))))
       (publish done))))
+
+(def ORDER [2 0 3 1 0])
+
+(defcircuit permuted [^:secret ^[u32 4] v]
+  (let [w (mapv v ORDER)]
+    (loop [i 0, ^u32 acc (as u32 0)]
+      (if (< i 4)
+        (recur (inc i) (bit-xor (+% acc acc) (w i)))
+        (publish acc)))))

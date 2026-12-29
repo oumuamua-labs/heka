@@ -197,4 +197,8 @@ circuit = "app.tapes/reread"
 name = "handed"
 circuit = "app.tapes/handed"
 
+[[package.metadata.heka.instance]]
+name = "permuted"
+circuit = "app.tapes/permuted"
+
 [workspace]
