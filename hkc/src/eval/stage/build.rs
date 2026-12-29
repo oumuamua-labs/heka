@@ -449,9 +449,23 @@ impl Builder<'_> {
         match (taped, picks) {
             (Ok(index), _) => self.staged.strided.push((node, self.strided[index].1)),
             (Err(_), Some(picks)) => {
+                let guard = self.guard(id.index() as u32)?;
+
                 let mut zero = None;
-                for item in picks.items() {
-                    let arg = match item.map(|item| args[item as usize]) {
+                for (k, item) in picks.items().enumerate() {
+                    let runs = self.staged.marks(guard, k as u32);
+
+                    // heka-check lets at most one element, read or not, name input of no column
+                    let named = item
+                        .map(|item| args[item as usize])
+                        .filter(|&arg| match arg {
+                            Arg::Term(term) => {
+                                runs || !matches!(checked.graph.data(term).op, Op::Input(_))
+                            }
+                            Arg::Const(_) => true,
+                        });
+
+                    let arg = match named {
                         Some(Arg::Term(term)) if checked.graph.data(term).phase != Phase::Fixed => {
                             self.own(term.index() as u32)?
                         }
@@ -605,6 +619,22 @@ impl Builder<'_> {
         }
     }
 
+    fn guard(&self, term: u32) -> Result<Rows> {
+        let guards = &self.wants.guards;
+
+        let Ok(at) = guards.binary_search_by_key(&term, |guard| guard.term) else {
+            return Ok(Rows::Every);
+        };
+
+        match guards[at].request {
+            NONE => match self.slice.holds(&self.wants.arms[range(guards[at].arms)])? {
+                true => Ok(Rows::Every),
+                false => Ok(Rows::Never),
+            },
+            request => self.rows(request),
+        }
+    }
+
     fn rows(&self, request: u32) -> Result<Rows> {
         match self.resolved[request as usize] {
             Resolved::Column(column) => Ok(Rows::Marked(column)),
@@ -718,13 +748,7 @@ pub(super) fn build(
             continue;
         }
 
-        let rows = match guard.request {
-            NONE => match builder.slice.holds(&wants.arms[range(guard.arms)])? {
-                true => Rows::Every,
-                false => Rows::Never,
-            },
-            request => builder.rows(request)?,
-        };
+        let rows = builder.guard(guard.term)?;
 
         if rows != Rows::Every {
             builder.staged.guards.push((node, rows));

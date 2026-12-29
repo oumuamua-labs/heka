@@ -794,15 +794,66 @@ fn published_input_keeps_elements() {
 #[test]
 fn inner_stream_keeps_elements() {
     let text = staged_text(
-        "(defcircuit c [^:secret ^[u32 2] xs]\n\
+        "(defcircuit c [^:secret ^[u32 3] xs]\n\
            (loop [i 0, ^u32 a 0]\n\
              (if (< i 2)\n\
                (recur (inc i) (loop [j 0, ^u32 b a] (if (< j 2) (recur (inc j) (+% b (nth xs j))) b)))\n\
                (publish a))))",
     );
 
-    assert!(text.contains(" stream u32 :witness [0 1] "), "{text}");
+    assert!(text.contains(" stream u32 :witness [0 1 2] "), "{text}");
     assert!(!text.contains("[:tape "), "{text}");
+}
+
+#[test]
+fn input_on_skipped_pass_stages_as_zero() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^u32 a ^:secret ^u32 b ^:secret ^u32 x]\n\
+           (loop [i 0, ^u32 m 0]\n\
+             (if (< i 5)\n\
+               (recur (inc i) (if (< i 3) (+% m (nth [x a b a (+% b 1)] i)) (+% m m)))\n\
+               (publish m))))",
+    );
+
+    assert!(
+        text.contains(" stream u32 :witness [2 0 1 (c 1) 6] "),
+        "{text}"
+    );
+}
+
+#[test]
+fn outer_test_guards_checks_inside_loop() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^u8 x ^:secret ^u8 y]\n\
+           (loop [i 0, ^u8 a x]\n\
+             (if (< i 2)\n\
+               (recur (inc i)\n\
+                 (let [first (< i 1)]\n\
+                   (loop [j 0, ^u8 b a] (if (< j 3) (recur (inc j) (if first (+ b y) b)) b))))\n\
+               (publish a))))",
+    );
+
+    // Three passes of the inner loop's first run, none of its second
+    assert!(
+        text.contains("[:column bit 1 (cadence 1 3 0 [1])]\n"),
+        "{text}"
+    );
+    assert!(text.contains("[:guard 7 (marked 4)]\n"), "{text}");
+}
+
+#[test]
+fn false_outer_test_marks_no_pass() {
+    let text = staged_text(
+        "(defcircuit c [^:secret ^[u32 4] xs ^:secret ^u32 x]\n\
+           (let [n (loop [i (as u32 0), ^u32 a x] (if (< i 3) (recur (inc i) a) i))\n\
+                 off (< n 3)]\n\
+             (loop [j 0, ^u32 b x]\n\
+               (if (< j 4)\n\
+                 (do (when off (when (< j 2) (assert= (nth xs j) x))) (recur (inc j) (+% b b)))\n\
+                 (publish b)))))",
+    );
+
+    assert!(text.contains("[:guard 3 :never]\n"), "{text}");
 }
 
 #[test]

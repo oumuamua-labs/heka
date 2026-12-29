@@ -1220,11 +1220,7 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
 
         wants.arms.extend(
             open.iter()
-                .filter(|arm| {
-                    let test = arm.test.index();
-
-                    plan.loop_of[test] == at && plan.table_of[test] == table
-                })
+                .filter(|arm| plan.table_of[arm.test.index()] == table)
                 .map(|arm| (arm.test, arm.holds)),
         );
 
@@ -1279,6 +1275,8 @@ pub(super) fn wants(checked: &Checked, plan: &Plan, kept: &[bool]) -> Result<Wan
             request,
         });
     }
+
+    wants.guards.sort_unstable_by_key(|guard| guard.term);
 
     Ok(wants)
 }

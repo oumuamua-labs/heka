@@ -2548,6 +2548,56 @@ fn skipped_public_leaf_witness() {
 }
 
 #[test]
+fn skipped_element_witness() {
+    let source = "(defcircuit c [^:secret ^u32 a ^:secret ^u32 b ^:secret ^u32 x]\n\
+                    (loop [i 0, ^u32 m 0]\n\
+                      (if (< i 5)\n\
+                        (recur (inc i) (if (< i 2) (+% m (nth [x a a b b] i)) (+% m m)))\n\
+                        (publish m))))";
+
+    let mut session = Session::new(&[("test.hk", source)]);
+    let inputs = ["(as u32 8)", "(as u32 3)", "(as u32 5)"];
+
+    assert_eq!(
+        session.witnessed("c", &[], &inputs),
+        [Block256::from(104u128)]
+    );
+    assert_eq!(session.swept("c", &inputs), []);
+}
+
+#[test]
+fn skipped_element_in_table_witness() {
+    let source = "(defn ^:table folded [^[u32 4] xs]\n\
+                    (loop [i 0, ^u32 m 0]\n\
+                      (if (< i 4)\n\
+                        (recur (inc i) (+% (+% m m) (nth [(xs 2) (xs 0) (xs 3) (xs 1) (xs 0)] i)))\n\
+                        m)))\n\
+                  (defcircuit c [^:secret ^[u32 4] xs] (publish (folded xs)))";
+    let inputs = ["[1 2 3 4]"];
+
+    agreed(source, &inputs);
+    proved(source, &inputs);
+}
+
+#[test]
+fn outer_test_witness() {
+    let source = "(defcircuit c [^:secret ^u8 x ^:secret ^u8 y]\n\
+                    (loop [i 0, ^u8 a x, ^u8 e y]\n\
+                      (if (< i 2)\n\
+                        (recur (inc i)\n\
+                          (let [first (< i 1)]\n\
+                            (loop [j 0, ^u8 b a]\n\
+                              (if (< j 3) (recur (inc j) (if first (+ b e) b)) b)))\n\
+                          (as u8 255))\n\
+                        (publish a))))";
+    let inputs = ["(as u8 7)", "(as u8 5)"];
+
+    // `+` runs on the first pass alone and would overflow on the second
+    agreed(source, &inputs);
+    proved(source, &inputs);
+}
+
+#[test]
 fn affine_public_read_witness() {
     let source = "(defcircuit c [^:public ^[u32 6] p ^:secret ^u32 x]\n\
                     (loop [i 0, ^u32 a x] (if (< i 3) (recur (inc i) (+% a (nth p (+ (* 2 i) 1)))) (publish a))))";
