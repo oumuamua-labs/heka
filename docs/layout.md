@@ -1,8 +1,7 @@
 # Layout
 
-A proof costs what the circuit's tables commit: their rows times the bytes of committed cells in
-each row. Heka decides which values commit and how each one is stored, and this page covers how it
-decides, the metadata that overrides it and how `hkc report` shows the result.
+A proof costs what its tables commit, their rows times the bytes in each row.
+This page shows what Heka commits, how to read that cost and how to change it.
 
 ```clojure
 (ns guide.layout)
@@ -10,22 +9,23 @@ decides, the metadata that overrides it and how `hkc report` shows the result.
 
 ## What commits
 
-A witness value commits when the prover supplies it, as an input, a loop state, a hint, a call's
-result or a `commit`, and when `publish`, a bus or another row reads it. A value whose expression
-would push a constraint past degree 3 commits too, as does a nonlinear value that two or more
-expressions read, once its cell saves them more than `:terms-per-cell` terms. A linear value takes no
-cell for its length. Operations such as sums and divisions commit cells of their own.
+Heka commits a value in three cases.
 
-A committed value has two faces, its word and its bits, and its column offers the faces its readers
-take. A word read only whole takes one column of its width, a word read only through its bits takes
-a column expanded into bits, and a word read both ways takes both views of one column. Carries,
-products, comparisons and narrow words share 32-bit columns, bit after bit.
+- The prover supplies it, as an input, a loop state, a hint or the result of a call.
+- `publish`, `commit`, a bus or another row reads it.
+- Without it a constraint would pass degree 3, or repeat
+  more nonlinear terms than `:terms-per-cell` allows.
+
+A chain of `xor` and rotations commits nothing, however long. A sum
+or a division commits cells of its own, such as its carries.
+
+A word takes one column, however it is read. Carries,
+products, comparisons and narrow words share 32-bit columns.
 
 ## Reading a report
 
-`hkc report` prints each table of a circuit with its rows and its bytes per row, one line for each
-group of columns, its constraints and its public outputs. The circuit below adds `x` to a rotation
-of `y`.
+`hkc report` prints the tables of a circuit with their columns
+and constraints. This circuit adds `x` to a rotation of `y`.
 
 ```clojure
 (defcircuit mix [^:secret ^u32 x ^:secret ^u32 y]
@@ -45,16 +45,46 @@ guide.layout/mix: 1 rows of 16, 17 bytes per row
   35 roots, degree 2
 ```
 
-- The first line names the table, the rows it fills of its height and the bytes each row commits.
-- `expand-bits 2 B32` holds `x` and `y` in 32-bit columns read as bits, by the carries of `+%` and
-  by the rotation.
-- `expand-bits 1 B32: +%` holds the 31 carries of the sum, with its spare bit held at zero.
-- `pass-through 1 B32: +%` holds the sum, which `publish` reads whole.
-- `reuse-pass-through 0 1: x` reads `x` whole from its expanded column, at no cost.
-- `control-bits 1: gate` is the byte that turns the row's constraints on.
-- The last line counts the constraints and gives their highest degree.
+| Line                             | What it shows                                                 |
+|:---------------------------------|:--------------------------------------------------------------|
+| `1 rows of 16, 17 bytes per row` | The rows in use, the table's height and the bytes in each row |
+| `expand-bits 2 B32: x, y`        | `x` and `y`, read by their bits                               |
+| `expand-bits 1 B32: +%`          | The carries of the sum                                        |
+| `pass-through 1 B32: +%`         | The sum, read whole by `publish`                              |
+| `reuse-pass-through 0 1: x`      | `x` read whole from the same column, at no cost               |
+| `control-bits 1: gate`           | The bit that marks the rows in use                            |
+| `35 roots, degree 2`             | The number of constraints and their highest degree            |
 
-A native's line counts none of its chiplet's columns, and `hekate.keccak/f1600` shows 0 bytes.
+The columns of a native chiplet are not counted, and `hekate.keccak/f1600` shows 0 bytes.
+
+## Reading the constraints
+
+`hkc ir --pass constraints <circuit>` prints every constraint as a formula
+that is zero on each row of a valid trace. These are three of the 35 in `mix`.
+
+```text constraints
+(* (+ 1 gate) x)
+(+ +%:c0 (* x:0 y:25))
+(+ +%:c1 (* (+ x:1 +%:c0) (+ y:26 +%:c0)) +%:c0)
+```
+
+The first holds `x` at zero where the gate is off. The other two are
+the first carries of the sum, where `y:25` is bit 0 of `rotl y 7`.
+
+| In a formula        | What it means                                                            |
+|:--------------------|:-------------------------------------------------------------------------|
+| `+`, `*`            | Addition and multiplication in `gf256`, where `+` is exclusive or        |
+| `2`, `0x10`         | The field element with those bits. `(* 2 b)` puts the bit `b` at place 1 |
+| `x:1`               | Bit 1 of `x`                                                             |
+| `x'`                | `x` on the next row, or on row 0 after the last                          |
+| `x:lo`, `x:hi`      | The halves of a `gf256` value, as in the number `[0x0 0x1]`              |
+| `+%:c0`, `inv:cell` | A carry or a field element that an operation commits beside its result   |
+| `fixed:h0`          | 1 on the rows where a fixed column holds one of its values               |
+| `x.0`, `x.1`        | Two values of the same name                                              |
+| `$3`                | A longer expression that repeats, printed once as `[:let $3 ...]`        |
+
+Parameters, loop states and hints keep their names. Other
+values go by their operation, such as `+%`, or `div` for `/`.
 
 ## Metadata
 
@@ -62,9 +92,8 @@ A native's line counts none of its chiplet's columns, and `hekate.keccak/f1600` 
 
 `^{:store type}` on a parameter or a loop binding
 
-`:store` keeps a value in a column of the type it names, `b8`, `b16`, `b32`, `b64` or `b128`, and
-refuses one narrower than the value. A store wider than the value needs `:bits` among its `:views`,
-which hold the bits past the value's width at zero.
+`:store` picks the column of a value, from `b8` to `b128`. A column wider than
+the value needs `:bits` among its `:views`, which hold the spare bits at zero.
 
 ```clojure
 (defcircuit loose [^:secret ^{:store b64} ^u32 x]
@@ -80,8 +109,7 @@ which hold the bits past the value's width at zero.
 ;=> (as u32 5)
 ```
 
-The report shows `x` in one 64-bit column read as bits, whose 32 spare bits form the tail held at
-zero.
+The report shows `x` in one 64-bit column, with its 32 spare bits as the tail.
 
 ```text report
 guide.layout/stored: 1 rows of 16, 9 bytes per row
@@ -92,8 +120,8 @@ guide.layout/stored: 1 rows of 16, 9 bytes per row
 
 `^{:views #{:bits :word}}` on a parameter or a loop binding
 
-`:views` names the faces a value's column offers, and a reader that takes a face the set leaves out
-is refused.
+`:views` lists how a column can be read, whole as `:word`
+or by its bits as `:bits`. Any other read is refused.
 
 ```clojure
 (defcircuit viewed [^:secret ^{:views #{:bits :word}} ^u32 x]
@@ -103,8 +131,7 @@ is refused.
 ;=> (as u32 5)
 ```
 
-`publish` alone reads `x` whole, and the set adds its bits: the report shows the column expanded
-into bits, with the word as a view of it.
+`publish` reads `x` whole, and the set adds its bits.
 
 ```text report
 guide.layout/viewed: 1 rows of 16, 5 bytes per row
@@ -116,8 +143,7 @@ guide.layout/viewed: 1 rows of 16, 5 bytes per row
 
 `(loop ^{:unroll k} [bindings] body)`
 
-`:unroll` lays `k` passes of a loop in each row, which divides its rows by `k` and widens each row.
-The count runs from 1 to 2^31.
+`:unroll` puts `k` passes of a loop into each row, for fewer and wider rows.
 
 ```clojure
 (defcircuit fib []
@@ -130,8 +156,7 @@ The count runs from 1 to 2^31.
 ;=> (as u32 89)
 ```
 
-The ten passes take 6 rows, where the same loop on [Forms](forms.md#loop) takes 11, and each row
-holds two carry chains of `+%` and the sum between its two passes.
+The ten passes take 6 rows here, and 11 without `:unroll` on [Forms](forms.md#loop).
 
 ```text report
 guide.layout/fib: 6 rows of 16, 21 bytes per row
@@ -142,9 +167,9 @@ guide.layout/fib: 6 rows of 16, 21 bytes per row
 
 `^{:budget {:bytes-per-row n :terms-per-cell n}}` on a `defcircuit`, `^:table` or `^:mount`
 
-`:budget` bounds a definition's table. `:bytes-per-row` refuses a table wider than `n` bytes, and
-`:terms-per-cell` sets how many terms a nonlinear value's cell must save its readers before the
-value commits, 28 when left out. A linear value never commits for its terms.
+`:budget` limits the table of a definition. `:bytes-per-row` refuses
+a wider table. `:terms-per-cell` sets how many terms a cell must
+save its readers before a nonlinear value commits, 28 by default.
 
 ```clojure
 (defcircuit ^{:budget {:bytes-per-row 64}} bounded [^:secret ^u32 x]

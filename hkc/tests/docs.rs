@@ -12,6 +12,7 @@
 //! run the same way, and its dependency tables match the suite
 //! manifest's but for paths. Every line of a `text report` block
 //! appears in order in the report of the circuit proved last.
+//! Lines of `text constraints` blocks do the same in its constraints.
 //! The repository's README.md runs as one more of these pages.
 
 use std::fmt::Display;
@@ -91,7 +92,12 @@ impl Page {
             match info.trim() {
                 "clojure" => self.heka(&body),
                 "toml" => self.manifest(at + 1, &body),
-                "text report" => self.report(&body),
+                "text report" => {
+                    self.excerpt(&body, |assembly| assembly.report(&self.interp).to_string())
+                }
+                "text constraints" => self.excerpt(&body, |assembly| {
+                    assembly.formulas(&self.interp).unwrap().to_string()
+                }),
                 _ => {}
             }
         }
@@ -196,22 +202,22 @@ impl Page {
         }
     }
 
-    fn report(&self, body: &[(usize, &str)]) {
+    fn excerpt(&self, body: &[(usize, &str)], print: impl FnOnce(&Assembly) -> String) {
         let Some(&(first, _)) = body.first() else {
             return;
         };
 
         let Some(assembly) = &self.proved else {
-            self.fail(first, "a report follows a circuit the page proves");
+            self.fail(first, "excerpt follows no circuit the page proves");
         };
 
-        let report = assembly.report(&self.interp).to_string();
+        let whole = print(assembly);
 
-        let mut rest = report.as_str();
+        let mut rest = whole.as_str();
         for &(line, text) in body.iter().filter(|(_, text)| !text.trim().is_empty()) {
             match rest.find(text) {
                 Some(at) => rest = &rest[at + text.len()..],
-                None => self.fail(line, format!("the report reads\n{report}")),
+                None => self.fail(line, format!("the circuit prints\n{whole}")),
             }
         }
     }

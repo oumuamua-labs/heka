@@ -1,67 +1,75 @@
 # hkc
 
-`hkc` compiles the Heka circuits of a Cargo package to Rust, evaluates and tests them, and reports
-what they cost. This page covers the instances a package lists, the commands that work on them and
-what a build writes.
+`hkc` is Heka's command-line tool. It compiles the circuits of a Cargo
+package, proves them on test inputs and shows what they cost.
 
 ## Instances
 
-Each `[[package.metadata.heka.instance]]` names a circuit for `hkc build`
-to compile, and the known answers `hkc eval` and `hkc test` hold it to.
+An instance is a circuit to compile and the inputs to test it on. Each
+one is a `[[package.metadata.heka.instance]]` table in the package's
+`Cargo.toml`, as in [Your first Heka program](payment.md#prove-it).
 
-| Key        | What it holds                                                |
-|:-----------|:-------------------------------------------------------------|
-| `name`     | The name of its Rust file and module, a lowercase identifier |
-| `circuit`  | The circuit, as `namespace/name`                             |
-| `statics`  | One Heka source per static parameter, in order               |
-| `accepted` | Vectors the evaluator must accept                            |
-| `refused`  | Vectors the evaluator must refuse                            |
+| Key        | What it holds                                            |
+|:-----------|:---------------------------------------------------------|
+| `name`     | The name of its files and module, a lowercase identifier |
+| `circuit`  | The circuit, as `namespace/name`                         |
+| `statics`  | Its static arguments, in order                           |
+| `accepted` | Test vectors the circuit must accept                     |
+| `refused`  | Test vectors the circuit must refuse                     |
 
-A vector holds one Heka source per non-static parameter, in order, and loads the namespaces
-its `ns` form requires. That form names a namespace of the vector's own, and one that names
-the prelude or a module under a Heka root is refused, since the vector's definitions would change
-the code the evaluator runs. An entry of `statics`, and all the vectors of `accepted` or of
-`refused`, can come from a `.hkd` file of the package instead, written `{ file = "<path>.hkd" }`.
-A static's file holds its source, and a file of vectors evaluates to a vector of them. `hkc eval`
-and `hkc test` fail on a vector the evaluator refuses under `accepted` or accepts under `refused`,
-and under either key on one it cannot run, such as an input that does not fit its parameter.
+Every argument is Heka source. Longer ones can live in a `.hkd` file of the package, written
+`{ file = "<path>.hkd" }` in place of a static or of the whole `accepted` or `refused` list. A file
+for a list holds all of it, such as `(ns v (:require [app.alice :as a])) [[a/secret a/note]]`.
+`hkc eval` and `hkc test` fail when a vector does the opposite of what its list says, or cannot run.
 
 ## Commands
 
-| Command                                                                  | What it does                                                                                                               |
-|:-------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------|
-| `hkc fmt [--check] [paths]`                                              | Rewrites `.hk` files in the canonical layout, or lists the ones that differ                                                |
-| `hkc eval [--instance name]`                                             | Runs each instance's listed vectors in the evaluator alone and prints each outcome beside its listing                      |
-| `hkc eval <namespace> <expression>`                                      | Evaluates an expression in a namespace of the package and prints its value                                                 |
-| `hkc test [--instance name] [--vectors n] [--seed s] [--stage-run path]` | Runs each instance in the evaluator, fills its witness, runs preflight, proves it in both modes and tampers with the trace |
-| `hkc build [--check] [--repin name]`                                     | Writes each instance's Rust, staged graph, preimage and certificate, and pins its program id in `heka.lock`                |
-| `hkc report`                                                             | Prints each instance's tables, what they cost and the values the prover chooses freely                                     |
-| `hkc ir --pass <pass> <circuit> [statics]`                               | Prints a circuit after one compiler pass                                                                                   |
+| Command                             | What it does                                                                                  |
+|:------------------------------------|:----------------------------------------------------------------------------------------------|
+| `hkc fmt [paths]`                   | Formats `.hk` files                                                                           |
+| `hkc eval`                          | Runs every listed vector without proving anything                                             |
+| `hkc eval <namespace> <expression>` | Prints the value of an expression                                                             |
+| `hkc build`                         | Compiles every instance and pins its program id                                               |
+| `hkc test`                          | Proves every instance with and without zero knowledge, and checks that tampering is caught    |
+| `hkc report`                        | Prints what every instance's tables cost, and the values its prover chooses freely            |
+| `hkc ir --pass <pass> <circuit>`    | Prints a circuit after one pass, such as its [constraints](layout.md#reading-the-constraints) |
 
-`eval`, `test`, `build`, `report` and `ir` take `--manifest-path` for a package outside the
-current directory.
-
-`hkc test --stage-run path` also runs every vector through `stage-run`, the Lean run of the staged
-graph that heka's `formal/` builds with `lake build stage-run`, and fails where it accepts, refuses
-or publishes otherwise than the evaluator.
+`test` needs an up-to-date build. `fmt` and `build` take `--check`, which changes
+nothing and fails where a file would change. `eval` and `test` take `--instance <name>`
+to run one instance alone. `hkc <command> --help` lists every option.
 
 ## What a build writes
 
-Into the package `hkc build` writes what it compiles, each instance's Rust, and `heka.lock`.
-What heka-check reads goes to `heka/<package>/` in cargo's target directory:
-`<instance>.stage`, the canonical text of its staged graph, `<instance>.preimage`, the bytes
-its program id hashes, and `<instance>.certificate`, which says where each table, column and
-root of the program comes from in the staged graph. A published crate needs none of the
-three, and `hkc build` makes them again from the sources. With the default hasher the id in
-`heka.lock` is the BLAKE3 hash of the preimage, which `b3sum` recomputes without hkc.
+`hkc build` writes the compiled circuits into `src/heka/` and their program ids into
+`heka.lock`. Commit both. To use another directory, set `out` under `[package.metadata.heka]`.
 
-Before it writes or moves an id, `hkc build` runs heka-check on the three files, and records each
-acceptance under `~/.cache/hkc/accepted`, outside the package. A later build on the same machine
-skips an entry its checker has accepted, and a fresh checkout holds no record. Beside the id,
-`heka.lock` records the SHA-256 of the staged graph and of the certificate, of the statement
-fingerprints hkc embeds, and of `hkc/checker.txt`, which names the checker and the fingerprints
-it was built from, and `shasum -a 256` recomputes each. hkc runs the pinned checker only where
-those fingerprints are its own. An entry a checker off the pin accepted, as
-[Install Heka](install.md#heka-check) describes, records `unpinned` and that checker's own
-SHA-256 in place of the pin file's, and nothing ties hkc's fingerprints to that checker.
-`hkc build --check` reruns heka-check on every entry.
+| File                          | What it holds                                                |
+|:------------------------------|:-------------------------------------------------------------|
+| `mod.rs`                      | A module for every instance                                  |
+| `<instance>.rs`               | `program()`, `instance()`, `witness()` and `PROGRAM_ID`      |
+| `<instance>_<hash>.instance`  | The data of that instance                                    |
+| `tables/<table>_<hash>.table` | A table's constraints and fill plan, shared by its instances |
+
+Every file is marked `@generated by hkc`, and a build replaces or removes no others. The data
+files are compiled into your crate, and an `include` list in its manifest has to cover them.
+
+### The program id
+
+A program id is the hash of a compiled circuit. Give `PROGRAM_ID` to Hekate's verifier, and
+it refuses any other program. After an audit, copy the id into the verifier's own code and
+pass that copy, because anyone who can change the package can change `PROGRAM_ID` with it.
+
+`heka.lock` pins the id, and `hkc build` stops when a change to the source
+would move it. `hkc build --repin <instance>` accepts the new one.
+
+Before it pins an id, the build runs [heka-check](install.md#heka-check). The files it checks stay
+in cargo's target directory under `heka/<package>/`. With the default hasher, `b3sum` on
+`<instance>.preimage` prints the id. [Heka's formal README][formal] covers the rest of `heka.lock`.
+
+### Check a package in CI
+
+Run `hkc build --check`. It compiles the sources again, reruns heka-check and fails if a file
+of the package differs. The pinned id alone is not enough, because it leaves out the plan
+that fills the witness. A tampered plan can publish a secret under the same id.
+
+[formal]: https://github.com/oumuamua-labs/heka/blob/master/formal/README.md
