@@ -127,8 +127,17 @@ fn schedule(f: &mut fmt::Formatter<'_>, assembly: &Assembly, table: usize) -> fm
         writeln!(f, "[:call {call} {row} {first} {count}]")?;
     }
 
+    let rows = range(data.nodes).map(|at| {
+        let node = at as u32;
+
+        assembly
+            .placed
+            .streamed(node)
+            .map_or_else(|| schedule.row(node), |held| held.row)
+    });
+
     f.write_str("[:rows ")?;
-    numbers(f, range(data.nodes).map(|node| schedule.row(node as u32)))?;
+    numbers(f, rows)?;
     f.write_str("]\n")
 }
 

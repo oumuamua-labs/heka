@@ -11,7 +11,7 @@ public import Heka.Text
 
 The checker must read the certificate C exactly as hkc wrote it, and one text must spell each
 certificate. C says how the program Π meets the circuit the staged graph G demands: where each
-table of G sits in Π, the rows the schedule gives its loops, calls and nodes, the columns each
+table of G sits in Π, the rows on which its loops, calls and nodes stand, the columns each
 value and each entry takes, and the demand of G each group of roots serves. hkc writes C beside G
 and Π (`hkc::eval::assembly::certificate`). C is untrusted, and a wrong C makes the checker
 refuse, never accept.

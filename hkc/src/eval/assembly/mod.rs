@@ -48,7 +48,7 @@ use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Lives, Start, Stora
 use super::native::{self, LINKED, Linked};
 use super::prim::Build;
 use super::stage::{Constant, Staged};
-use super::term::{Arg, Op, Scalar, Seed, SeedKind, TermId};
+use super::term::{Arg, Op, Scalar, Seed, SeedKind};
 use super::value::{Field, Value};
 use crate::diag::Diagnostic;
 use crate::source::{SourceMap, Span};
@@ -367,6 +367,8 @@ impl Assembly {
         bound(layout, table, &grid, placed, pins);
 
         if table == 0 {
+            placed.streamed = streamed(layout, &grid);
+
             publish_slots(layout, &grid, placed, pins)?;
         }
 
@@ -574,9 +576,19 @@ struct Placed {
     zeros: Vec<(u32, u32)>,
     places: Vec<(Place, u32)>,
     types: Vec<(ColumnType, u32)>,
+    streamed: Vec<Streamed>,
 }
 
 impl Placed {
+    fn streamed(&self, input: u32) -> Option<Streamed> {
+        let at = self
+            .streamed
+            .binary_search_by_key(&input, |held| held.input)
+            .ok()?;
+
+        Some(self.streamed[at])
+    }
+
     fn column(&mut self, first: usize, place: Place, count: u32) {
         match self.places[first..].last_mut() {
             Some((start, held)) if start.after(*held) == place => *held += count,
@@ -645,6 +657,15 @@ impl Placed {
             _ => {}
         }
     }
+}
+
+/// Input of the main table with no column of its own, which the cell
+/// of stream `stream` holds on row `row` of the table's block.
+#[derive(Clone, Copy, Debug)]
+struct Streamed {
+    input: u32,
+    stream: u32,
+    row: u32,
 }
 
 /// Fixed columns, boundaries and public slots of all tables, with
@@ -833,6 +854,7 @@ pub(crate) fn assemble(
             zeros: Vec::new(),
             places: Vec::new(),
             types: Vec::new(),
+            streamed: Vec::new(),
         },
         pins: Pins::default(),
         buses: Buses::default(),
@@ -1161,7 +1183,11 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
 
         let slot = match whole(placed.values[at]) {
             Some(column) => Some((column, schedule.row(at as u32))),
-            None => streamed(layout, grid, placed, at as u32),
+            None => placed.streamed(at as u32).and_then(|held| {
+                let column = whole(placed.values[held.stream as usize])?;
+
+                Some((column, held.row))
+            }),
         };
 
         let unplaced = || Error::from(AssemblyFault::Unplaced("^:public")).at(node.span);
@@ -1225,25 +1251,41 @@ fn publish_slots(layout: &Layout, grid: &Grid, placed: &Placed, pins: &mut Pins)
     }
 }
 
-fn streamed(layout: &Layout, grid: &Grid, placed: &Placed, input: u32) -> Option<(u32, u32)> {
+fn streamed(layout: &Layout, grid: &Grid) -> Vec<Streamed> {
     let schedule = layout.schedule();
     let staged = schedule.staged();
 
-    range(staged.tables()[0].nodes).find_map(|at| {
+    let mut held = Vec::new();
+    for at in range(staged.tables()[0].nodes) {
         let node = &staged.nodes()[at];
+        let stream = at as u32;
+
+        let Some(looped) = schedule.scope(stream).filter(|_| node.op == Op::Stream) else {
+            continue;
+        };
+
         let elements = &staged.args()[range(node.args)];
 
-        let k = elements
-            .iter()
-            .position(|&arg| arg == Arg::Term(TermId::new(input)))?;
+        for (&start, &arg) in grid.starts(looped).iter().zip(elements) {
+            let Arg::Term(term) = arg else {
+                continue;
+            };
 
-        let looped = schedule
-            .scope(at as u32)
-            .filter(|_| node.op == Op::Stream)?;
-        let origin = *grid.starts(looped).get(k)?;
+            let input = term.index() as u32;
 
-        Some((whole(placed.values[at])?, origin + schedule.row(at as u32)))
-    })
+            if matches!(staged.nodes()[term.index()].op, Op::Input(_)) && !layout.commits(input) {
+                held.push(Streamed {
+                    input,
+                    stream,
+                    row: start + schedule.row(stream),
+                });
+            }
+        }
+    }
+
+    held.sort_unstable_by_key(|held| held.input);
+
+    held
 }
 
 fn column(layout: &Layout, placed: &Placed, node: u32) -> Option<u32> {

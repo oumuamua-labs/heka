@@ -18,7 +18,6 @@
 67c0584a875ca641d160c6621cdfbd40730ea86645a0c3cf950deac541c48245 hekate_gadgets::atoms::int_arith::chain
 6ae359a134caf5f9eb1ebcc59a4a4511362ab988e8e92f8a5897a316d3f77784 hkc::eval::prim
 7437e04b4cfb2a2549570735f4f8f90d44f5e093056a91c826b44aece4e7b097 hkc::eval::stage::text
-7ad0655f0421fff87389d79daf4afa984e7cb499a394254e0359b95b143bbf52 hkc::eval::assembly::certificate
 8d8140cf17a8c59ce87290691012ffb4a79606df221ece157c2e87577ed097f1 hkc::eval::prim::Site::give
 a2ac9b79b6ac6dea0d8af0622be3aa5f35665a15ef7ab35f6c3524c498acbccf hkc::eval::stage::Constant::coordinates
 a61e47bcc5b32f47470ce313f09ccb13bd46a1b110519c19beb5a5d2826d5005 heka_std::keccak::F1600::RESULTS
@@ -40,4 +39,5 @@ e65a2990d73468408f68fec76caca0e6b3284a54a4894f271620e51cdb2dd265 hkc::eval::prim
 e7543be4040d9a77ce3f0c79010f404580c49faed2e5f4a03422071cbf8bba21 hkc::eval::term::Op
 efcf9688d546deb7308ba614245bf5b1dd7856b6365093251b0592e616895216 hkc::eval::prim::inverse
 f4a058b07ed51b4dd286a362af18d3ff3789fdecf8339584bde5456340a01d5f hkc::eval::prim::linear
+f93bb133d462b4f4b18b8452abdfa4e529002a9e3a3c2cf6523d80a33891dfdf hkc::eval::assembly::certificate
 fa4ca853e67ab186fd44e9f23190cc08043fe04f6b79709348f506ec03a976f6 hkc::eval::prim::inverse::zero

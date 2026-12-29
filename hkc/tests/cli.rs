@@ -69,6 +69,27 @@ const TAPES_INSTANCES: &str = "[package]\nname = \"tapes\"\nversion = \"0.1.0\"\
                                [[package.metadata.heka.instance]]\n\
                                name = \"mixed\"\ncircuit = \"app.tapes/mixed\"\n\n[workspace]\n";
 
+const ORDERS: &str = "(ns app.orders)\n\
+                      (defn folded [n xs]\n\
+                        (loop [i 0, ^u32 acc (as u32 0)]\n\
+                          (if (< i n) (recur (inc i) (+% (+% acc acc) (xs i))) acc)))\n\
+                      (defcircuit joined [^:static e ^:secret ^[u32 e] a ^:secret ^[u32 e] b]\n\
+                        (publish (folded (* 2 e) (vec (concat b a)))))\n\
+                      (defcircuit thrice [^:static e ^:secret ^[u32 e] a]\n\
+                        (publish [(a 0) (folded 2 a) (folded e a)]))\n\
+                      (defcircuit permuted [^:secret ^[u32 4] a]\n\
+                        (publish (folded 4 (mapv a [2 0 3 1]))))\n\
+                      (defcircuit gapped [^:secret ^[u32 4] a]\n\
+                        (publish (folded 3 (mapv a [0 2 3]))))\n\
+                      (defcircuit opened [^:public ^[u32 2] a ^:secret ^[u32 2] b]\n\
+                        (publish (folded 4 (vec (concat b a)))))\n\
+                      (defcircuit skipped [^:secret ^[u32 4] a]\n\
+                        (let [xs (mapv a [0 1 2 3 0])]\n\
+                          (loop [i 0, ^u32 acc (as u32 0)]\n\
+                            (if (< i 5)\n\
+                              (recur (inc i) (if (< i 4) (+% (+% acc acc) (xs i)) acc))\n\
+                              (publish acc)))))\n";
+
 const MANIFEST: &str =
     "[package]\nname = \"fib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
 
@@ -908,6 +929,62 @@ fn build_keeps_no_caller_column_for_passed_stream() {
         "{certificate}"
     );
     assert!(!caller.contains("[:cells "), "{certificate}");
+}
+
+#[test]
+fn build_keeps_no_column_for_input_one_stream_reads() {
+    let joined = |e: u32| -> Vec<u32> { (e..2 * e).chain(0..e).collect() };
+    let thrice = |e: u32| -> Vec<u32> { [0, 0].into_iter().chain(2..e).collect() };
+
+    let cases = [
+        ("joined_4", "joined", "[\"4\"]", joined(4), vec![]),
+        ("joined_64", "joined", "[\"64\"]", joined(64), vec![]),
+        ("thrice_4", "thrice", "[\"4\"]", thrice(4), vec![0, 1]),
+        ("thrice_64", "thrice", "[\"64\"]", thrice(64), vec![0, 1]),
+        ("permuted", "permuted", "[]", vec![1, 3, 0, 2], vec![]),
+        ("gapped", "gapped", "[]", vec![0, 0, 1, 2], vec![]),
+        ("opened", "opened", "[]", vec![2, 3, 0, 1], vec![]),
+        ("skipped", "skipped", "[]", vec![0, 1, 2, 3], vec![]),
+    ];
+
+    let mut manifest = MANIFEST.to_owned();
+    for (name, circuit, statics, ..) in &cases {
+        manifest.push_str(&format!(
+            "\n[[package.metadata.heka.instance]]\nname = \"{name}\"\n\
+             circuit = \"app.orders/{circuit}\"\nstatics = {statics}\n"
+        ));
+    }
+
+    let dir = locked_project(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", ""),
+        ("hk/app/orders.hk", ORDERS),
+    ]);
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    for (name, _, _, rows, columns) in &cases {
+        let certificate =
+            String::from_utf8(artifact(&dir, &format!("{name}.certificate"))).unwrap();
+        let placed: Vec<String> = rows.iter().map(u32::to_string).collect();
+        let committed: Vec<usize> = certificate
+            .lines()
+            .filter_map(|line| {
+                let (node, _) = line.strip_prefix("[:face ")?.split_once(' ')?;
+
+                node.parse().ok()
+            })
+            .filter(|&node| node < rows.len())
+            .collect();
+
+        assert!(
+            certificate.contains(&format!("[:rows [{} ", placed.join(" "))),
+            "{name}: {certificate}"
+        );
+        assert_eq!(&committed, columns, "{name}: {certificate}");
+    }
 }
 
 #[test]
