@@ -7,7 +7,7 @@
 # Checks an export from tools/export.sh with two kernels besides the build's: Lean's own replaying
 # it into an empty environment, which catches a declaration that entered the build unchecked, and
 # nanoda, an independent implementation admitting only the three axioms, which catches a bug in
-# Lean's kernel. Both run at once and both must accept.
+# Lean's kernel. Both run at once, nanoda on two threads to keep up, and both must accept.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -32,6 +32,7 @@ cat > "$work/nanoda.json" <<EOF
   "use_stdin": false,
   "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
   "unpermitted_axiom_hard_error": true,
+  "num_threads": 2,
   "nat_extension": true,
   "string_extension": true,
   "print_success_message": true
