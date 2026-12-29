@@ -8,8 +8,8 @@
 # hash for this platform beside the hashes of the statement fingerprints and of the hekate model
 # they were built from: hkc runs no other checker, and a clean checkout with that model builds this
 # one. The model is hashed as hekate's git tree holds it, and a model with uncommitted changes is
-# refused. Each build starts with no output of this workspace's packages; Mathlib and the model
-# arrive built at their pinned versions.
+# refused. Each build runs in a copy of the files git tracks here, the two at paths of different
+# depth, with no output of these packages, Lake's cache off, and links to Mathlib and the model.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -59,15 +59,28 @@ case "$(uname -s)-$(uname -m)" in
     ;;
 esac
 
+mkdir -p .lake
+work=$(mktemp -d .lake/reproducible.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+
 built() {
-  rm -rf heka/.lake/build statement/.lake/build
-  lake build heka-check >&2
+  local root=$1 copy=$1/heka/formal
+  mkdir -p "$copy/.lake"
+  git ls-files -z -- lakefile.toml lake-manifest.json lean-toolchain statement heka \
+    | while IFS= read -r -d '' file; do
+        if [[ -e $file ]]; then printf '%s\0' "$file"; fi
+      done | tar --null -T - -cf - | tar -xf - -C "$copy"
+  ln -s "$PWD/.lake/packages" "$copy/.lake/packages"
+  ln -s "$repo" "$root/hekate"
+  (cd "$copy" && LAKE_ARTIFACT_CACHE=false lake build heka-check >&2)
 }
 
-built
-first=$(shasum -a 256 heka/.lake/build/bin/heka-check | cut -d' ' -f1)
-built
-second=$(shasum -a 256 heka/.lake/build/bin/heka-check | cut -d' ' -f1)
+binary=heka/formal/heka/.lake/build/bin/heka-check
+
+built "$work/first"
+built "$work/second/deeper"
+first=$(shasum -a 256 "$work/first/$binary" | cut -d' ' -f1)
+second=$(shasum -a 256 "$work/second/deeper/$binary" | cut -d' ' -f1)
 
 if [[ "$first" != "$second" ]]; then
   echo "error: two clean builds of heka-check differ: $first and $second" >&2
