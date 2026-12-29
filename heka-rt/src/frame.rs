@@ -2,16 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::mem;
+use std::{iter, mem};
 
-use hekate_core::trace::TraceColumn;
+use hekate_core::trace::{ColumnType, TraceColumn};
 use hekate_math::{Bit, Flat};
 use zeroize::Zeroizing;
 
 use super::field::{self, Limbs, Raw, Tower};
 use super::fill::Error;
 use super::kernel::{Cell, Kernel};
-use super::plan::{Arg, Columns, Gate, Node, Op, Pin, Place, Plan, Values};
+use super::plan::{Arg, Columns, Gate, Node, Op, Pin, Place, Seat, Table, Values};
 use super::shape::{Settled, range};
 
 /// Cell of one column type, as the trace holds it.
@@ -54,6 +54,7 @@ const HELD: u16 = 0;
 /// Source that holds the value's tower coordinates.
 const TOWERED: u16 = 1;
 
+/// Runs the body on the cells of a trace column, whatever their type.
 macro_rules! each_width {
     ($column:expr, $cells:ident => $body:expr) => {
         match $column {
@@ -193,28 +194,25 @@ impl Scratch {
 /// alone decides, read once for every node of its table.
 pub(crate) struct Control {
     pub(crate) row: Option<u32>,
-    pins: u32,
     gates: Vec<bool>,
-    loops: u32,
     positions: Vec<Option<(u32, u32)>>,
 }
 
 impl Control {
-    pub(crate) fn new(frame: &Frame) -> Self {
+    pub(crate) fn new(table: &Table, seat: &Seat) -> Self {
         Self {
             row: None,
-            pins: frame.pins.0,
-            gates: vec![false; frame.pins.1 as usize],
-            loops: frame.loops.0,
-            positions: vec![None; frame.loops.1 as usize],
+            gates: vec![false; seat.pins.len()],
+            positions: vec![None; table.loops.len()],
         }
     }
 
-    /// Reads from `plan` the gates of `row` and, where the row lies
-    /// on row `offset` of a block, its position in each loop.
+    /// Reads off `seat` the gates of `row` and, where the row lies on
+    /// row `offset` of a block, off `table` its position in each loop.
     pub(crate) fn read(
         &mut self,
-        plan: &Plan<'_>,
+        table: &Table,
+        seat: &Seat,
         frame: &Frame,
         row: Option<u32>,
         offset: Option<u32>,
@@ -222,11 +220,11 @@ impl Control {
         self.row = row;
 
         for &pin in &frame.gates {
-            self.gates[(pin - self.pins) as usize] = row.is_some_and(|row| plan.pin(pin, row) != 0);
+            self.gates[pin as usize] = row.is_some_and(|row| seat.pin(pin, row) != 0);
         }
 
-        for (position, looped) in self.positions.iter_mut().zip(self.loops..) {
-            *position = offset.and_then(|offset| plan.position(looped, offset));
+        for (position, looped) in self.positions.iter_mut().zip(0..) {
+            *position = offset.and_then(|offset| table.position(looped, offset));
         }
     }
 
@@ -235,14 +233,14 @@ impl Control {
         match gate {
             Gate::Always => self.row.is_some(),
             Gate::Never => false,
-            Gate::Pin(pin) => self.gates[(pin - self.pins) as usize],
+            Gate::Pin(pin) => self.gates[pin as usize],
         }
     }
 
     /// Gives the iteration of loop `looped` the row
     /// lies in and which row of that iteration it is.
     pub(crate) fn position(&self, looped: u32) -> Option<(u32, u32)> {
-        self.positions[(looped - self.loops) as usize]
+        self.positions[looped as usize]
     }
 }
 
@@ -250,6 +248,15 @@ impl Control {
 /// row, which is the cells each value reaches, the columns
 /// fixed values own and the row its padding repeats from.
 pub(crate) struct Frame {
+    /// Last row the walk fills, every row past it holding the same cells.
+    pub(crate) settled: u32,
+
+    /// Physical place of each virtual column.
+    pub(crate) places: Vec<Place>,
+
+    /// Type of each physical column.
+    pub(crate) types: Vec<ColumnType>,
+
     segments: Vec<Segment>,
     writes: Vec<Write>,
     flat: Vec<bool>,
@@ -263,34 +270,33 @@ pub(crate) struct Frame {
     /// Place and pin of each fixed value in a column no node writes, by column.
     fixed: Vec<(Place, u32)>,
 
-    pins: (u32, u32),
-
     /// Pins the table reads as gates.
     gates: Vec<u32>,
-
-    /// First loop its nodes and calls run in, and the count of loops from it on.
-    loops: (u32, u32),
-
-    /// Last row the walk fills, every row past it holding the same cells.
-    pub(crate) settled: u32,
 }
 
 impl Frame {
-    /// Works out the frame of `table` from
-    /// `plan`, which is public, and from no input.
-    pub(crate) fn new(plan: &Plan<'_>, table: usize) -> Self {
-        let data = &plan.tables[table];
-        let nodes = &plan.nodes[range(data.nodes)];
-        let places = &plan.places[range(data.places)];
-        let columns = data.types.1 as usize;
+    /// Works out the frame from `table` and
+    /// `seat`, which are public, and from no input.
+    pub(crate) fn new(table: &Table, seat: &Seat) -> Self {
+        let places: Vec<Place> = table
+            .places
+            .iter()
+            .flat_map(|&(first, count)| (0..count).map(move |at| first.after(at)))
+            .collect();
+
+        let types: Vec<ColumnType> = table
+            .types
+            .iter()
+            .flat_map(|&(ty, count)| iter::repeat_n(ty, count as usize))
+            .collect();
 
         let mut segments = Vec::new();
-        let mut writes = Vec::with_capacity(nodes.len());
+        let mut writes = Vec::with_capacity(table.nodes.len());
 
-        for node in nodes {
+        for node in &table.nodes {
             let first = segments.len() as u32;
             let towered = match node.commits {
-                true => valued(&mut segments, places, node),
+                true => valued(&mut segments, &places, node),
                 false => None,
             };
 
@@ -298,11 +304,11 @@ impl Frame {
 
             let (groups, keeps_zero) = match node.op {
                 Op::Entry(kernel) => {
-                    celled(&mut segments, places, node, kernel);
+                    celled(&mut segments, &places, node, kernel);
 
                     let groups = kernel.cells().count();
 
-                    (groups, keeps_zero(plan, node, kernel, groups))
+                    (groups, keeps_zero(table, node, kernel, groups))
                 }
                 _ => (0, false),
             };
@@ -316,55 +322,46 @@ impl Frame {
             });
         }
 
-        let mut flat = vec![false; columns];
-        for &place in places {
+        let mut flat = vec![false; types.len()];
+        for &place in &places {
             if let Place::Flat(column) = place {
                 flat[column as usize] = true;
             }
         }
 
-        let mut written = vec![false; columns];
+        let mut written = vec![false; types.len()];
         for segment in &segments {
             written[segment.column as usize] = true;
         }
 
-        let (rowed, mut fixed): (Vec<_>, Vec<_>) = range(data.pins)
-            .map(|pin| (places[plan.pins[pin].column as usize], pin as u32))
+        let (rowed, mut fixed): (Vec<_>, Vec<_>) = seat
+            .pins
+            .iter()
+            .zip(0..)
+            .map(|(pin, at)| (places[pin.column as usize], at))
             .partition(|&(place, _)| written[column_of(place) as usize]);
 
         fixed.sort_by_key(|&(place, _)| column_of(place));
 
-        let walked = (0..columns as u32)
+        let walked = (0..types.len() as u32)
             .filter(|&column| written[column as usize])
             .collect();
 
-        let owners = nodes.iter().filter_map(|node| node.scope);
-        let owners = owners.chain(
-            plan.calls[range(data.calls)]
-                .iter()
-                .filter_map(|call| call.owner),
-        );
-
-        let loops = match (owners.clone().min(), owners.max()) {
-            (Some(first), Some(last)) => (first, last - first + 1),
-            _ => (0, 0),
-        };
-
-        let gates = gates_of(plan, nodes);
+        let gates = gates_of(table);
         let lodged = rowed.iter().map(|&(_, pin)| pin);
-        let settled = settled(plan, table, gates.iter().copied().chain(lodged));
+        let settled = settled(table, seat, gates.iter().copied().chain(lodged));
 
         Self {
+            settled,
+            places,
+            types,
             segments,
             writes,
             flat,
             walked,
             rowed,
             fixed,
-            pins: data.pins,
             gates,
-            loops,
-            settled,
         }
     }
 
@@ -372,13 +369,13 @@ impl Frame {
         self.writes[node].groups as usize
     }
 
-    /// Tells whether the entry of local node `node` gives
-    /// zeros alone where every node it reads is held at zero.
+    /// Tells whether the entry of node `node` gives zeros
+    /// alone where every node it reads is held at zero.
     pub(crate) fn keeps_zero(&self, node: usize) -> bool {
         self.writes[node].keeps_zero
     }
 
-    /// ORs the value of local node `node` into the cells of `row` it commits to.
+    /// ORs the value of node `node` into the cells of `row` it commits to.
     pub(crate) fn write(&self, node: usize, row: &mut Scratch, value: Limbs) {
         let write = self.writes[node];
         let coordinates = match write.towered {
@@ -389,16 +386,16 @@ impl Frame {
         self.put(write.value, row, &[value, coordinates]);
     }
 
-    /// ORs the cells the entry of local node `node` filled into `row`.
+    /// ORs the cells the entry of node `node` filled into `row`.
     pub(crate) fn cells(&self, node: usize, row: &mut Scratch, cells: &[Limbs]) {
         self.put(self.writes[node].cells, row, cells);
     }
 
     /// ORs into `row` the fixed values of row
     /// `at` that share a cell with a node's value.
-    pub(crate) fn pins(&self, plan: &Plan<'_>, row: &mut Scratch, at: u32) {
+    pub(crate) fn pins(&self, seat: &Seat, row: &mut Scratch, at: u32) {
         for &(place, pin) in &self.rowed {
-            row.put(column_of(place), cell_bits(place, plan.pin(pin, at)));
+            row.put(column_of(place), cell_bits(place, seat.pin(pin, at)));
         }
     }
 
@@ -429,9 +426,9 @@ impl Frame {
     }
 
     /// Fills each column no node writes from the shapes of its pins, run by run.
-    pub(crate) fn fix(&self, plan: &Plan<'_>, columns: &mut [TraceColumn]) {
+    pub(crate) fn fix(&self, seat: &Seat, columns: &mut [TraceColumn]) {
         let height = columns.first().map_or(0, TraceColumn::len);
-        let Values { store, runs, rows } = &plan.pinned;
+        let Values { store, runs, rows } = &seat.pinned;
 
         let mut held = vec![0u128; height];
         for group in self
@@ -439,7 +436,7 @@ impl Frame {
             .chunk_by(|one, other| column_of(one.0) == column_of(other.0))
         {
             for &(place, pin) in group {
-                let Pin { pack, shape, .. } = plan.pins[pin as usize];
+                let Pin { pack, shape, .. } = seat.pins[pin as usize];
 
                 let mut lodge = |start: u32, count: u32, value: Limbs| {
                     for cell in &mut held[range((start, count))] {
@@ -609,10 +606,10 @@ fn dedupe(segments: &mut Vec<Segment>, from: usize) {
 
 /// Tells whether `kernel` gives zeros alone, cells and
 /// result, where each node that `node` reads holds zero.
-fn keeps_zero(plan: &Plan<'_>, node: &Node, kernel: Kernel, groups: usize) -> bool {
-    let operands: Vec<_> = plan.args[range(node.args)]
+fn keeps_zero(table: &Table, node: &Node, kernel: Kernel, groups: usize) -> bool {
+    let operands: Vec<_> = table.args[range(node.args)]
         .iter()
-        .map(|&arg| plan.operand(arg, |_| [0, 0]))
+        .map(|&arg| table.operand(arg, |_| [0, 0]))
         .collect();
 
     let mut cells = vec![[0, 0]; groups];
@@ -621,21 +618,20 @@ fn keeps_zero(plan: &Plan<'_>, node: &Node, kernel: Kernel, groups: usize) -> bo
     result == Some([0, 0]) && cells.iter().all(|&cell| cell == [0, 0])
 }
 
-/// Collects the pins `nodes` read as gates,
+/// Collects the pins the nodes of `table` read as gates,
 /// those of loop paths and tape binds among them.
-fn gates_of(plan: &Plan<'_>, nodes: &[Node]) -> Vec<u32> {
+fn gates_of(table: &Table) -> Vec<u32> {
     let mut gates = Vec::new();
-    for node in nodes {
+    for node in &table.nodes {
         gates.extend([node.define, node.copy, node.check]);
 
         match (node.op, node.scope) {
             (Op::State(_), Some(scope)) => {
-                let paths = &plan.paths[range(plan.loops[scope as usize].paths)];
-
+                let paths = &table.paths[range(table.loops[scope as usize].paths)];
                 gates.extend(paths.iter().map(|path| path.gate));
             }
             (Op::Tape(tape), _) => {
-                gates.extend_from_slice(&plan.binds[range(plan.strided[tape as usize].binds)]);
+                gates.extend_from_slice(&table.binds[range(table.strided[tape as usize].binds)]);
             }
             _ => {}
         }
@@ -658,19 +654,17 @@ fn gates_of(plan: &Plan<'_>, nodes: &[Node]) -> Vec<u32> {
 /// Finds the last row of `table` the walk must fill. Once its `pins` settle,
 /// one map takes each padding row to the next and gives the same row
 /// applied twice, unless a loop path stays on or a node reads a later node.
-fn settled(plan: &Plan<'_>, table: usize, pins: impl Iterator<Item = u32>) -> u32 {
-    let data = &plan.tables[table];
-    let last = data.rows.saturating_sub(1);
-
-    for (own, node) in range(data.nodes).zip(&plan.nodes[range(data.nodes)]) {
-        let later = plan.args[range(node.args)]
+fn settled(table: &Table, seat: &Seat, pins: impl Iterator<Item = u32>) -> u32 {
+    let last = seat.rows.saturating_sub(1);
+    for (own, node) in table.nodes.iter().enumerate() {
+        let later = table.args[range(node.args)]
             .iter()
             .any(|&arg| matches!(arg, Arg::Node(read) if read as usize >= own));
 
         let looping = match (node.op, node.scope) {
-            (Op::State(_), Some(scope)) => plan.paths[range(plan.loops[scope as usize].paths)]
+            (Op::State(_), Some(scope)) => table.paths[range(table.loops[scope as usize].paths)]
                 .iter()
-                .any(|path| stays(plan, path.gate)),
+                .any(|path| stays(seat, path.gate)),
             _ => false,
         };
 
@@ -679,28 +673,28 @@ fn settled(plan: &Plan<'_>, table: usize, pins: impl Iterator<Item = u32>) -> u3
         }
     }
 
-    pins.map(|pin| ends(plan, pin))
+    pins.map(|pin| ends(seat, pin))
         .max()
         .unwrap_or(0)
         .saturating_add(1)
-        .max(data.block * data.blocks)
+        .max(table.block * seat.blocks)
         .min(last)
 }
 
 /// Gives the row from which on `pin` holds one value.
-fn ends(plan: &Plan<'_>, pin: u32) -> u32 {
-    match plan.pins[pin as usize].shape {
+fn ends(seat: &Seat, pin: u32) -> u32 {
+    match seat.pins[pin as usize].shape {
         Settled::Constant(_) => 0,
-        Settled::Shaped(shape) => shape.end(&plan.pinned.runs, &plan.pinned.rows),
+        Settled::Shaped(shape) => shape.end(&seat.pinned.runs, &seat.pinned.rows),
     }
 }
 
 /// Tells whether `gate` holds on every row past the one `ends` gives.
-fn stays(plan: &Plan<'_>, gate: Gate) -> bool {
+fn stays(seat: &Seat, gate: Gate) -> bool {
     match gate {
         Gate::Always => true,
         Gate::Never => false,
-        Gate::Pin(pin) => match plan.pins[pin as usize].shape {
+        Gate::Pin(pin) => match seat.pins[pin as usize].shape {
             Settled::Constant([value, _]) => value != 0,
             Settled::Shaped(_) => false,
         },
@@ -722,15 +716,13 @@ fn column_of(place: Place) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
-    use hekate_core::trace::{ColumnType, TraceBuilder, get_col_views};
+    use hekate_core::trace::{TraceBuilder, get_col_views};
     use hekate_math::Block128;
 
-    use super::super::fill::fill;
+    use super::super::fill::witness;
     use super::super::kernel::{self, Lowering};
-    use super::super::plan::{Cells, Const, Loop, Path, Rows, Table};
-    use super::super::shape::{Pack, Shape, Store};
+    use super::super::plan::{Cells, Const, Loop, Path, Plan, Rows};
+    use super::super::shape::{Pack, Shape};
     use super::*;
 
     const COLUMNS: u32 = 4;
@@ -822,58 +814,29 @@ mod tests {
         }
     }
 
-    fn unpinned() -> Values<'static> {
-        Values {
-            store: Store::default(),
-            runs: Cow::Borrowed(&[]),
-            rows: Cow::Borrowed(&[]),
-        }
-    }
-
     fn planned(
         (rows, used): (u32, u32),
         nodes: Vec<Node>,
-        places: Vec<Place>,
-        types: Vec<ColumnType>,
+        places: &[Place],
+        types: &[ColumnType],
         pins: Vec<Pin>,
-    ) -> Plan<'static> {
+    ) -> (Table, Seat) {
         let table = Table {
-            rows,
             block: used,
-            blocks: 1,
-            nodes: (0, nodes.len() as u32),
-            results: (0, 0),
-            calls: (0, 0),
-            places: (0, places.len() as u32),
-            types: (0, types.len() as u32),
-            pins: (0, pins.len() as u32),
-            pair: false,
-            host: None,
-            native: None,
+            nodes,
+            places: places.iter().map(|&place| (place, 1)).collect(),
+            types: types.iter().map(|&ty| (ty, 1)).collect(),
+            ..Table::default()
         };
 
-        Plan {
-            tables: Cow::Owned(vec![table]),
-            nodes: Cow::Owned(nodes),
-            args: Cow::Borrowed(&[]),
-            consts: Cow::Borrowed(&[]),
-            results: Cow::Borrowed(&[]),
-            loops: Cow::Borrowed(&[]),
-            origins: Cow::Borrowed(&[]),
-            states: Cow::Borrowed(&[]),
-            paths: Cow::Borrowed(&[]),
-            calls: Cow::Borrowed(&[]),
-            places: Cow::Owned(places),
-            types: Cow::Owned(types),
-            pins: Cow::Owned(pins),
-            pinned: unpinned(),
-            series: Cow::Borrowed(&[]),
-            clocks: Cow::Borrowed(&[]),
-            strided: Cow::Borrowed(&[]),
-            binds: Cow::Borrowed(&[]),
-            staged: unpinned(),
-            slots: Cow::Borrowed(&[]),
-        }
+        let seat = Seat {
+            rows,
+            blocks: 1,
+            pins,
+            ..Seat::default()
+        };
+
+        (table, seat)
     }
 
     fn placed(row: &mut [u128], place: Place, value: u128) {
@@ -932,15 +895,57 @@ mod tests {
     }
 
     #[test]
+    fn runs_expand_to_one_place_and_type_per_column() {
+        let table = Table {
+            places: vec![
+                (Place::Whole(0), 2),
+                (Place::Flat(2), 2),
+                (Place::Bit(4, 0), 3),
+                (Place::Bit(4, 7), 1),
+            ],
+            types: vec![
+                (ColumnType::B64, 2),
+                (ColumnType::B128, 2),
+                (ColumnType::B8, 1),
+            ],
+            ..Table::default()
+        };
+
+        let frame = Frame::new(&table, &Seat::default());
+
+        assert_eq!(
+            frame.places,
+            [
+                Place::Whole(0),
+                Place::Whole(1),
+                Place::Flat(2),
+                Place::Flat(3),
+                Place::Bit(4, 0),
+                Place::Bit(4, 1),
+                Place::Bit(4, 2),
+                Place::Bit(4, 7),
+            ]
+        );
+        assert_eq!(
+            frame.types,
+            [
+                ColumnType::B64,
+                ColumnType::B64,
+                ColumnType::B128,
+                ColumnType::B128,
+                ColumnType::B8,
+            ]
+        );
+    }
+
+    #[test]
     fn segments_place_what_single_bits_place() {
         let mut random = Splitmix64(1);
-
         for _ in 0..500 {
             let field = FIELDS[random.below(7) as usize];
             let count = random.below(field.map_or(128, Tower::bits) + 1);
 
             let mut places = random.word();
-
             places.extend(random.runs(count));
 
             let kept = Node {
@@ -952,9 +957,9 @@ mod tests {
                 ..node(Op::Commit, true)
             };
 
-            let types = vec![ColumnType::B128; COLUMNS as usize];
-            let plan = planned((4, 4), vec![kept], places.clone(), types, Vec::new());
-            let frame = Frame::new(&plan, 0);
+            let types = [ColumnType::B128; COLUMNS as usize];
+            let (table, seat) = planned((4, 4), vec![kept], &places, &types, Vec::new());
+            let frame = Frame::new(&table, &seat);
 
             for _ in 0..24 {
                 let value = random.limbs();
@@ -1007,12 +1012,13 @@ mod tests {
                 };
 
                 let nodes = vec![node(Op::Commit, false), entry];
-                let types = vec![ColumnType::B128; COLUMNS as usize];
-                let mut plan = planned((4, 4), nodes, places.clone(), types, Vec::new());
+                let types = [ColumnType::B128; COLUMNS as usize];
 
-                plan.args = Cow::Borrowed(&[Arg::Node(0), Arg::Node(0)]);
+                let (mut table, seat) = planned((4, 4), nodes, &places, &types, Vec::new());
 
-                let frame = Frame::new(&plan, 0);
+                table.args = vec![Arg::Node(0), Arg::Node(0)];
+
+                let frame = Frame::new(&table, &seat);
 
                 for _ in 0..24 {
                     let cells: Vec<_> = kernel.cells().map(|_| random.limbs()).collect();
@@ -1044,11 +1050,11 @@ mod tests {
             ..node(Op::Commit, true)
         };
 
-        let types = vec![ColumnType::B64; 2];
-        let plan = planned((4, 4), vec![kept], places, types, Vec::new());
+        let types = [ColumnType::B64; 2];
+        let (table, seat) = planned((4, 4), vec![kept], &places, &types, Vec::new());
 
         assert_eq!(
-            Frame::new(&plan, 0).segments,
+            Frame::new(&table, &seat).segments,
             [Segment::whole(Place::Whole(1), HELD, 0)]
         );
     }
@@ -1067,8 +1073,9 @@ mod tests {
                     ..node(Op::Commit, true)
                 };
 
-                let plan = planned((4, 4), vec![kept], vec![place], vec![ty], Vec::new());
-                let frame = Frame::new(&plan, 0);
+                let (table, seat) = planned((4, 4), vec![kept], &[place], &[ty], Vec::new());
+                let frame = Frame::new(&table, &seat);
+
                 let mut trace = TraceBuilder::new_secret(&[ty], 2).unwrap().build();
                 let mut row = Scratch::new(1);
 
@@ -1129,7 +1136,7 @@ mod tests {
             }),
         ];
 
-        let places = vec![
+        let places = [
             Place::Bit(1, 5),
             Place::Whole(0),
             Place::Bit(1, 0),
@@ -1155,43 +1162,43 @@ mod tests {
             ..node(Op::Commit, true)
         };
 
-        let types = vec![
+        let types = [
             ColumnType::B64,
             ColumnType::B8,
             ColumnType::B32,
             ColumnType::B8,
         ];
 
-        let mut plan = planned((16, 16), vec![kept], places.clone(), types.clone(), pins);
+        let (table, mut seat) = planned((16, 16), vec![kept], &places, &types, pins);
 
         for value in 1..=9 {
-            plan.pinned.store.push(Pack::Word, [value, 0]);
+            seat.pinned.store.push(Pack::Word, [value, 0]);
         }
 
-        plan.pinned.runs = Cow::Borrowed(&[(0, 4), (6, 7)]);
-        plan.pinned.rows = Cow::Borrowed(&[1, 8, 15]);
+        seat.pinned.runs = vec![(0, 4), (6, 7)];
+        seat.pinned.rows = vec![1, 8, 15];
 
-        let frame = Frame::new(&plan, 0);
+        let frame = Frame::new(&table, &seat);
         let mut trace = TraceBuilder::new_secret(&types, 4).unwrap().build();
         let mut held = Scratch::new(4);
 
         for row in 0..16 {
             frame.write(0, &mut held, [1, 0]);
-            frame.pins(&plan, &mut held, row);
+            frame.pins(&seat, &mut held, row);
             frame
                 .flush(&mut trace.columns, &mut held, row as usize)
                 .unwrap();
         }
 
-        frame.fix(&plan, &mut trace.columns);
+        frame.fix(&seat, &mut trace.columns);
 
         for row in 0..16 {
             assert_eq!(read(&trace.columns, places[5], row as usize), Some(1));
 
             for (pin, &place) in (0..5).zip(&places) {
                 let value = match place {
-                    Place::Bit(..) => plan.pin(pin, row) & 1,
-                    Place::Whole(_) | Place::Flat(_) => plan.pin(pin, row),
+                    Place::Bit(..) => seat.pin(pin, row) & 1,
+                    Place::Whole(_) | Place::Flat(_) => seat.pin(pin, row),
                 };
 
                 assert_eq!(
@@ -1230,24 +1237,26 @@ mod tests {
             ..node(Op::Commit, true)
         };
 
-        let places = vec![Place::Whole(0)];
-        let mut plan = planned((16, 13), vec![gated], places, vec![ColumnType::Bit], pins);
+        let places = [Place::Whole(0)];
+        let (mut table, mut seat) =
+            planned((16, 13), vec![gated], &places, &[ColumnType::Bit], pins);
 
-        plan.pinned.store.push(Pack::Word, [0, 0]);
-        plan.pinned.store.push(Pack::Word, [1, 0]);
+        seat.pinned.store.push(Pack::Word, [0, 0]);
+        seat.pinned.store.push(Pack::Word, [1, 0]);
 
-        plan.origins = Cow::Borrowed(&[1, 8]);
-        plan.loops = Cow::Owned(vec![Loop {
+        table.origins = vec![1, 8];
+        table.loops = vec![Loop {
             trip: 1,
             block: 2,
             origins: (0, 2),
             states: (0, 0),
             paths: (0, 0),
             clock: (0, 0),
-        }]);
+        }];
 
-        let frame = Frame::new(&plan, 0);
-        let mut control = Control::new(&frame);
+        let frame = Frame::new(&table, &seat);
+
+        let mut control = Control::new(&table, &seat);
 
         for gate in [Gate::Always, Gate::Never, Gate::Pin(0), Gate::Pin(1)] {
             assert!(!control.on(gate), "{gate:?} before row 0");
@@ -1270,16 +1279,16 @@ mod tests {
         ];
 
         for (row, position) in (0..).zip(positions) {
-            control.read(&plan, &frame, Some(row), Some(row));
+            control.read(&table, &seat, &frame, Some(row), Some(row));
 
             assert!(control.on(Gate::Always) && !control.on(Gate::Never));
             assert!(control.on(Gate::Pin(1)));
-            assert_eq!(control.on(Gate::Pin(0)), plan.pin(0, row) != 0, "row {row}");
+            assert_eq!(control.on(Gate::Pin(0)), seat.pin(0, row) != 0, "row {row}");
             assert_eq!(control.position(0), position, "row {row}");
         }
 
-        control.read(&plan, &frame, Some(1), Some(1));
-        control.read(&plan, &frame, Some(2), None);
+        control.read(&table, &seat, &frame, Some(1), Some(1));
+        control.read(&table, &seat, &frame, Some(2), None);
 
         assert!(control.on(Gate::Pin(0)));
         assert_eq!(control.position(0), None);
@@ -1314,16 +1323,16 @@ mod tests {
             };
 
             let nodes = vec![word, word, entry];
-            let mut plan = planned((4, 4), nodes, Vec::new(), Vec::new(), Vec::new());
+            let (mut table, seat) = planned((4, 4), nodes, &[], &[], Vec::new());
 
-            plan.args = Cow::Owned(args.to_vec());
-            plan.consts = Cow::Owned(vec![Const {
+            table.args = args.to_vec();
+            table.consts = vec![Const {
                 value: [1, 0],
                 width: 32,
                 field: None,
-            }]);
+            }];
 
-            let frame = Frame::new(&plan, 0);
+            let frame = Frame::new(&table, &seat);
 
             assert_eq!(frame.keeps_zero(2), keeps, "{kernel:?} {args:?}");
             assert_eq!(frame.groups(2), kernel.cells().count());
@@ -1345,26 +1354,26 @@ mod tests {
 
         let settled = |rows, node: Node, args: Vec<Arg>, path: Gate| {
             let pins = vec![until(9), until(12), always];
-            let places = vec![Place::Whole(0)];
-            let types = vec![ColumnType::Bit];
+            let places = [Place::Whole(0)];
+            let types = [ColumnType::Bit];
 
-            let mut plan = planned(rows, vec![node], places, types, pins);
+            let (mut table, seat) = planned(rows, vec![node], &places, &types, pins);
 
-            plan.args = Cow::Owned(args);
-            plan.paths = Cow::Owned(vec![Path {
+            table.args = args;
+            table.paths = vec![Path {
                 next: (0, 0),
                 gate: path,
-            }]);
-            plan.loops = Cow::Owned(vec![Loop {
+            }];
+            table.loops = vec![Loop {
                 trip: 0,
                 block: 1,
                 origins: (0, 0),
                 states: (0, 0),
                 paths: (0, 1),
                 clock: (0, 0),
-            }]);
+            }];
 
-            Frame::new(&plan, 0).settled
+            Frame::new(&table, &seat).settled
         };
 
         let carried = Node {
@@ -1417,11 +1426,11 @@ mod tests {
             ..node(Op::Commit, true)
         };
 
-        let types = vec![ColumnType::B16, ColumnType::B16];
+        let types = [ColumnType::B16, ColumnType::B16];
         let place = Place::Whole(0);
-        let plan = planned((8, 3), vec![kept], vec![place], types.clone(), Vec::new());
+        let (table, seat) = planned((8, 3), vec![kept], &[place], &types, Vec::new());
 
-        let frame = Frame::new(&plan, 0);
+        let frame = Frame::new(&table, &seat);
         let mut trace = TraceBuilder::new_secret(&types, 3).unwrap().build();
         let mut held = Scratch::new(2);
 
@@ -1445,13 +1454,17 @@ mod tests {
     fn fill_refuses_bad_height_and_slot_past_trace() {
         let refusal = |rows, slot| {
             let nodes = vec![node(Op::Zero, true)];
-            let places = vec![Place::Whole(0)];
-            let types = vec![ColumnType::B16];
-            let mut plan = planned((rows, 4), nodes, places, types, Vec::new());
+            let places = [Place::Whole(0)];
+            let types = [ColumnType::B16];
+            let (table, seat) = planned((rows, 4), nodes, &places, &types, Vec::new());
 
-            plan.slots = Cow::Owned(vec![(0, slot)]);
+            let plan = Plan {
+                tables: vec![table],
+                seats: vec![seat],
+                slots: vec![(0, slot)],
+            };
 
-            fill::<Block128>(&plan, Zeroizing::default(), &[]).err()
+            witness::<Block128>(&plan, Zeroizing::default(), &[]).err()
         };
 
         assert_eq!(refusal(8, 7), None);

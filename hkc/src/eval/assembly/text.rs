@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use heka_rt::circuit::{Bus, Key};
 use heka_rt::shape::{Settled, range};
 use hekate_program::permutation::Side;
 
@@ -11,12 +12,15 @@ use crate::eval::layout::Gate;
 use crate::eval::stage::text::shape;
 
 use super::Assembly;
-use super::bus::Key;
+use super::formulas::Formulas;
+use super::names::Names;
 
-/// Assembly shown as Heka data, one record per table followed by one
-/// per root, fixed column, boundary, public slot and bus endpoint it holds.
+/// Assembly as Heka data, one record per table, then one per root, fixed
+/// column, boundary, public slot and bus endpoint. With formulas, records
+/// name the columns and shared nodes, and each root ends on its formula.
 pub struct Text<'a> {
     pub(super) assembly: &'a Assembly,
+    pub(super) formulas: Vec<Formulas<'a>>,
 }
 
 impl fmt::Display for Text<'_> {
@@ -24,8 +28,19 @@ impl fmt::Display for Text<'_> {
         let assembly = self.assembly;
         let values = &assembly.pins.values;
 
-        for sheet in &assembly.sheets {
+        let services: Vec<&str> = assembly
+            .linked()
+            .map(|linked| (linked.service)().bus_id)
+            .collect();
+
+        for (table, sheet) in assembly.sheets.iter().enumerate() {
             let height = sheet.grid.height;
+            let formulas = self.formulas.get(table);
+
+            let named = |column| Named {
+                names: formulas.map(|formulas| &formulas.names),
+                column,
+            };
 
             writeln!(
                 f,
@@ -33,17 +48,40 @@ impl fmt::Display for Text<'_> {
                 sheet.name, height.block, height.blocks, height.height
             )?;
 
+            if let Some(formulas) = formulas {
+                write!(f, "{}", formulas.names)?;
+            }
+
             let degrees = &assembly.degrees[range(sheet.degrees)];
             for group in &assembly.written[range(sheet.written)] {
                 for root in range(group.roots) {
+                    for (number, piece) in formulas.into_iter().flat_map(|held| held.pieces(root)) {
+                        writeln!(f, "[:let ${number} {piece}]")?;
+                    }
+
                     write!(f, "[:root {:?} :{} ", group.label, group.kind.keyword())?;
-                    gate(f, assembly, group.gate)?;
-                    writeln!(f, " {}]", degrees[root])?;
+
+                    match group.gate {
+                        Gate::Always => f.write_str(":always")?,
+                        Gate::Never => f.write_str(":never")?,
+                        Gate::Bit(selector) => {
+                            let gate = assembly.placed.gates[selector as usize];
+                            write!(f, "(bit {})", named(gate))?;
+                        }
+                    }
+
+                    write!(f, " {}", degrees[root])?;
+
+                    if let Some(formulas) = formulas {
+                        write!(f, " {}", formulas.root(root))?;
+                    }
+
+                    f.write_str("]\n")?;
                 }
             }
 
             for pin in &assembly.pins.shapes[range(sheet.pins)] {
-                write!(f, "[:fix {} ", pin.column)?;
+                write!(f, "[:fix {} ", named(pin.column))?;
 
                 match pin.shape {
                     Settled::Constant([low, 0]) => write!(f, "(constant {low})")?,
@@ -66,35 +104,39 @@ impl fmt::Display for Text<'_> {
                 writeln!(
                     f,
                     "[:boundary {} {} {}]",
-                    bound.column, bound.row, bound.value
+                    named(bound.column),
+                    bound.row,
+                    bound.value
                 )?;
             }
 
             let slots = &assembly.pins.slots[range(sheet.slots)];
             for (slot, &(column, row)) in slots.iter().enumerate() {
-                writeln!(f, "[:slot {slot} {column} {row}]")?;
+                writeln!(f, "[:slot {slot} {} {row}]", named(column))?;
             }
 
             for endpoint in &assembly.buses.endpoints[range(sheet.buses)] {
-                let side = match endpoint.side {
+                let port = &endpoint.port;
+
+                let bus = match port.bus {
+                    Bus::Table(name) | Bus::Tape(name) => name,
+                    Bus::Native(native) => services[native as usize],
+                };
+
+                let side = match port.side {
                     Side::Request => "request",
                     Side::Response => "response",
                 };
 
-                write!(
-                    f,
-                    "[:bus {} :{side} {} [",
-                    endpoint.bus.name(),
-                    endpoint.selector
-                )?;
+                write!(f, "[:bus {bus} :{side} {} [", named(port.selector))?;
 
-                for (slot, &key) in assembly.buses.keys(endpoint).iter().enumerate() {
+                for (slot, &key) in port.keys.iter().enumerate() {
                     if slot > 0 {
                         f.write_str(" ")?;
                     }
 
                     match key {
-                        Key::Column(column) => write!(f, "{column}")?,
+                        Key::Column(column) => write!(f, "{}", named(column))?,
                         Key::Constant(value) => write!(f, "(constant {value})")?,
                         Key::Row => f.write_str(":row")?,
                     }
@@ -108,10 +150,17 @@ impl fmt::Display for Text<'_> {
     }
 }
 
-fn gate(f: &mut fmt::Formatter<'_>, assembly: &Assembly, gate: Gate) -> fmt::Result {
-    match gate {
-        Gate::Always => f.write_str(":always"),
-        Gate::Never => f.write_str(":never"),
-        Gate::Bit(selector) => write!(f, "(bit {})", assembly.placed.gates[selector as usize]),
+/// Column by its name where the table has names, by its number elsewhere.
+struct Named<'a> {
+    names: Option<&'a Names<'a>>,
+    column: u32,
+}
+
+impl fmt::Display for Named<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.names {
+            Some(names) => f.write_str(names.column(self.column as usize)),
+            None => write!(f, "{}", self.column),
+        }
     }
 }

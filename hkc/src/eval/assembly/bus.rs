@@ -4,28 +4,24 @@
 
 use std::iter;
 
+use heka_rt::circuit::{self, Bus, Key};
 use heka_rt::field::Tower;
 use heka_rt::shape::range;
-use hekate_core::errors;
-use hekate_program::circuit::Col;
-use hekate_program::permutation::{
-    EMIT_RANK_LABEL, MAX_ROW_INDEX_BYTES, PermutationCheckSpec, Side, Source,
-};
+use hekate_program::permutation::Side;
 
 use crate::eval::fault::{Error, Result};
 use crate::eval::layout::{Layout, Number, Ports, Role};
-use crate::eval::native::LINKED;
 use crate::eval::stage::Constant;
 use crate::eval::term::{Arg, Op, Scalar};
 use crate::source::Span;
 
 use super::fault::AssemblyFault;
-use super::{Placed, Sheet, intern, whole};
+use super::{Placed, Sheet, intern, ordinal, whole};
 
+/// Bus endpoints of all tables, each table's in one run.
 #[derive(Debug, Default)]
 pub(super) struct Buses {
     pub(super) endpoints: Vec<Endpoint>,
-    keys: Vec<Key>,
 }
 
 impl Buses {
@@ -79,11 +75,8 @@ impl Buses {
                 }
                 Ports::Pair(port) => {
                     let span = Some(call.span);
-                    let bus = match staged.tables()[call.table as usize].native {
-                        Some(at) => Bus::Native {
-                            at,
-                            name: (LINKED[at as usize].service)().bus_id,
-                        },
+                    let bus = match ordinal(staged, call.table as usize) {
+                        Some(native) => Bus::Native(native),
                         None => service(name, "pair"),
                     };
 
@@ -133,7 +126,7 @@ impl Buses {
             }
         }
 
-        let bus = Bus::Tape(intern(format!("{}::tape", sheets[0].name)));
+        let bus = Bus::Tape(intern(&format!("{}::tape", sheets[0].name)));
         let bound = selection.binds.iter().zip(&selection.bound);
 
         for (bind, &selector) in bound.filter(|(bind, _)| bind.table as usize == table) {
@@ -160,162 +153,64 @@ impl Buses {
         Ok((first, self.endpoints.len() as u32 - first))
     }
 
-    /// Builds the spec of `endpoint` over the circuit columns
-    /// `cols`, its rank slot last on every bus but the tape
-    /// bus, or the request a native's service builds.
-    ///
-    /// # Errors
-    /// Native request its service refuses, or one keyed by constant or row.
-    pub(super) fn spec(
-        &self,
-        endpoint: &Endpoint,
-        cols: &[Col],
-    ) -> errors::Result<PermutationCheckSpec> {
-        let keys = self.keys(endpoint);
-        let selector = cols[endpoint.selector as usize].index();
-
-        if let Bus::Native { at, .. } = endpoint.bus {
-            let values: Vec<usize> = self
-                .columns(endpoint)?
-                .into_iter()
-                .map(|column| cols[column as usize].index())
-                .collect();
-
-            return (LINKED[at as usize].service)().request(&values, selector);
-        }
-
-        let mut sources = Vec::with_capacity(keys.len() + 1);
-        for (slot, &key) in keys.iter().enumerate() {
-            let source = match key {
-                Key::Column(column) => Source::Column(cols[column as usize].index()),
-                Key::Constant(value) => Source::Const(value),
-                Key::Row => Source::RowIndexLeBytes(MAX_ROW_INDEX_BYTES),
-            };
-
-            sources.push((source, intern(slot_label(slot)).as_bytes()));
-        }
-
-        if endpoint.bus.ranked() {
-            sources.push((Source::EmitRank(endpoint.side), EMIT_RANK_LABEL));
-        }
-
-        Ok(PermutationCheckSpec::new(sources, Some(selector)))
-    }
-
-    pub(super) fn keys(&self, endpoint: &Endpoint) -> &[Key] {
-        &self.keys[range(endpoint.keys)]
-    }
-
-    /// Gives the columns a native request keys, `spec`
-    /// and the emitted request reading the one list.
-    ///
-    /// # Errors
-    /// Key read from no column, which no service request takes.
-    pub(super) fn columns(&self, endpoint: &Endpoint) -> errors::Result<Vec<u32>> {
-        self.keys(endpoint)
+    /// Labels the slots of a bus key by their place, as many as the longest
+    /// key has. hekate charges each distinct label against a bundle's
+    /// label budget, and a slot's position alone fixes its β power.
+    pub(super) fn labels(&self) -> Vec<&'static str> {
+        let slots = self
+            .endpoints
             .iter()
-            .map(|&key| match key {
-                Key::Column(column) => Ok(column),
-                Key::Constant(_) | Key::Row => Err(errors::Error::Protocol {
-                    protocol: endpoint.bus.name(),
-                    message: "native request keyed by constant or row",
-                }),
-            })
-            .collect()
+            .map(|endpoint| endpoint.port.keys.len())
+            .max()
+            .unwrap_or(0);
+
+        (0..slots).map(|slot| intern(&slot.to_string())).collect()
     }
 
     fn push(
         &mut self,
-        bus: Bus,
+        bus: Bus<'static>,
         side: Side,
         span: Option<Span>,
         selector: Option<u32>,
         placed: &Placed,
-        keys: impl Iterator<Item = Result<(Key, Option<Key>)>>,
+        slots: impl Iterator<Item = Result<(Key, Option<Key>)>>,
     ) -> Result<()> {
         let Some(selector) = selector else {
             return Ok(());
         };
 
-        let start = self.keys.len() as u32;
-        for key in keys {
-            let (low, high) = key?;
+        let mut keys = Vec::new();
+        for slot in slots {
+            let (low, high) = slot?;
 
-            self.keys.push(low);
-            self.keys.extend(high);
+            keys.push(low);
+            keys.extend(high);
         }
 
-        self.endpoints.push(Endpoint {
+        let port = circuit::Endpoint {
             bus,
             side,
-            span,
             selector: placed.gates[selector as usize],
-            keys: (start, self.keys.len() as u32 - start),
-        });
+            keys,
+        };
+
+        self.endpoints.push(Endpoint { port, span });
 
         Ok(())
     }
 }
 
-/// One endpoint of table on bus `bus`, emitting one key per
-/// value slot on the rows its selector's virtual column marks.
-#[derive(Clone, Copy, Debug)]
+/// Endpoint of one table as `program()` builds it, with the span
+/// its refusal points at, none for a service the table answers.
+#[derive(Clone, Debug)]
 pub(super) struct Endpoint {
-    pub(super) bus: Bus,
-    pub(super) side: Side,
+    pub(super) port: circuit::Endpoint<'static>,
     pub(super) span: Option<Span>,
-    pub(super) selector: u32,
-
-    keys: (u32, u32),
 }
 
-/// Bus of endpoint, which is service of Heka table, bus of
-/// linked native that answers it, or tape bus of the main table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Bus {
-    Heka(&'static str),
-    Native {
-        at: u16,
-        name: &'static str,
-    },
-
-    /// Bus tying two readers of one tape slot, its keys taking no rank.
-    Tape(&'static str),
-}
-
-impl Bus {
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Heka(name) | Self::Native { name, .. } | Self::Tape(name) => name,
-        }
-    }
-
-    /// Tells whether keys on the bus end on a rank slot.
-    pub(super) fn ranked(self) -> bool {
-        !matches!(self, Self::Tape(_))
-    }
-}
-
-/// Slot of bus key, which is read from virtual column holding the value
-/// whole, is one constant on every emit, or is the row of the emit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Key {
-    Column(u32),
-    Constant(u128),
-
-    /// Row index of the emit, which the verifier computes.
-    Row,
-}
-
-/// Label of value slot `slot` on every bus. hekate charges
-/// each distinct label against a bundle's label budget, and
-/// a slot's position alone fixes its β power.
-pub(super) fn slot_label(slot: usize) -> String {
-    slot.to_string()
-}
-
-fn service(table: &str, name: &str) -> Bus {
-    Bus::Heka(intern(format!("{table}::{name}")))
+fn service(table: &str, name: &str) -> Bus<'static> {
+    Bus::Table(intern(&format!("{table}::{name}")))
 }
 
 fn key(layout: &Layout, placed: &Placed, arg: Arg) -> Result<(Key, Option<Key>)> {

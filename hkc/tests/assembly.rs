@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use heka_rt::codec::Files;
+use heka_rt::plan::Plan;
 use hekate_math::{Block128, Block256};
 use hekate_program::Air;
 use hekate_program::constraint::{ConstraintExpr, ExprId};
@@ -652,17 +654,22 @@ fn tape_plan_size() {
                (publish a))))",
     )]);
 
-    let mut rust = |n: &str| {
+    let mut main = |n: &str| {
         let assembly = session.assemble("flat/c", &[n]).unwrap();
+        let tables: Vec<&[u8]> = assembly.table_files().map(|(_, file)| file).collect();
 
-        assembly.rust(&session.interp).unwrap().to_string()
+        let files = Files {
+            instance: assembly.instance_file(),
+            tables: &tables,
+        };
+
+        Plan::read(&files).unwrap().tables.remove(0)
     };
 
-    let (small, large) = (rust("2"), rust("64"));
+    let (small, large) = (main("2"), main("64"));
 
-    assert_eq!(small.matches("plan::Strided {").count(), 3);
-    assert_eq!(large.matches("plan::Strided {").count(), 3);
-    assert_eq!(small.lines().count(), large.lines().count());
+    assert_eq!((small.strided.len(), large.strided.len()), (3, 3));
+    assert_eq!(small.nodes.len(), large.nodes.len());
 }
 
 #[test]
@@ -759,14 +766,6 @@ fn gf256_constant_whole() {
     });
 
     assert!(whole);
-
-    let rust = assembly.rust(&session.interp).unwrap().to_string();
-    let values = rust
-        .lines()
-        .find(|line| line.starts_with("values: Cow::Borrowed(&["))
-        .unwrap();
-
-    assert!(values.contains("[3, 5], "), "{values}");
 }
 
 #[test]

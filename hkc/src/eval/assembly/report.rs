@@ -56,10 +56,7 @@ impl Report<'_> {
     fn value(&self, f: &mut fmt::Formatter<'_>, node: u32) -> fmt::Result {
         let assembly = self.assembly;
         let data = &assembly.layout.schedule().staged().nodes()[node as usize];
-        let at = assembly
-            .positions
-            .get(&data.span)
-            .map_or("", String::as_str);
+        let at = assembly.position(data.span);
 
         match (data.op, data.seed.name) {
             (Op::Input(_) | Op::State | Op::Hint, Some(name)) => {
@@ -157,10 +154,7 @@ impl Report<'_> {
             }
 
             for form in &forms {
-                let position = assembly
-                    .positions
-                    .get(&form.span)
-                    .map_or("", String::as_str);
+                let position = assembly.position(form.span);
 
                 write!(f, "free {} {position}", sheet.name)?;
 

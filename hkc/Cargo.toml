@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 authors.workspace = true
-description = "Compiles Heka, a Lisp for zero-knowledge proofs, into Hekate circuits written as Rust."
+description = "Compiles Heka, a Lisp for zero-knowledge proofs, into Hekate circuits inside a Rust package."
 publish = false
 
 [features]

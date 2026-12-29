@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use heka_rt::fill;
+use heka_rt::{codec, fill};
 use hekate_core::errors;
 
 use crate::eval::Interpreter;
@@ -59,6 +59,9 @@ pub(crate) enum AssemblyFault {
 
     /// Refusal of the hooks of native `table`.
     NativeHook { table: u32, error: errors::Error },
+
+    /// File of the instance that heka-rt refuses to read.
+    File(codec::Fault),
 }
 
 impl AssemblyFault {
@@ -104,6 +107,7 @@ impl AssemblyFault {
             Self::NativeHook { table, error } => {
                 format!("internal: hooks of native table {table} refuse: {error}")
             }
+            Self::File(fault) => format!("internal: {fault}"),
         }
     }
 }
@@ -142,6 +146,7 @@ impl From<fill::Error> for Fault {
             fill::Error::Hook { table, error } => {
                 Self::Assembly(AssemblyFault::NativeHook { table, error })
             }
+            fill::Error::File(fault) => Self::Assembly(AssemblyFault::File(fault)),
         }
     }
 }

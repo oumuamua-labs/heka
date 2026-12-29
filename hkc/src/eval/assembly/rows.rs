@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use heka_rt::field::Limbs;
+use heka_rt::plan::Values;
 use heka_rt::shape::{Settled, range};
 
 use crate::eval::check::EffectKind;
@@ -15,8 +16,6 @@ use crate::eval::schedule::{Height, Schedule};
 use crate::eval::stage::shape::Encoder;
 use crate::eval::stage::{Rows, Staged, Table};
 use crate::eval::term::Scalar;
-
-use super::Values;
 
 /// Blocks of one table and the row each iteration of each
 /// of its loops starts on in a block, in the order staging
@@ -269,6 +268,7 @@ impl Grid {
     }
 }
 
+/// Step of one scope in the order it runs, a `publish` effect or a loop.
 #[derive(Clone, Copy, Debug)]
 enum Item {
     Effect(u32),

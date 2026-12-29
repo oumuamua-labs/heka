@@ -4,6 +4,9 @@
 
 mod bus;
 mod certificate;
+mod files;
+mod formulas;
+mod names;
 mod plan;
 mod report;
 mod roots;
@@ -21,32 +24,28 @@ pub use rust::{Misfit, Rust};
 pub use text::Text;
 
 use std::collections::{HashMap, HashSet};
+use std::slice;
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::{iter, slice};
 
-use heka_rt::ast;
+use heka_rt::circuit::{self, Ports};
 use heka_rt::field::{self, Limbs, Tower};
-use heka_rt::plan::{Cells, Columns, Place};
-use heka_rt::shape::{Settled, Shape, Store, range};
+use heka_rt::plan::{Cells, Columns, Place, Values};
+use heka_rt::shape::{Settled, range};
 use hekate_core::errors;
 use hekate_core::trace::{ColumnType, TraceCompatibleField};
 use hekate_math::{Block256, HardwareField, PackableField, TowerField};
-use hekate_program::chiplet::ChipletDef;
-use hekate_program::circuit::{Circuit, CircuitProgram, Col, Packed, PhysRange};
+use hekate_program::circuit::{Circuit, CircuitProgram};
 use hekate_program::constraint::builder::ConstraintSystem;
 use hekate_program::constraint::{ConstraintAst, ConstraintExpr, ExprId};
-use hekate_program::permutation::{Source, validate_fixed_selectors};
-use hekate_program::{
-    Air, CadenceSegment, FixedColumn, FixedShape, ProgramInstance, ProgramWitness,
-    validate_fixed_columns,
-};
+use hekate_program::permutation::validate_fixed_selectors;
+use hekate_program::{Air, FixedColumn, ProgramInstance, ProgramWitness, validate_fixed_columns};
 
 use super::Interpreter;
 use super::check::{EffectKind, Signature};
 use super::fault::{Error, Fault, Result, diagnostic};
 use super::layout::fault::LayoutFault;
 use super::layout::{BUDGET, Expansion, Gate, Holder, Layout, Lives, Start, Storage};
-use super::native;
+use super::native::{self, LINKED, Linked};
 use super::prim::Build;
 use super::stage::{Constant, Staged};
 use super::term::{Arg, Op, Scalar, Seed, SeedKind, TermId};
@@ -54,13 +53,16 @@ use super::value::{Field, Value};
 use crate::diag::Diagnostic;
 use crate::source::{SourceMap, Span};
 
-use bus::Buses;
+use bus::{Buses, Endpoint};
 use fault::AssemblyFault;
+use files::Files;
+use formulas::Formulas;
+use names::Names;
 use rows::Grid;
 
-/// Constraint system and witness plan of every table of one layout.
-/// Columns, fixed shapes, boundaries and public slots are data, and
-/// each build writes the roots again through prim's `Trace` backend.
+/// Constraint system and witness plan of every table of one
+/// layout, with the files that hold both, which `build` and
+/// `witness` read as the emitted `program()` and `witness()` do.
 #[derive(Debug)]
 pub struct Assembly {
     layout: Layout,
@@ -72,13 +74,43 @@ pub struct Assembly {
     positions: HashMap<Span, String>,
     written: Vec<Written>,
     degrees: Vec<u32>,
+    files: Files,
 }
 
 impl Assembly {
     /// Shows every table with its roots, fixed columns,
     /// boundaries, public slots and bus endpoints as Heka data.
     pub fn render(&self) -> Text<'_> {
-        Text { assembly: self }
+        Text {
+            assembly: self,
+            formulas: Vec::new(),
+        }
+    }
+
+    /// Shows every table as `render` does, with its columns by name and
+    /// each root beside the formula that a valid trace holds at zero.
+    ///
+    /// # Errors
+    /// File of the assembly that heka-rt refuses to read back.
+    pub fn formulas<'a>(
+        &'a self,
+        interp: &'a Interpreter,
+    ) -> core::result::Result<Text<'a>, Diagnostic> {
+        let built = self
+            .files
+            .constraints()
+            .map_err(|fault| diagnostic(interp, AssemblyFault::File(fault).into()))?;
+
+        let formulas = built
+            .into_iter()
+            .enumerate()
+            .map(|(table, built)| Formulas::new(Names::new(self, interp, table), built))
+            .collect();
+
+        Ok(Text {
+            assembly: self,
+            formulas,
+        })
     }
 
     /// Shows where each table sits in the program and
@@ -127,51 +159,11 @@ impl Assembly {
             + 'static,
         <F as PackableField>::Packed: Copy + Send + Sync,
     {
-        let refused = |table, error| diagnostic(interp, self.refused(table, None, error));
+        let natives = self.built::<F>();
 
-        let mut main = self
-            .hosting::<F>(0)
-            .map_err(|(table, error)| refused(table, error))?;
-
-        for table in self.attached() {
-            let height = self.sheets[table].grid.height;
-            match self.layout.schedule().staged().tables()[table].native {
-                Some(at) => {
-                    let linked = &native::LINKED[at as usize];
-                    let defs =
-                        native::defs::<F>(at, height.height as usize, height.blocks as usize)
-                            .map_err(|error| refused(table, error))?;
-
-                    if defs.len() != linked.hooks.tables {
-                        let error = errors::Error::Protocol {
-                            protocol: linked.path,
-                            message: "tables other in count than the native declares",
-                        };
-
-                        return Err(refused(table, error));
-                    }
-
-                    for def in defs {
-                        main.attach(def);
-                    }
-                }
-                None => {
-                    let chiplet = self
-                        .hosting::<F>(table)
-                        .and_then(|circuit| {
-                            circuit
-                                .compile()
-                                .and_then(|program| ChipletDef::from_air(&program))
-                                .map_err(|error| (table, error))
-                        })
-                        .map_err(|(table, error)| refused(table, error))?;
-
-                    main.attach(chiplet);
-                }
-            }
-        }
-
-        main.compile().map_err(|error| refused(0, error))
+        self.files
+            .lend(|files| circuit::program(files, &natives, intern))
+            .map_err(|refused| diagnostic(interp, self.refused(refused.table, None, refused.error)))
     }
 
     /// Fills every table's trace from the circuit's non-static `inputs`,
@@ -204,13 +196,7 @@ impl Assembly {
     /// Returns the Rust path of each native the program
     /// calls, one per native table in table order.
     pub fn natives(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.layout
-            .schedule()
-            .staged()
-            .tables()
-            .iter()
-            .filter_map(|table| table.native)
-            .map(|at| native::LINKED[at as usize].path)
+        self.linked().map(|linked| linked.path)
     }
 
     /// Returns the index of each chiplet a native attaches,
@@ -267,8 +253,45 @@ impl Assembly {
         Some(publics)
     }
 
+    /// Gives the file of the instance, which `program()`
+    /// and `witness()` read beside those of its tables.
+    pub fn instance_file(&self) -> &[u8] {
+        &self.files.instance
+    }
+
+    /// Gives the name and the file of each table in table
+    /// order, the file empty where a native fills the table.
+    pub fn table_files(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.sheets
+            .iter()
+            .zip(&self.files.tables)
+            .map(|(sheet, file)| (sheet.name.as_str(), file.as_slice()))
+    }
+
     pub(super) fn params(&self) -> &[(Value, Seed)] {
         &self.signature.params
+    }
+
+    /// Gives the linked native of each native table, in table order.
+    fn linked(&self) -> impl Iterator<Item = &'static Linked> + '_ {
+        self.staged()
+            .tables()
+            .iter()
+            .filter_map(|table| table.native)
+            .map(|at| &LINKED[at as usize])
+    }
+
+    fn built<F>(&self) -> Vec<circuit::Native<F>>
+    where
+        F: TowerField + HardwareField + TraceCompatibleField + PackableField + 'static,
+        <F as PackableField>::Packed: Copy + Send + Sync,
+    {
+        self.staged()
+            .tables()
+            .iter()
+            .filter_map(|table| table.native)
+            .map(native::built)
+            .collect()
     }
 
     /// Gives the tables `build` attaches as chiplets, in its order.
@@ -288,7 +311,7 @@ impl Assembly {
         self.attached().map(move |table| {
             let count = staged.tables()[table]
                 .native
-                .map_or(1, |at| native::LINKED[at as usize].hooks.tables);
+                .map_or(1, |at| LINKED[at as usize].hooks.tables);
 
             (table, count)
         })
@@ -301,32 +324,6 @@ impl Assembly {
             schedule.host(mounted) == Some(table as u32)
                 && self.sheets[mounted].grid.height.height > 0
         })
-    }
-
-    /// Builds the circuit of `table` with each table it hosts
-    /// mounted in table order, each refusal beside its own table.
-    fn hosting<F>(&self, table: usize) -> core::result::Result<Circuit<F>, (usize, errors::Error)>
-    where
-        F: TowerField
-            + HardwareField
-            + TraceCompatibleField
-            + PackableField
-            + From<Block256>
-            + 'static,
-        <F as PackableField>::Packed: Copy + Send + Sync,
-    {
-        let mut circuit = self.circuit::<F>(table).map_err(|error| (table, error))?;
-        for mounted in self.mounted(table) {
-            let chiplet = self
-                .hosting::<F>(mounted)?
-                .compile()
-                .and_then(|program| ChipletDef::from_air(&program))
-                .map_err(|error| (mounted, error))?;
-
-            circuit.mount(chiplet);
-        }
-
-        Ok(circuit)
     }
 
     fn sheet(&mut self, interp: &Interpreter, table: usize) -> Result<()> {
@@ -402,13 +399,14 @@ impl Assembly {
         Ok(())
     }
 
-    fn check(&mut self, table: usize) -> Result<()> {
+    fn check(&mut self, table: usize) -> Result<ConstraintAst<Block256>> {
         let cs = ConstraintSystem::<Block256>::new();
 
         let mut written = Vec::new();
         roots::write(self, table, &mut Build::new(&cs), &mut written)?;
 
-        let degrees = degrees(&cs.build());
+        let built = cs.build();
+        let degrees = degrees(&built);
 
         for group in &written {
             let past = range(group.roots)
@@ -432,100 +430,7 @@ impl Assembly {
         self.written.extend(written);
         self.degrees.extend(degrees);
 
-        Ok(())
-    }
-
-    fn columns<F: TowerField + HardwareField>(
-        &self,
-        table: usize,
-    ) -> errors::Result<(Circuit<F>, Vec<Col>)> {
-        let sheet = &self.sheets[table];
-
-        let mut circuit = Circuit::new(&sheet.name, sheet.grid.height.height as usize)?;
-
-        let mut cols: Vec<Col> = Vec::new();
-        let mut groups: Vec<(u32, Packed)> = Vec::new();
-        let mut physical = 0;
-
-        for (expansion, _) in self.layout.entries(table) {
-            match expansion {
-                Expansion::PassThrough { count, storage } => {
-                    let range = circuit.pass_through(count as usize, column_type(storage));
-
-                    cols.extend(range.iter());
-
-                    physical += count;
-                }
-                Expansion::ExpandBits { count, storage } => {
-                    let packed = circuit.expand_bits(count as usize, column_type(storage));
-                    for at in 0..count as usize {
-                        cols.extend(packed.bits(at).iter());
-                    }
-
-                    groups.push((physical, packed));
-
-                    physical += count;
-                }
-                Expansion::ReusePassThrough { start, count } => {
-                    let source = groups
-                        .iter()
-                        .rev()
-                        .find(|&&(first, _)| first <= start)
-                        .map(|(first, packed)| {
-                            PhysRange::from(packed).slice((start - first) as usize, count as usize)
-                        })
-                        .ok_or(errors::Error::InvariantViolation {
-                            message: "whole view of columns no expanded group commits",
-                        })?;
-
-                    cols.extend(circuit.reuse_pass_through(source).iter());
-                }
-                Expansion::ControlBits { count } => {
-                    let range = circuit.columns(count as usize, ColumnType::Bit);
-
-                    cols.extend(range.iter());
-
-                    physical += count;
-                }
-            }
-        }
-
-        Ok((circuit, cols))
-    }
-
-    fn circuit<F: TowerField + HardwareField + From<Block256>>(
-        &self,
-        table: usize,
-    ) -> errors::Result<Circuit<F>> {
-        let sheet = &self.sheets[table];
-
-        let (mut circuit, cols) = self.columns::<F>(table)?;
-
-        for &pin in &self.pins.shapes[range(sheet.pins)] {
-            circuit.fix(cols[pin.column as usize], self.shape(pin));
-        }
-
-        for bound in &self.pins.bounds[range(sheet.bounds)] {
-            let value = F::from(bound.value);
-            circuit.boundary(cols[bound.column as usize], bound.row as usize, value);
-        }
-
-        for &(column, row) in &self.pins.slots[range(sheet.slots)] {
-            circuit.publish(cols[column as usize], row as usize);
-        }
-
-        for endpoint in &self.buses.endpoints[range(sheet.buses)] {
-            circuit.bus(endpoint.bus.name(), self.buses.spec(endpoint, &cols)?);
-        }
-
-        let constraints =
-            plan::constraints(self, table).map_err(|_| errors::Error::InvariantViolation {
-                message: "roots that assembly wrote fail on build",
-            })?;
-
-        ast::replay(circuit.cs(), &constraints)?;
-
-        Ok(circuit)
+        Ok(built)
     }
 
     /// Runs hekate's validators on each fixed column, boundary, public
@@ -536,23 +441,28 @@ impl Assembly {
 
         let refused = |span, error| self.refused(table, span, error);
 
-        let (circuit, cols) = self
-            .columns::<Block256>(table)
+        let rows = sheet.grid.height.height as usize;
+        let entries = files::entries(&self.layout, table);
+
+        let (program, cols) = Circuit::<Block256>::new(&sheet.name, rows)
+            .and_then(|mut main| {
+                let cols = circuit::columns(&mut main, &entries)?;
+
+                Ok((main.compile()?, cols))
+            })
             .map_err(|error| refused(None, error))?;
 
-        let program = circuit.compile().map_err(|error| refused(None, error))?;
         let layout = program.virtual_column_layout();
 
         let width = cols.len();
-        let rows = sheet.grid.height.height as usize;
         let vars = Some(rows.trailing_zeros() as usize);
 
         let pins = &self.pins.shapes[range(sheet.pins)];
         let fixed: Vec<FixedColumn<Block256>> = pins
             .iter()
-            .map(|&pin| FixedColumn {
+            .map(|pin| FixedColumn {
                 col_idx: cols[pin.column as usize].index(),
-                shape: self.shape(pin),
+                shape: circuit::shape(&pin.plain(), &self.pins.values),
             })
             .collect();
 
@@ -589,28 +499,19 @@ impl Assembly {
             }
         }
 
-        let unread = errors::Error::Protocol {
-            protocol: "circuit",
-            message: "bus source column out of range",
-        };
+        let natives = self.built();
+        let labels = self.buses.labels();
 
-        for endpoint in &self.buses.endpoints[range(sheet.buses)] {
-            let spec = self
-                .buses
-                .spec(endpoint, &cols)
-                .map_err(|error| refused(endpoint.span, error))?;
+        for Endpoint { port, span } in &self.buses.endpoints[range(sheet.buses)] {
+            let (bus, spec) = port
+                .spec::<Block256>(&cols, &natives, &labels)
+                .map_err(|error| refused(*span, error))?;
 
-            spec.validate_clock_stitching(endpoint.bus.name())
-                .map_err(|error| refused(endpoint.span, error))?;
+            spec.validate_clock_stitching(bus)
+                .map_err(|error| refused(*span, error))?;
 
-            for (source, _) in &spec.sources {
-                if matches!(*source, Source::Column(column) if column >= width) {
-                    return Err(refused(endpoint.span, unread));
-                }
-            }
-
-            validate_fixed_selectors(&[(String::from(endpoint.bus.name()), spec)], &fixed)
-                .map_err(|error| refused(endpoint.span, error))?;
+            validate_fixed_selectors(&[(String::from(bus), spec)], &fixed)
+                .map_err(|error| refused(*span, error))?;
         }
 
         Ok(())
@@ -624,60 +525,20 @@ impl Assembly {
         }
     }
 
-    fn shape<F: TowerField + From<Block256>>(&self, pin: Pin) -> FixedShape<F> {
-        let Values { store, runs, rows } = &self.pins.values;
-
-        let get = |at: u32| F::from(Block256(store.get(pin.ty.pack(), at)));
-        let many = |(start, count): (u32, u32)| (start..start + count).map(get).collect();
-
-        match pin.shape {
-            Settled::Constant([0, 0]) => FixedShape::Sparse(Vec::new()),
-            Settled::Constant(value) => FixedShape::Periodic {
-                period: 1,
-                values: vec![F::from(Block256(value))],
-            },
-            Settled::Shaped(Shape::Cadence {
-                stride,
-                count,
-                origin,
-                values,
-            }) => FixedShape::Cadence {
-                stride: stride as usize,
-                count: count as usize,
-                origin: origin as usize,
-                values: many(values),
-            },
-            Settled::Shaped(Shape::Segments { runs: at, values }) => FixedShape::Segments(
-                runs[range(at)]
-                    .iter()
-                    .zip(values.0..)
-                    .map(|(&(origin, count), value)| CadenceSegment {
-                        stride: 1,
-                        count: count as usize,
-                        origin: origin as usize,
-                        values: vec![get(value)],
-                    })
-                    .collect(),
-            ),
-            Settled::Shaped(Shape::Sparse { rows: at, values }) => FixedShape::Sparse(
-                rows[range(at)]
-                    .iter()
-                    .zip(values.0..)
-                    .map(|(&row, value)| (row as usize, get(value)))
-                    .collect(),
-            ),
-            Settled::Shaped(Shape::Dense(values)) => FixedShape::Dense(many(values)),
-        }
+    fn position(&self, span: Span) -> &str {
+        self.positions.get(&span).map_or("", String::as_str)
     }
 
     fn label(&self, kind: Kind, span: Option<Span>, table: usize) -> &'static str {
         let position = span.and_then(|span| self.positions.get(&span));
         let place = position.map_or(self.sheets[table].name.as_str(), String::as_str);
 
-        intern(format!("{} {place}", kind.word()))
+        intern(&format!("{} {place}", kind.word()))
     }
 }
 
+/// Name and rows of one table. Each pair is the first index and count
+/// of the table's entries in a list the assembly keeps for all tables.
 #[derive(Debug)]
 struct Sheet {
     name: String,
@@ -696,6 +557,8 @@ struct Sheet {
     degrees: (u32, u32),
 }
 
+/// Virtual columns that the nodes, fixed columns, loops, selectors and
+/// links of all tables take, and the trace columns that hold them.
 #[derive(Debug)]
 struct Placed {
     values: Vec<Columns>,
@@ -709,11 +572,25 @@ struct Placed {
     packs: Vec<(u32, u32)>,
     tails: Vec<(u32, u32)>,
     zeros: Vec<(u32, u32)>,
-    places: Vec<Place>,
-    types: Vec<ColumnType>,
+    places: Vec<(Place, u32)>,
+    types: Vec<(ColumnType, u32)>,
 }
 
 impl Placed {
+    fn column(&mut self, first: usize, place: Place, count: u32) {
+        match self.places[first..].last_mut() {
+            Some((start, held)) if start.after(*held) == place => *held += count,
+            _ => self.places.push((place, count)),
+        }
+    }
+
+    fn commit(&mut self, first: usize, ty: ColumnType, count: u32) {
+        match self.types[first..].last_mut() {
+            Some((held, run)) if *held == ty => *run += count,
+            _ => self.types.push((ty, count)),
+        }
+    }
+
     fn whole(&mut self, holder: Holder, column: u32) {
         match holder {
             Holder::Value { node, .. } => self.values[node as usize].word = Some(column),
@@ -770,6 +647,8 @@ impl Placed {
     }
 }
 
+/// Fixed columns, boundaries and public slots of all tables, with
+/// the values of the fixed columns and the source of each public slot.
 #[derive(Debug, Default)]
 struct Pins {
     values: Values,
@@ -778,13 +657,6 @@ struct Pins {
     slots: Vec<(u32, u32)>,
     sites: Vec<Span>,
     publishes: Vec<u32>,
-}
-
-#[derive(Debug, Default)]
-struct Values {
-    store: Store<'static>,
-    runs: Vec<(u32, u32)>,
-    rows: Vec<u32>,
 }
 
 /// Shape virtual column `column` is fixed to, its values
@@ -797,6 +669,16 @@ struct Pin {
     span: Option<Span>,
 }
 
+impl Pin {
+    fn plain(&self) -> heka_rt::plan::Pin {
+        heka_rt::plan::Pin {
+            column: self.column,
+            pack: self.ty.pack(),
+            shape: self.shape,
+        }
+    }
+}
+
 /// Constant virtual column `column` takes on row `row`, as tower coordinates.
 #[derive(Clone, Copy, Debug)]
 struct Bound {
@@ -806,6 +688,7 @@ struct Bound {
     span: Span,
 }
 
+/// Rule that one group of roots enforces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     /// Constraints and checks of the entry of this op.
@@ -871,6 +754,7 @@ impl Kind {
     }
 }
 
+/// Group of roots written for one demand, under one gate and one label.
 #[derive(Clone, Copy, Debug)]
 struct Written {
     kind: Kind,
@@ -955,6 +839,7 @@ pub(crate) fn assemble(
         positions,
         written: Vec::new(),
         degrees: Vec::new(),
+        files: Files::default(),
     };
 
     for table in 0..tables {
@@ -973,15 +858,25 @@ pub(crate) fn assemble(
         sheets[table].buses = buses.record(layout, sheets, placed, table)?;
     }
 
+    let mut ports = Vec::with_capacity(tables);
     for table in 0..tables {
-        assembly.check(table)?;
+        let built = assembly.check(table)?;
+        let (file, wired) = match assembly.staged().tables()[table].native {
+            Some(_) => (Vec::new(), Ports::default()),
+            None => {
+                if assembly.sheets[table].grid.height.height > 0 {
+                    assembly.validate(table)?;
+                }
 
-        let native = assembly.layout.schedule().staged().tables()[table].native;
+                files::table(&assembly, table, &built)?
+            }
+        };
 
-        if assembly.sheets[table].grid.height.height > 0 && native.is_none() {
-            assembly.validate(table)?;
-        }
+        assembly.files.tables.push(file);
+        ports.push(wired);
     }
+
+    assembly.files.instance = files::instance(&assembly, ports);
 
     Ok(assembly)
 }
@@ -992,28 +887,26 @@ fn replay(layout: &Layout, table: usize, placed: &mut Placed) -> Result<()> {
     let mut starts: Vec<(u32, Holder)> = Vec::new();
     let (mut virtuals, mut physical) = (0, 0);
 
+    let (places, types) = (placed.places.len(), placed.types.len());
+
     for (expansion, holders) in layout.entries(table) {
         match expansion {
             Expansion::PassThrough { count, storage } => {
                 let mut offset = 0;
                 for &holder in holders {
                     let columns = holder.columns(staged);
+                    let place = match flat(staged, holder) {
+                        true => Place::Flat(physical + offset),
+                        false => Place::Whole(physical + offset),
+                    };
 
                     placed.whole(holder, virtuals + offset);
-                    placed.places.extend((0..columns).map(|k| {
-                        let column = physical + offset + k;
-                        match flat(staged, holder) {
-                            true => Place::Flat(column),
-                            false => Place::Whole(column),
-                        }
-                    }));
+                    placed.column(places, place, columns);
 
                     offset += columns;
                 }
 
-                placed
-                    .types
-                    .extend(iter::repeat_n(column_type(storage), count as usize));
+                placed.commit(types, column_type(storage), count);
 
                 virtuals += count;
                 physical += count;
@@ -1035,14 +928,10 @@ fn replay(layout: &Layout, table: usize, placed: &mut Placed) -> Result<()> {
                 }
 
                 for column in physical..physical + count {
-                    let bits = (0..width).map(|bit| Place::Bit(column, bit as u8));
-
-                    placed.places.extend(bits);
+                    placed.column(places, Place::Bit(column, 0), width);
                 }
 
-                placed
-                    .types
-                    .extend(iter::repeat_n(column_type(storage), count as usize));
+                placed.commit(types, column_type(storage), count);
 
                 virtuals += count * width;
                 physical += count;
@@ -1057,9 +946,7 @@ fn replay(layout: &Layout, table: usize, placed: &mut Placed) -> Result<()> {
                     placed.view(holder, virtuals + offset);
                 }
 
-                placed
-                    .places
-                    .extend((start..start + count).map(Place::Whole));
+                placed.column(places, Place::Whole(start), count);
 
                 virtuals += count;
             }
@@ -1068,12 +955,8 @@ fn replay(layout: &Layout, table: usize, placed: &mut Placed) -> Result<()> {
                     placed.control(holder, virtuals + offset as u32);
                 }
 
-                placed
-                    .places
-                    .extend((physical..physical + count).map(Place::Whole));
-                placed
-                    .types
-                    .extend(iter::repeat_n(ColumnType::Bit, count as usize));
+                placed.column(places, Place::Whole(physical), count);
+                placed.commit(types, ColumnType::Bit, count);
 
                 virtuals += count;
                 physical += count;
@@ -1444,7 +1327,7 @@ fn degrees<F: TowerField>(ast: &ConstraintAst<F>) -> Vec<u32> {
 
 /// Interns `text` for the life of the process,
 /// leaking each distinct text once.
-fn intern(text: String) -> &'static str {
+fn intern(text: &str) -> &'static str {
     static LABELS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
 
     let mut labels = LABELS
@@ -1452,15 +1335,25 @@ fn intern(text: String) -> &'static str {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
 
-    if let Some(&label) = labels.get(text.as_str()) {
+    if let Some(&label) = labels.get(text) {
         return label;
     }
 
-    let label: &'static str = Box::leak(text.into_boxed_str());
+    let label: &'static str = Box::leak(Box::from(text));
 
     labels.insert(label);
 
     label
+}
+
+/// Gives the place of native table `table` among the native
+/// ones, by which seats and buses name it, none for a Heka table.
+fn ordinal(staged: &Staged, table: usize) -> Option<u16> {
+    let (before, rest) = staged.tables().split_at(table);
+
+    rest[0]
+        .native
+        .map(|_| before.iter().filter(|table| table.native.is_some()).count() as u16)
 }
 
 /// Converts fixed value `raw` of type `ty`, which the staged
@@ -1551,7 +1444,9 @@ fn since(start: usize, end: usize) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::bus::Key;
+    use heka_rt::circuit::Key;
+    use heka_rt::shape::Shape;
+
     use super::*;
     use crate::eval::Limits;
 
@@ -1618,12 +1513,12 @@ mod tests {
         let mut assembly = assembled();
 
         let at = assembly.sheets[0].buses.0 as usize;
-        let span = assembly.buses.endpoints[at].span;
-        let Key::Column(column) = assembly.buses.keys(&assembly.buses.endpoints[at])[0] else {
+        let Endpoint { port, span } = assembly.buses.endpoints[at].clone();
+        let Key::Column(column) = port.keys[0] else {
             panic!("call key placed in no column");
         };
 
-        assembly.buses.endpoints[at].selector = column;
+        assembly.buses.endpoints[at].port.selector = column;
 
         assert!(span.is_some());
         assert_eq!(assembly.validate(0).unwrap_err().span, span);

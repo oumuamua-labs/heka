@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use heka_rt::field::Limbs;
-use heka_rt::fill;
+use heka_rt::{circuit, fill};
 use heka_std::keccak::F1600;
 use heka_std::{NativeChiplet, Protocol};
 use hekate_core::errors;
@@ -26,22 +26,19 @@ macro_rules! linked {
         /// Natives hkc links, the Rust side of `defnative` bindings.
         pub(crate) static LINKED: &[Linked] = &[$(Linked::of::<$native>()),+];
 
-        /// Builds the tables of linked native `at` for `calls` in `rows`.
-        ///
-        /// # Errors
-        /// Index past the natives hkc links, or the native's refusal.
-        pub(crate) fn defs<F>(at: u16, rows: usize, calls: usize) -> errors::Result<Vec<ChipletDef<F>>>
+        /// Gives linked native `at` as `program()` over `F` takes it.
+        pub(crate) fn built<F>(at: u16) -> circuit::Native<F>
         where
             F: TowerField + TraceCompatibleField + PackableField + HardwareField + 'static,
             <F as PackableField>::Packed: Copy + Send + Sync,
         {
             let builds = [$(<$native as NativeChiplet>::defs::<F> as Build<F>),+];
+            let linked = &LINKED[at as usize];
 
-            match builds.get(at as usize) {
-                Some(build) => build(rows, calls),
-                None => Err(errors::Error::InvariantViolation {
-                    message: "native index past the natives hkc links",
-                }),
+            circuit::Native {
+                service: linked.service,
+                defs: builds[at as usize],
+                tables: linked.hooks.tables,
             }
         }
     };

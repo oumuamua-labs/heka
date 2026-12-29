@@ -4,6 +4,7 @@
 
 use zeroize::Zeroize;
 
+use super::codec::{choice, record};
 use super::divide;
 use super::field::{self, Limbs, Tower};
 
@@ -151,6 +152,8 @@ impl Kernel {
     }
 }
 
+record!(Kernel { lowering, width });
+
 /// One operand's value for the witness, its bits for a word and its
 /// flat bits for an element of `field`. `width` is its bit width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Zeroize)]
@@ -234,6 +237,28 @@ pub enum Lowering {
     Root,
 }
 
+choice!(Lowering {
+    0 => Add { checked },
+    1 => Sub { checked },
+    2 => Negate { checked },
+    3 => Mul { checked },
+    4 => Below { swap, flip },
+    5 => Extreme { max },
+    6 => Equal,
+    7 => Gate(gate),
+    8 => Not,
+    9 => Index(index),
+    10 => Widen { to, into },
+    11 => Select,
+    12 => FieldAdd,
+    13 => FieldMul,
+    14 => Inverse,
+    15 => Divide,
+    16 => Quotient { remainder },
+    17 => QuotientBy { remainder, divisor },
+    18 => Root,
+});
+
 /// Boolean gate, applied to each pair of bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
@@ -246,6 +271,8 @@ pub enum Gate {
     /// `x + y`.
     Xor,
 }
+
+choice!(Gate { 0 => And, 1 => Or, 2 => Xor });
 
 /// Where each result bit comes from among the operand bits. Amounts
 /// arrive reduced to the width at most, which `fill` relies on.
@@ -279,6 +306,16 @@ pub enum Index {
     /// Bits below this place, zeros above.
     Low(u8),
 }
+
+choice!(Index {
+    0 => Shl(by),
+    1 => Shr(by),
+    2 => Rotl(by),
+    3 => Rotr(by),
+    4 => Slice { from, to, total, field },
+    5 => Bit(at),
+    6 => Low(below),
+});
 
 /// Mask of the low `width` bits. Widths of 128 and more
 /// give all ones, where the plain shift would overflow.

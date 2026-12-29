@@ -102,6 +102,21 @@ const SEVENS: &str = "[package]\nname = \"seven\"\nversion = \"0.1.0\"\nedition 
                       [[package.metadata.heka.instance]]\nname = \"seven\"\n\
                       circuit = \"app.seven/seven\"\n\n[workspace]\n";
 
+const STEPS: &str = "(ns app.steps)\n\
+                     (defn ^:table step [^u32 x] (+% x 1))\n\
+                     (defcircuit one [^:secret ^u32 x] (publish (step x)))\n\
+                     (defcircuit two [^:secret ^u32 x] (publish (step (step x))))\n\
+                     (defcircuit three [^:secret ^u32 x] (publish (step (step (step x)))))\n";
+
+const STEPS_INSTANCES: &str = "[package]\nname = \"steps\"\nversion = \"0.1.0\"\n\
+                               edition = \"2024\"\n\n\
+                               [[package.metadata.heka.instance]]\nname = \"one\"\n\
+                               circuit = \"app.steps/one\"\n\n\
+                               [[package.metadata.heka.instance]]\nname = \"two\"\n\
+                               circuit = \"app.steps/two\"\n\n\
+                               [[package.metadata.heka.instance]]\nname = \"three\"\n\
+                               circuit = \"app.steps/three\"\n\n[workspace]\n";
+
 const CALC: &str = "(ns app.calc (:require [app.words :as w]))\n\
                     (def ^:private base 40)\n\
                     (defn plus [x] (+ base x))\n";
@@ -397,6 +412,31 @@ fn contents(dir: &TempDir, name: &str) -> String {
     fs::read_to_string(dir.path().join(name)).unwrap()
 }
 
+fn tables(dir: &TempDir) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir.path().join("src/heka/tables"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+
+    names.sort_unstable();
+
+    names
+}
+
+fn instance_file(dir: &TempDir, name: &str) -> String {
+    let files: Vec<String> = fs::read_dir(dir.path().join("src/heka"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|file| file.starts_with(&format!("{name}_")) && file.ends_with(".instance"))
+        .collect();
+
+    let [file] = files.as_slice() else {
+        panic!("{name} has {files:?}");
+    };
+
+    format!("src/heka/{file}")
+}
+
 fn artifacts(dir: &TempDir) -> PathBuf {
     let output = Command::new(env!("CARGO"))
         .args([
@@ -668,6 +708,27 @@ fn ir_prints_fib_assembly() {
 }
 
 #[test]
+fn ir_prints_fib_constraints() {
+    let dir = fib_project(MANIFEST);
+
+    let output = hkc(&dir, &["ir", "--pass", "constraints", "app.fib/fib", "10"]);
+    let text = stdout(&output);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(text.starts_with("[:table app.fib/fib 11 1 16]\n"), "{text}");
+    assert!(text.contains(" 2 (* gate (+ a' b))]\n"), "{text}");
+    assert!(
+        text.ends_with(
+            "[:fix gate (cadence 1 15 0 [1])]\n\
+             [:boundary a 0 0]\n\
+             [:boundary b 0 1]\n\
+             [:slot 0 b 10]\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn report_prints_tables() {
     let dir = fib_project(INSTANCES);
 
@@ -862,6 +923,8 @@ fn build_exports_pinned_program_id() {
     else {
         panic!("fib_10.rs exports no PROGRAM_ID:\n{module}");
     };
+
+    assert!(exported.contains("pub fn program<F>()"), "{module}");
 
     let bytes: Vec<u8> = exported
         .split(']')
@@ -1319,24 +1382,30 @@ fn build_removes_dropped_instance() {
 
     assert!(built.status.success(), "{}", stderr(&built));
     assert!(heka.join("fib_11.rs").is_file());
+    assert_eq!(tables(&dir).len(), 2);
+
+    let dropped = instance_file(&dir, "fib_11");
 
     fs::write(heka.join("notes.rs"), "pub const NOTE: u8 = 0;\n").unwrap();
+    fs::write(heka.join("tables/notes.table"), "mine\n").unwrap();
     fs::write(dir.path().join("Cargo.toml"), runtime(INSTANCES)).unwrap();
 
     let stale = hkc(&dir, &["build", "--check"]);
+    let listed = stdout(&stale);
 
     assert!(!stale.status.success());
-    assert!(
-        stdout(&stale).contains("src/heka/fib_11.rs\n"),
-        "{}",
-        stdout(&stale)
-    );
+    assert!(listed.contains(&format!("{dropped}\n")), "{listed}");
+    assert!(listed.contains("src/heka/fib_11.rs\n"), "{listed}");
+    assert!(listed.contains("src/heka/tables/app_fib_fib_"), "{listed}");
+    assert!(!listed.contains("notes"), "{listed}");
 
     let rebuilt = hkc(&dir, &["build"]);
 
     assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    assert!(!dir.path().join(dropped).exists());
     assert!(!heka.join("fib_11.rs").exists());
     assert!(heka.join("notes.rs").is_file());
+    assert_eq!(tables(&dir)[1..], ["notes.table"]);
     assert!(!artifacts(&dir).join("fib_11.stage").exists());
     assert!(!artifacts(&dir).join("fib_11.preimage").exists());
     assert!(!artifacts(&dir).join("fib_11.certificate").exists());
@@ -1400,11 +1469,7 @@ fn build_check_ignores_formatting() {
 
     assert!(reformatted.status.success(), "{}", stdout(&reformatted));
 
-    let renamed = text.replacen(
-        "Circuit::new(\"app.fib/fib\"",
-        "Circuit::new(\"app.fib/fob\"",
-        1,
-    );
+    let renamed = text.replacen("include_bytes!(\"fib_10_", "include_bytes!(\"fib_11_", 1);
 
     assert_ne!(renamed, text);
 
@@ -1418,6 +1483,149 @@ fn build_check_ignores_formatting() {
         "{}",
         stdout(&changed)
     );
+}
+
+#[test]
+fn build_writes_each_distinct_table_once() {
+    let dir = locked_project(&[
+        ("Cargo.toml", STEPS_INSTANCES),
+        ("src/lib.rs", ""),
+        ("hk/app/steps.hk", STEPS),
+    ]);
+
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let steps: Vec<String> = tables(&dir)
+        .iter()
+        .filter_map(|name| name.strip_suffix(".table"))
+        .filter(|name| name.starts_with("app_steps_step_"))
+        .map(str::to_ascii_uppercase)
+        .collect();
+
+    let step = |instance: &str| {
+        let text = contents(&dir, &format!("src/heka/{instance}.rs"));
+
+        steps
+            .iter()
+            .position(|step| text.contains(&format!("&super::{step},")))
+            .unwrap_or_else(|| panic!("{instance} embeds none of {steps:?}:\n{text}"))
+    };
+
+    // Three calls leave a padding row in the callee's trace, and
+    // the gates that turn it off make another table of the callee.
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(step("one"), step("two"));
+    assert_ne!(step("two"), step("three"));
+
+    let modules = contents(&dir, "src/heka/mod.rs");
+
+    for step in &steps {
+        let embedded = modules.matches(&format!("static {step}: ")).count();
+
+        assert_eq!(embedded, 1, "{modules}");
+    }
+}
+
+#[test]
+fn build_restores_changed_data_files() {
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let instance = instance_file(&dir, "fib_10");
+    let table = format!("src/heka/tables/{}", tables(&dir)[0]);
+
+    for name in [&instance, &table] {
+        let path = dir.path().join(name);
+        let mut bytes = fs::read(&path).unwrap();
+
+        *bytes.last_mut().unwrap() ^= 1;
+
+        fs::write(path, bytes).unwrap();
+    }
+
+    let changed = hkc(&dir, &["build", "--check"]);
+    let listed = stdout(&changed);
+
+    assert!(!changed.status.success());
+    assert!(listed.contains(&format!("{instance}\n")), "{listed}");
+    assert!(listed.contains(&format!("{table}\n")), "{listed}");
+
+    let rebuilt = hkc(&dir, &["build"]);
+
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    assert_eq!(stdout(&hkc(&dir, &["build", "--check"])), "");
+
+    fs::write(dir.path().join(&table), "mine\n").unwrap();
+
+    let refused = hkc(&dir, &["build"]);
+
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains(&format!("{table} carries no `@generated by hkc` mark")),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(contents(&dir, &table), "mine\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn build_cut_short_keeps_old_package() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fib_project(INSTANCES);
+    let built = hkc(&dir, &["build"]);
+
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let source = dir.path().join("hk/app/fib.hk");
+    let tables = dir.path().join("src/heka/tables");
+    let instance = instance_file(&dir, "fib_10");
+
+    let package = || {
+        [
+            "src/heka/fib_10.rs",
+            "src/heka/mod.rs",
+            &instance,
+            "heka.lock",
+        ]
+        .map(|file| fs::read(dir.path().join(file)).unwrap())
+    };
+
+    let old = package();
+
+    fs::write(&source, FIB.replacen("(+% a b)", "(bit-xor a b)", 1)).unwrap();
+    fs::set_permissions(&tables, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let cut = hkc(&dir, &["build", "--repin", "fib_10"]);
+
+    fs::set_permissions(&tables, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!cut.status.success());
+    assert!(
+        stderr(&cut).contains("/src/heka/tables/"),
+        "{}",
+        stderr(&cut)
+    );
+    assert_eq!(package(), old);
+
+    fs::write(&source, FIB).unwrap();
+
+    let left = hkc(&dir, &["build", "--check"]);
+    let listed = stdout(&left);
+
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+    assert!(listed.ends_with(".instance\n"), "{listed}");
+
+    let rebuilt = hkc(&dir, &["build"]);
+
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    assert_eq!(package(), old);
+    assert_eq!(stdout(&hkc(&dir, &["build", "--check"])), "");
 }
 
 #[test]

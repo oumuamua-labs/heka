@@ -6,6 +6,8 @@ use hekate_math::{
     Block8, Block16, Block32, Block64, Block128, Block256, Flat, FlatPromote, HardwareField,
 };
 
+use super::codec::choice;
+
 /// Reads and writes the bits a hekate-math field type holds.
 pub trait Raw: HardwareField {
     fn of(limbs: Limbs) -> Self;
@@ -95,6 +97,8 @@ impl Tower {
         }
     }
 }
+
+choice!(Tower { 0 => B8, 1 => B16, 2 => B32, 3 => B64, 4 => B128, 5 => B256 });
 
 pub fn flat(tower: Tower, coordinates: Limbs) -> Limbs {
     match tower {

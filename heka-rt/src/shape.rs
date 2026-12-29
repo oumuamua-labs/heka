@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use super::codec::{choice, record};
 use super::field::{Limbs, Tower};
 
 /// Type of one fixed column's values, as `Store` packs them.
@@ -20,8 +21,10 @@ pub enum Pack {
     Field(Tower),
 }
 
-/// Values of every fixed column, packed by type. Bits take one bit each,
-/// words one `u64`, field elements one `u128` and `gf256` two, low first.
+choice!(Pack { 0 => Bit, 1 => Word, 2 => Field(tower) });
+
+/// Values of fixed columns, packed by type. Bits take one bit each, words
+/// one `u64`, field elements one `u128` and `gf256` two, low first.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Store<'s> {
     bits: Cow<'s, [u64]>,
@@ -31,7 +34,7 @@ pub struct Store<'s> {
     wides: Cow<'s, [Limbs]>,
 }
 
-impl<'s> Store<'s> {
+impl Store<'_> {
     pub fn push(&mut self, pack: Pack, value: Limbs) -> u32 {
         match pack {
             Pack::Bit => {
@@ -119,36 +122,9 @@ impl<'s> Store<'s> {
     pub fn same(&self, pack: Pack, a: (u32, u32), b: (u32, u32)) -> bool {
         a.1 == b.1 && (0..a.1).all(|at| self.get(pack, a.0 + at) == self.get(pack, b.0 + at))
     }
-
-    /// Lends the values of this store to a store of the borrow's lifetime.
-    pub fn view(&self) -> Store<'_> {
-        Store::borrowed(
-            &self.bits,
-            self.bit_count,
-            &self.words,
-            &self.fields,
-            &self.wides,
-        )
-    }
-
-    /// Builds store over borrowed values, `bit_count` of them
-    /// bits, as emitted plans hold their stores in constants.
-    pub const fn borrowed(
-        bits: &'s [u64],
-        bit_count: u32,
-        words: &'s [u64],
-        fields: &'s [u128],
-        wides: &'s [Limbs],
-    ) -> Self {
-        Self {
-            bits: Cow::Borrowed(bits),
-            bit_count,
-            words: Cow::Borrowed(words),
-            fields: Cow::Borrowed(fields),
-            wides: Cow::Borrowed(wides),
-        }
-    }
 }
+
+record!(Store<'static> { bits, bit_count, words, fields, wides });
 
 /// The values of each fixed column over its loop's rows, counted from
 /// the loop's first row. Each range is one run of values in the store.
@@ -340,6 +316,13 @@ impl Shape {
     }
 }
 
+choice!(Shape {
+    0 => Cadence { stride, count, origin, values },
+    1 => Segments { runs, values },
+    2 => Sparse { rows, values },
+    3 => Dense(values),
+});
+
 /// What each fixed column settles to when its loop ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Settled {
@@ -349,6 +332,8 @@ pub enum Settled {
     /// Its shape.
     Shaped(Shape),
 }
+
+choice!(Settled { 0 => Constant(value), 1 => Shaped(shape) });
 
 pub fn range((start, len): (u32, u32)) -> Range<usize> {
     start as usize..(start + len) as usize

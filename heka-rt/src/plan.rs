@@ -2,94 +2,132 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::borrow::Cow;
-
 use hekate_core::trace::ColumnType;
 
+use super::codec::{Fault, Files, Reader, choice, record};
 use super::field::{Limbs, Tower};
 use super::kernel::{Kernel, Operand};
 use super::shape::{Pack, Settled, Shape, Store, range};
 
 /// Recipe the filler fills every table of one instance from.
-/// Each range in it is start and length into one of its arrays.
 #[derive(Debug)]
-pub struct Plan<'p> {
-    /// Tables, the main one first and the called ones in build order.
-    pub tables: Cow<'p, [Table]>,
+pub struct Plan {
+    /// Tables in table order, the main one first, empty where a native fills it.
+    pub tables: Vec<Table>,
 
-    /// Nodes of every table, each table holding one range of them.
-    pub nodes: Cow<'p, [Node]>,
+    /// Seat of each table, in the order of `tables`.
+    pub seats: Vec<Seat>,
+
+    /// Public slots of the main table, each its virtual column and row.
+    pub slots: Vec<(u32, u32)>,
+}
+
+impl Plan {
+    /// Reads the plan off the `files` of one instance.
+    ///
+    /// # Errors
+    /// File that hkc of this version did not write whole,
+    /// or tables other in count than the instance places.
+    pub fn read(files: &Files<'_>) -> Result<Self, Fault> {
+        let [placed, _] = Reader::open(files.instance)?;
+        let Placed { seats, slots } = placed.whole()?;
+
+        if files.tables.len() != seats.len() {
+            return Err(Fault::Tables);
+        }
+
+        let mut tables = Vec::with_capacity(seats.len());
+        for (seat, &file) in seats.iter().zip(files.tables) {
+            tables.push(match seat.native {
+                Some(_) => Table::default(),
+                None => {
+                    let [_, plan] = Reader::open(file)?;
+
+                    plan.whole()?
+                }
+            });
+        }
+
+        Ok(Self {
+            tables,
+            seats,
+            slots,
+        })
+    }
+}
+
+/// Seats and public slots of one instance, which its
+/// file gives to the filler and to the program alike.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// Seat of each table in table order, the main one first.
+    pub seats: Vec<Seat>,
+
+    /// Public slots of the main table, each its virtual column and row.
+    pub slots: Vec<(u32, u32)>,
+}
+
+record!(Placed { seats, slots });
+
+/// Plan of one table but for its `Seat`. Its ranges, each start and length,
+/// and its indices count in its own arrays, `Gate::Pin` in `Seat::pins`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Table {
+    /// Rows of each of its blocks, one block per call it answers.
+    pub block: u32,
+
+    /// Nodes in the order the filler computes them.
+    pub nodes: Vec<Node>,
 
     /// Arguments of nodes, calls, states and paths.
-    pub args: Cow<'p, [Arg]>,
+    pub args: Vec<Arg>,
 
     /// Constants the arguments name.
-    pub consts: Cow<'p, [Const]>,
+    pub consts: Vec<Const>,
 
-    /// Values each called table returns.
-    pub results: Cow<'p, [Leaf]>,
+    /// Values it returns.
+    pub results: Vec<Leaf>,
 
-    /// Loops of every table.
-    pub loops: Cow<'p, [Loop]>,
+    /// Loops its nodes and calls run in.
+    pub loops: Vec<Loop>,
 
     /// Row of one block each run of each loop starts on.
-    pub origins: Cow<'p, [u32]>,
+    pub origins: Vec<u32>,
 
     /// States of every loop.
-    pub states: Cow<'p, [State]>,
+    pub states: Vec<State>,
 
     /// Paths of every loop.
-    pub paths: Cow<'p, [Path]>,
+    pub paths: Vec<Path>,
 
-    /// Call sites of every table.
-    pub calls: Cow<'p, [Call]>,
+    /// Call sites, each at the index of its entry in `Seat::calls`.
+    pub calls: Vec<Call>,
 
-    /// Physical place of each virtual column of every table.
-    pub places: Cow<'p, [Place]>,
+    /// Physical place of its virtual columns, in runs of columns
+    /// side by side, each the place of its first one and its count.
+    pub places: Vec<(Place, u32)>,
 
-    /// Physical column types of every table.
-    pub types: Cow<'p, [ColumnType]>,
-
-    /// Fixed virtual columns of every table, by row.
-    pub pins: Cow<'p, [Pin]>,
-
-    /// Values the shapes of `pins` read, field elements in tower coordinates.
-    pub pinned: Values<'p>,
+    /// Physical column types, in runs of one type each.
+    pub types: Vec<(ColumnType, u32)>,
 
     /// Fixed columns of the staged graph, by iteration of their loop.
-    pub series: Cow<'p, [Series]>,
+    pub series: Vec<Series>,
+
+    /// Values the shapes of `series` read, field elements flat.
+    pub staged: Values,
 
     /// Rows of one run each loop's clock marks, which `Loop::clock` ranges.
-    pub clocks: Cow<'p, [u32]>,
+    pub clocks: Vec<u32>,
 
     /// Slots of the tape each stream of `Op::Tape` reads.
-    pub strided: Cow<'p, [Strided]>,
+    pub strided: Vec<Strided>,
 
     /// Rows on which each stream of `Op::Tape` is bound to
     /// the other reader of its slot, which `Strided::binds` ranges.
-    pub binds: Cow<'p, [Gate]>,
-
-    /// Values the shapes of `series` read, field elements flat.
-    pub staged: Values<'p>,
-
-    /// Public slots of the main table, each its virtual column and row.
-    pub slots: Cow<'p, [(u32, u32)]>,
+    pub binds: Vec<Gate>,
 }
 
-impl Plan<'_> {
-    /// Reads the value `pin` holds on `row` of its table.
-    pub fn pin(&self, pin: u32, row: u32) -> u128 {
-        let pin = self.pins[pin as usize];
-        let Values { store, runs, rows } = &self.pinned;
-
-        let [value, _] = match pin.shape {
-            Settled::Constant(value) => value,
-            Settled::Shaped(shape) => shape.at(pin.pack, (store, runs, rows), row),
-        };
-
-        value
-    }
-
+impl Table {
     /// Tells whether `rows` marks `iteration` of its loop.
     pub fn marks(&self, rows: Rows, iteration: u32) -> bool {
         match rows {
@@ -99,17 +137,15 @@ impl Plan<'_> {
         }
     }
 
-    /// Reads the value `series` holds on `row` of `table`,
-    /// as the tape holds it, zero past the table's blocks.
-    pub fn fixed(&self, series: u32, table: usize, row: u32) -> Limbs {
-        let data = &self.tables[table];
-
-        if row >= data.block * data.blocks {
+    /// Reads the value `series` holds on `row`, as the tape
+    /// holds it, zero past the `blocks` the table fills.
+    pub fn fixed(&self, series: u32, blocks: u32, row: u32) -> Limbs {
+        if row >= self.block * blocks {
             return [0, 0];
         }
 
         let fixed = self.series[series as usize];
-        let Some((iteration, _)) = self.position(fixed.owner, row % data.block) else {
+        let Some((iteration, _)) = self.position(fixed.owner, row % self.block) else {
             return [0, 0];
         };
 
@@ -167,10 +203,10 @@ impl Plan<'_> {
         }
     }
 
-    /// Gives the length of the tape of `table`, one past the last
-    /// slot its input nodes take or its tape streams read.
-    pub fn inputs(&self, table: usize) -> usize {
-        self.nodes[range(self.tables[table].nodes)]
+    /// Gives the length of its tape, one past the last
+    /// slot its input nodes take or its streams read.
+    pub fn inputs(&self) -> usize {
+        self.nodes
             .iter()
             .map(|node| {
                 let limbs = node.field.map_or(1, Tower::limbs) as usize;
@@ -197,55 +233,85 @@ impl Plan<'_> {
     }
 }
 
-/// Table of the plan, its rows and its ranges into the plan's arrays.
-#[derive(Clone, Copy, Debug)]
-pub struct Table {
+record!(Table {
+    block,
+    nodes,
+    args,
+    consts,
+    results,
+    loops,
+    origins,
+    states,
+    paths,
+    calls,
+    places,
+    types,
+    series,
+    staged,
+    clocks,
+    strided,
+    binds,
+});
+
+/// Place of one table in one instance, the part of its
+/// plan that the instance settles and `Table` leaves out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Seat {
     /// Rows of its trace, zero or power of two.
     pub rows: u32,
 
-    /// Rows of each of its blocks, one block per call it answers.
-    pub block: u32,
-
     /// Blocks it fills, its padding rows after them.
     pub blocks: u32,
-
-    /// Its nodes in `Plan::nodes`.
-    pub nodes: (u32, u32),
-
-    /// Its returned values in `Plan::results`.
-    pub results: (u32, u32),
-
-    /// Its call sites in `Plan::calls`.
-    pub calls: (u32, u32),
-
-    /// Its places in `Plan::places`, one per virtual column.
-    pub places: (u32, u32),
-
-    /// Its column types in `Plan::types`, one per physical column.
-    pub types: (u32, u32),
-
-    /// Its pins in `Plan::pins`.
-    pub pins: (u32, u32),
-
-    /// Whether its callers spend two rows per call, input then output.
-    pub pair: bool,
 
     /// Table whose trace `^:mount` appends its columns to,
     /// none where it keeps its own trace.
     pub host: Option<u32>,
 
-    /// Index of the hooks among those `fill` takes that answer its
-    /// calls and fill its traces, none where Heka nodes fill it.
+    /// Place of its native among those `program` and `witness` take, if it has one.
     pub native: Option<u16>,
+
+    /// Table each call site calls and the block its first call fills there.
+    pub calls: Vec<(u32, u32)>,
+
+    /// Fixed virtual columns, by row.
+    pub pins: Vec<Pin>,
+
+    /// Values the shapes of `pins` read, field elements in tower coordinates.
+    pub pinned: Values,
 }
 
+impl Seat {
+    /// Reads the value `pin` holds on `row` of the table.
+    pub fn pin(&self, pin: u32, row: u32) -> u128 {
+        let pin = self.pins[pin as usize];
+        let Values { store, runs, rows } = &self.pinned;
+
+        let [value, _] = match pin.shape {
+            Settled::Constant(value) => value,
+            Settled::Shaped(shape) => shape.at(pin.pack, (store, runs, rows), row),
+        };
+
+        value
+    }
+}
+
+record!(Seat {
+    rows,
+    blocks,
+    host,
+    native,
+    calls,
+    pins,
+    pinned
+});
+
 /// Node of one table, its op and the columns of its value and cells.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
     /// What its value is on each row.
     pub op: Op,
 
-    /// Its arguments in `Plan::args`, the operands alone for entries.
+    /// Its arguments in `Table::args`, the operands alone for entries.
     pub args: (u32, u32),
 
     /// Bits of its value as operand, the degree for field elements.
@@ -283,8 +349,24 @@ pub struct Node {
     pub check: Gate,
 }
 
+record!(Node {
+    op,
+    args,
+    width,
+    field,
+    row,
+    scope,
+    guard,
+    commits,
+    values,
+    cells,
+    define,
+    copy,
+    check,
+});
+
 /// What one node's value is on each row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Input at this slot of its table's tape, arising where its guard marks.
     Input(u32),
@@ -302,7 +384,7 @@ pub enum Op {
     Stream,
 
     /// Slot of its table's tape its iteration picks, as
-    /// this entry of `Plan::strided` lays the slots out.
+    /// this entry of `Table::strided` lays the slots out.
     Tape(u32),
 
     /// Result of this call site.
@@ -321,8 +403,22 @@ pub enum Op {
     Zero,
 }
 
+choice!(Op {
+    0 => Input(slot),
+    1 => Fixed(series),
+    2 => State(at),
+    3 => Hint,
+    4 => Stream,
+    5 => Tape(at),
+    6 => Returned(call),
+    7 => Entry(kernel),
+    8 => Gather,
+    9 => Commit,
+    10 => Zero,
+});
+
 /// Argument of node, call, state, path or result.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arg {
     /// Value this node holds on the row read.
     Node(u32),
@@ -331,8 +427,10 @@ pub enum Arg {
     Const(u32),
 }
 
+choice!(Arg { 0 => Node(at), 1 => Const(at) });
+
 /// Constant, its value as the tape holds it and its bit width as operand.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Const {
     /// Its bits for a word, its flat bits for a field element.
     pub value: Limbs,
@@ -344,8 +442,14 @@ pub struct Const {
     pub field: Option<Tower>,
 }
 
+record!(Const {
+    value,
+    width,
+    field
+});
+
 /// Value one called table returns, ready on one row of its block.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Leaf {
     /// Where the value is read.
     pub arg: Arg,
@@ -354,8 +458,10 @@ pub struct Leaf {
     pub ready: u32,
 }
 
+record!(Leaf { arg, ready });
+
 /// Loop of one table, its runs of `trip + 1` iterations of `block` rows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Loop {
     /// Iterations of each run before its exit iteration.
     pub trip: u32,
@@ -363,38 +469,51 @@ pub struct Loop {
     /// Rows of each iteration.
     pub block: u32,
 
-    /// Its runs' first rows in `Plan::origins`, ascending.
+    /// Its runs' first rows in `Table::origins`, ascending.
     pub origins: (u32, u32),
 
-    /// Its states in `Plan::states`.
+    /// Its states in `Table::states`.
     pub states: (u32, u32),
 
-    /// Its paths in `Plan::paths`.
+    /// Its paths in `Table::paths`.
     pub paths: (u32, u32),
 
-    /// Its clock's rows of one run in `Plan::clocks`.
+    /// Its clock's rows of one run in `Table::clocks`.
     pub clock: (u32, u32),
 }
 
+record!(Loop {
+    trip,
+    block,
+    origins,
+    states,
+    paths,
+    clock
+});
+
 /// Value one loop carries from iteration to iteration.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     /// Value each run starts it from.
     pub start: Arg,
 }
 
+record!(State { start });
+
 /// `recur` of one loop, one next value per state.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Path {
-    /// Next value of each state in `Plan::args`.
+    /// Next value of each state, in `Table::args`.
     pub next: (u32, u32),
 
     /// Rows the path is taken on.
     pub gate: Gate,
 }
 
+record!(Path { next, gate });
+
 /// Call site, whose results are consecutive nodes of its table.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Call {
     /// Loop it runs in, none at table top.
     pub owner: Option<u32>,
@@ -402,20 +521,17 @@ pub struct Call {
     /// Iterations of its loop it runs on.
     pub selector: Rows,
 
-    /// Table it calls.
-    pub table: u32,
+    /// Whether it spends two rows per call, input then output.
+    pub pair: bool,
 
-    /// Its arguments in `Plan::args`.
+    /// Its arguments in `Table::args`.
     pub args: (u32, u32),
 
-    /// Its result nodes in `Plan::nodes`.
+    /// Its result nodes in `Table::nodes`.
     pub results: (u32, u32),
 
     /// Row of its iteration it runs on.
     pub row: u32,
-
-    /// Block of the called table its first call fills.
-    pub first: u32,
 
     /// Calls it makes per block of its table.
     pub per: u32,
@@ -423,6 +539,17 @@ pub struct Call {
     /// Whether its first result is read on its own row, where the call runs.
     pub early: bool,
 }
+
+record!(Call {
+    owner,
+    selector,
+    pair,
+    args,
+    results,
+    row,
+    per,
+    early
+});
 
 /// Iterations of one loop that guard, call or path marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,8 +564,10 @@ pub enum Rows {
     Never,
 }
 
+choice!(Rows { 0 => Every, 1 => Marked(series), 2 => Never });
+
 /// Rows of one table that definition, carry, check or path holds on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
     /// Every row.
     Always,
@@ -446,30 +575,38 @@ pub enum Gate {
     /// No row.
     Never,
 
-    /// Rows this pin holds nonzero on.
+    /// Rows on which this pin of `Seat::pins` is nonzero.
     Pin(u32),
 }
 
+choice!(Gate { 0 => Always, 1 => Never, 2 => Pin(pin) });
+
 /// Fixed virtual column of one table.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pin {
     /// Virtual column it fixes.
     pub column: u32,
 
-    /// How `Plan::pinned` stores its values.
+    /// How `Seat::pinned` stores its values.
     pub pack: Pack,
 
     /// Its values by row of the table.
     pub shape: Settled,
 }
 
+record!(Pin {
+    column,
+    pack,
+    shape
+});
+
 /// Fixed column of the staged graph.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Series {
     /// Loop whose iterations it counts.
     pub owner: u32,
 
-    /// How `Plan::staged` stores its values.
+    /// How `Table::staged` stores its values.
     pub pack: Pack,
 
     /// Its values by iteration.
@@ -480,9 +617,16 @@ pub struct Series {
     pub rides: bool,
 }
 
+record!(Series {
+    owner,
+    pack,
+    shape,
+    rides
+});
+
 /// Slots of its table's tape one stream reads, `base + stride · (k − first)`
 /// on the `k`-th iteration of each run, `count` iterations from `first` on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Strided {
     /// Iteration of each run that reads the tape first.
     pub first: u32,
@@ -496,25 +640,35 @@ pub struct Strided {
     /// Iterations of each run that read the tape.
     pub count: u32,
 
-    /// Rows it is bound on, in `Plan::binds`.
+    /// Rows it is bound on, in `Table::binds`.
     pub binds: (u32, u32),
 }
 
+record!(Strided {
+    first,
+    base,
+    stride,
+    count,
+    binds
+});
+
 /// Values one array of shapes reads through each shape's ranges.
-#[derive(Debug)]
-pub struct Values<'p> {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Values {
     /// Values each shape's value range names.
-    pub store: Store<'p>,
+    pub store: Store<'static>,
 
     /// Origin and count of each segment.
-    pub runs: Cow<'p, [(u32, u32)]>,
+    pub runs: Vec<(u32, u32)>,
 
     /// Rows of each sparse shape.
-    pub rows: Cow<'p, [u32]>,
+    pub rows: Vec<u32>,
 }
 
+record!(Values { store, runs, rows });
+
 /// Virtual columns of one value, its word and its bits.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Columns {
     /// Column holding it whole, the low half of `gf256` with its high half next.
     pub word: Option<u32>,
@@ -523,8 +677,10 @@ pub struct Columns {
     pub bits: (u32, u32),
 }
 
+record!(Columns { word, bits });
+
 /// Virtual columns of one entry's cells.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cells {
     /// Column of its field element cell, the low
     /// half of `gf256` with its high half next.
@@ -534,8 +690,10 @@ pub struct Cells {
     pub bits: (u32, u32),
 }
 
+record!(Cells { field, bits });
+
 /// Physical place of one virtual column.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     /// This whole physical column.
     Whole(u32),
@@ -546,3 +704,16 @@ pub enum Place {
     /// This bit of this physical column.
     Bit(u32, u8),
 }
+
+impl Place {
+    /// Gives the place `count` virtual columns on in the same run.
+    pub fn after(self, count: u32) -> Self {
+        match self {
+            Self::Whole(column) => Self::Whole(column + count),
+            Self::Flat(column) => Self::Flat(column + count),
+            Self::Bit(column, bit) => Self::Bit(column, bit + count as u8),
+        }
+    }
+}
+
+choice!(Place { 0 => Whole(column), 1 => Flat(column), 2 => Bit(column, bit) });

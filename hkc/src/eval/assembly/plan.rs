@@ -2,17 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Oumuamua Labs <info@oumuamua.dev>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
-use heka_rt::ast;
 use heka_rt::field::{Limbs, Tower};
 use heka_rt::fill;
 use heka_rt::plan::{self, Plan, Values};
-use heka_rt::shape::range;
-use hekate_math::{Block256, TowerField};
-use hekate_program::constraint::builder::ConstraintSystem;
-use hekate_program::constraint::{ConstraintExpr, ExprId};
+use heka_rt::shape::{Pack, Settled, Shape, Store, range};
+use hekate_math::TowerField;
 use hekate_program::{ProgramInstance, ProgramWitness};
 use zeroize::Zeroizing;
 
@@ -21,28 +17,81 @@ use crate::eval::check::Protocol;
 use crate::eval::fault::{Error, Fault, Result, Tag};
 use crate::eval::layout;
 use crate::eval::layout::fault::LayoutFault;
-use crate::eval::native::LINKED;
-use crate::eval::prim::{Build, Entry};
+use crate::eval::prim::Entry;
 use crate::eval::stage::{self, Constant, Staged};
 use crate::eval::term::{self, Op, Scalar, SeedKind};
 use crate::eval::types;
 use crate::eval::value::{Field, Repr, Value, Word};
 
-use super::{Assembly, roots, since};
+use super::{Assembly, ordinal, since};
 
-/// Plan of one assembly in the making, the arguments
-/// and constants its nodes, calls, states and paths name.
+/// Plan of one table in the making, whose indices
+/// count from the first of each kind the table holds.
 struct Lowering<'a> {
     assembly: &'a Assembly,
-    args: Vec<plan::Arg>,
-    consts: Vec<plan::Const>,
-    strided: Vec<plan::Strided>,
+    table: usize,
+    data: stage::Table,
+
+    /// Place of each staged fixed column among those of
+    /// the table, `u32::MAX` for those of the others.
+    local: Vec<u32>,
+
+    /// Gate of the rows on which each stream of the main table
+    /// is bound to the other reader of its slot, by stream.
     bound: Vec<(u32, plan::Gate)>,
+
     known: HashMap<(Limbs, u16, Option<Tower>), u32>,
+    plan: plan::Table,
 }
 
 impl Lowering<'_> {
-    fn node(&mut self, table: usize, node: u32) -> Result<plan::Node> {
+    fn series(&mut self) {
+        let layout = &self.assembly.layout;
+        let staged = layout.schedule().staged();
+        let loops = range(self.data.loops);
+
+        for (at, column) in staged.columns().iter().enumerate() {
+            if !loops.contains(&(column.owner as usize)) {
+                continue;
+            }
+
+            let pack = column.ty.pack();
+            let shape = copied(column.shape(), pack, staged.stores(), &mut self.plan.staged);
+
+            self.local[at] = self.plan.series.len() as u32;
+
+            self.plan.series.push(plan::Series {
+                owner: column.owner - self.data.loops.0,
+                pack,
+                shape,
+                rides: layout.rides(at as u32),
+            });
+        }
+    }
+
+    fn binds(&mut self) {
+        let layout = &self.assembly.layout;
+        let staged = layout.schedule().staged();
+        let selection = layout.selection();
+
+        if self.table > 0 {
+            return;
+        }
+
+        self.bound = selection
+            .binds
+            .iter()
+            .zip(&selection.bound)
+            .filter(|(bind, _)| bind.table == 0 && staged.strided(bind.node).is_some())
+            .map(|(bind, &selector)| (bind.node, self.gate(layout::Gate::Bit(selector))))
+            .collect();
+
+        self.bound.sort_by_key(|&(stream, _)| stream);
+
+        self.plan.binds = self.bound.iter().map(|&(_, gate)| gate).collect();
+    }
+
+    fn node(&mut self, node: u32) -> Result<()> {
         let assembly = self.assembly;
         let layout = &assembly.layout;
         let schedule = layout.schedule();
@@ -53,7 +102,7 @@ impl Lowering<'_> {
 
         let (op, args) = match data.op {
             Op::Input(slot) => (plan::Op::Input(slot), (0, 0)),
-            Op::Column(column) => (plan::Op::Fixed(column), (0, 0)),
+            Op::Column(column) => (plan::Op::Fixed(self.local[column as usize]), (0, 0)),
             Op::State => (self.state(node), (0, 0)),
             Op::Hint => (plan::Op::Hint, self.args(args, |_| field, None)?),
             Op::Stream => match staged.strided(node) {
@@ -61,7 +110,7 @@ impl Lowering<'_> {
                     let from = self.bound.partition_point(|&(stream, _)| stream < node);
                     let to = self.bound.partition_point(|&(stream, _)| stream <= node);
 
-                    self.strided.push(plan::Strided {
+                    self.plan.strided.push(plan::Strided {
                         first: tape.first,
                         base: tape.base,
                         stride: tape.stride,
@@ -69,11 +118,13 @@ impl Lowering<'_> {
                         binds: since(from, to),
                     });
 
-                    (plan::Op::Tape(self.strided.len() as u32 - 1), (0, 0))
+                    let at = self.plan.strided.len() as u32 - 1;
+
+                    (plan::Op::Tape(at), (0, 0))
                 }
                 None => (plan::Op::Stream, self.args(args, |_| field, None)?),
             },
-            Op::Returned(call) => (plan::Op::Returned(call), (0, 0)),
+            Op::Returned(call) => (plan::Op::Returned(call - self.data.calls.0), (0, 0)),
             Op::Prim(_) | Op::Select => match layout.entry(node) {
                 Some(entry) if !layout.asserted(node) => {
                     (plan::Op::Entry(entry.kernel()), self.operands(args, entry)?)
@@ -93,21 +144,144 @@ impl Lowering<'_> {
 
         let gates = layout.selection().nodes[node as usize];
 
-        Ok(plan::Node {
+        self.plan.nodes.push(plan::Node {
             op,
             args,
             width: width(data.ty),
             field,
             row: schedule.row(node),
-            scope: schedule.scope(node),
-            guard: iterations(staged.guard(node)),
+            scope: self.scope(schedule.scope(node)),
+            guard: self.rows(staged.guard(node)),
             commits: layout.commits(node),
             values: assembly.placed.values[node as usize],
             cells: assembly.placed.cells[node as usize],
-            define: self.gate(table, gates.define),
-            copy: self.gate(table, gates.copy),
-            check: self.gate(table, gates.check),
-        })
+            define: self.gate(gates.define),
+            copy: self.gate(gates.copy),
+            check: self.gate(gates.check),
+        });
+
+        Ok(())
+    }
+
+    fn results(&mut self) -> Result<()> {
+        let schedule = self.assembly.layout.schedule();
+        let staged = schedule.staged();
+
+        let returned = staged
+            .calls()
+            .iter()
+            .find(|call| call.table as usize == self.table)
+            .map(|call| call.results.0 as usize);
+
+        for (offset, &arg) in staged.args()[range(self.data.results)].iter().enumerate() {
+            let ready = match arg {
+                term::Arg::Term(term) => schedule.ready(term.index() as u32),
+                term::Arg::Const(_) => 0,
+            };
+
+            let field = returned.and_then(|node| field_of(staged.nodes()[node + offset].ty));
+            let arg = self.arg(arg, field, None)?;
+
+            self.plan.results.push(plan::Leaf { arg, ready });
+        }
+
+        Ok(())
+    }
+
+    fn loops(&mut self) -> Result<()> {
+        let assembly = self.assembly;
+        let layout = &assembly.layout;
+        let schedule = layout.schedule();
+        let staged = schedule.staged();
+        let grid = &assembly.sheets[self.table].grid;
+        let (offsets, clocks) = layout.clocks();
+
+        for looped in range(self.data.loops) {
+            let data = &staged.loops()[looped];
+            let carried = &staged.states()[range(data.states)];
+            let origins = grid.starts(looped as u32);
+
+            let field = |at: usize| field_of(staged.nodes()[carried[at].node as usize].ty);
+
+            let (origin, state) = (self.plan.origins.len(), self.plan.states.len());
+            let (path, clock) = (self.plan.paths.len(), self.plan.clocks.len());
+
+            self.plan
+                .origins
+                .extend(origins.iter().step_by(data.trip as usize + 1));
+
+            for (at, state) in carried.iter().enumerate() {
+                let start = self.arg(state.start, field(at), None)?;
+                self.plan.states.push(plan::State { start });
+            }
+
+            for at in range(data.paths) {
+                let next = &staged.args()[range(staged.paths()[at].next)];
+                let next = self.args(next, field, None)?;
+                let gate = self.gate(layout.selection().paths[at]);
+
+                self.plan.paths.push(plan::Path { next, gate });
+            }
+
+            self.plan
+                .clocks
+                .extend_from_slice(&offsets[range(clocks[looped])]);
+
+            self.plan.loops.push(plan::Loop {
+                trip: data.trip,
+                block: schedule.block(looped as u32),
+                origins: since(origin, self.plan.origins.len()),
+                states: since(state, self.plan.states.len()),
+                paths: since(path, self.plan.paths.len()),
+                clock: since(clock, self.plan.clocks.len()),
+            });
+        }
+
+        Ok(())
+    }
+
+    fn calls(&mut self) -> Result<()> {
+        let schedule = self.assembly.layout.schedule();
+        let staged = schedule.staged();
+
+        for at in range(self.data.calls) {
+            let call = &staged.calls()[at];
+            let callee = &staged.tables()[call.table as usize];
+            let row = schedule.call_row(at as u32);
+
+            let fields: Vec<Option<Tower>> = staged.nodes()[range(callee.nodes)]
+                .iter()
+                .filter(|node| matches!(node.op, Op::Input(_)))
+                .map(|node| field_of(node.ty))
+                .collect();
+
+            let args = self.args(
+                &staged.args()[range(call.args)],
+                |at| fields.get(at).copied().flatten(),
+                None,
+            )?;
+
+            let (results, early) = match call.results {
+                (_, 0) => ((0, 0), false),
+                (first, count) => (
+                    (first - self.data.nodes.0, count),
+                    schedule.row(first) == row,
+                ),
+            };
+
+            self.plan.calls.push(plan::Call {
+                owner: self.scope(call.owner),
+                selector: self.rows(call.selector),
+                pair: callee.protocol == Protocol::Pair,
+                args,
+                results,
+                row,
+                per: staged.marked(call.owner, call.selector) as u32,
+                early,
+            });
+        }
+
+        Ok(())
     }
 
     fn operands(&mut self, args: &[term::Arg], entry: Entry) -> Result<(u32, u32)> {
@@ -123,14 +297,14 @@ impl Lowering<'_> {
         field: impl Fn(usize) -> Option<Tower>,
         entry: Option<Entry>,
     ) -> Result<(u32, u32)> {
-        let start = self.args.len();
+        let start = self.plan.args.len();
 
         for (at, &arg) in args.iter().enumerate() {
             let lowered = self.arg(arg, field(at), entry.map(|entry| (entry, at)))?;
-            self.args.push(lowered);
+            self.plan.args.push(lowered);
         }
 
-        Ok(since(start, self.args.len()))
+        Ok(since(start, self.plan.args.len()))
     }
 
     fn arg(
@@ -143,7 +317,9 @@ impl Lowering<'_> {
         let width = || operand.map_or(0, |(entry, at)| entry.operand_width(at));
 
         let index = match arg {
-            term::Arg::Term(term) => return Ok(plan::Arg::Node(term.index() as u32)),
+            term::Arg::Term(term) => {
+                return Ok(plan::Arg::Node(term.index() as u32 - self.data.nodes.0));
+            }
             term::Arg::Const(index) => index,
         };
 
@@ -184,9 +360,9 @@ impl Lowering<'_> {
         let key = (constant.value, constant.width, constant.field);
 
         *self.known.entry(key).or_insert_with(|| {
-            self.consts.push(constant);
+            self.plan.consts.push(constant);
 
-            self.consts.len() as u32 - 1
+            self.plan.consts.len() as u32 - 1
         })
     }
 
@@ -207,352 +383,123 @@ impl Lowering<'_> {
         }
     }
 
-    fn gate(&self, table: usize, gate: layout::Gate) -> plan::Gate {
-        let assembly = self.assembly;
+    fn scope(&self, looped: Option<u32>) -> Option<u32> {
+        looped.map(|looped| looped - self.data.loops.0)
+    }
+
+    fn rows(&self, rows: stage::Rows) -> plan::Rows {
+        match rows {
+            stage::Rows::Every => plan::Rows::Every,
+            stage::Rows::Marked(column) => plan::Rows::Marked(self.local[column as usize]),
+            stage::Rows::Never => plan::Rows::Never,
+        }
+    }
+
+    fn gate(&self, gate: layout::Gate) -> plan::Gate {
         match gate {
             layout::Gate::Always => plan::Gate::Always,
             layout::Gate::Never => plan::Gate::Never,
             layout::Gate::Bit(selector) => {
-                let first = assembly.layout.selection().tables[table].0;
+                // `fix` pins the selectors of a table first, in this order
+                let (first, _) = self.assembly.layout.selection().tables[self.table];
 
-                plan::Gate::Pin(assembly.sheets[table].pins.0 + selector - first)
+                plan::Gate::Pin(selector - first)
             }
         }
     }
 }
 
 /// Fills every table's trace from the circuit's non-static `inputs`,
-/// as `run` takes them, through the plan the assembly lowers to.
+/// as `run` takes them, through the plan the instance's files hold.
 pub(super) fn witness<F: TowerField>(
     assembly: &Assembly,
     interp: &mut Interpreter,
     inputs: &[Value],
 ) -> Result<(ProgramInstance<F>, ProgramWitness<F>)> {
-    let staged = assembly.layout.schedule().staged();
     let inputs = coerced(assembly, interp, inputs)?;
-    let leaves = leaves(staged, &inputs)?;
-    let plan = lower(assembly)?;
+    let leaves = leaves(assembly.staged(), &inputs)?;
+    let hooks: Vec<fill::Native> = assembly.linked().map(|linked| linked.hooks).collect();
 
-    let hooks: Vec<fill::Native> = staged
-        .tables()
-        .iter()
-        .filter_map(|table| table.native)
-        .map(|at| LINKED[at as usize].hooks)
-        .collect();
+    let filled = assembly
+        .files
+        .lend(Plan::read)
+        .map_err(fill::Error::from)
+        .and_then(|plan| fill::witness(&plan, leaves, &hooks));
 
-    Ok(fill::fill(&plan, leaves, &hooks).map_err(Fault::from)?)
+    Ok(filled.map_err(Fault::from)?)
 }
 
-pub(super) fn lower(assembly: &Assembly) -> Result<Plan<'_>> {
-    let schedule = assembly.layout.schedule();
-    let staged = schedule.staged();
+/// Lowers `table` of the staged graph to the plan its file holds.
+pub(super) fn lower(assembly: &Assembly, table: usize) -> Result<plan::Table> {
+    let staged = assembly.staged();
+    let sheet = &assembly.sheets[table];
+    let data = staged.tables()[table];
 
     let mut lowering = Lowering {
         assembly,
-        args: Vec::new(),
-        consts: Vec::new(),
-        strided: Vec::new(),
+        table,
+        data,
+        local: vec![u32::MAX; staged.columns().len()],
         bound: Vec::new(),
         known: HashMap::new(),
+        plan: plan::Table {
+            block: sheet.grid.height.block,
+            places: assembly.placed.places[range(sheet.places)].to_vec(),
+            types: assembly.placed.types[range(sheet.types)].to_vec(),
+            ..plan::Table::default()
+        },
     };
 
-    let selection = assembly.layout.selection();
+    lowering.series();
+    lowering.binds();
 
-    lowering.bound = selection
-        .binds
-        .iter()
-        .zip(&selection.bound)
-        .filter(|(bind, _)| bind.table == 0 && staged.strided(bind.node).is_some())
-        .map(|(bind, &selector)| (bind.node, lowering.gate(0, layout::Gate::Bit(selector))))
-        .collect();
-
-    lowering.bound.sort_by_key(|&(stream, _)| stream);
-
-    let mut node_tables = vec![0; staged.nodes().len()];
-    let mut loop_tables = vec![0; staged.loops().len()];
-
-    for (at, data) in staged.tables().iter().enumerate() {
-        node_tables[range(data.nodes)].fill(at);
-        loop_tables[range(data.loops)].fill(at);
+    for node in range(data.nodes) {
+        lowering.node(node as u32)?;
     }
 
-    let mut nodes = Vec::with_capacity(node_tables.len());
-    for (node, &table) in node_tables.iter().enumerate() {
-        nodes.push(lowering.node(table, node as u32)?);
-    }
+    lowering.results()?;
+    lowering.loops()?;
+    lowering.calls()?;
 
-    let mut tables = Vec::with_capacity(staged.tables().len());
-    let mut results = Vec::new();
-    let mut natives = 0;
-
-    for (at, data) in staged.tables().iter().enumerate() {
-        let sheet = &assembly.sheets[at];
-        let first = results.len();
-
-        let native = match data.native {
-            Some(_) => {
-                natives += 1;
-
-                Some(natives - 1)
-            }
-            None => None,
-        };
-
-        let returned = staged
-            .calls()
-            .iter()
-            .find(|call| call.table as usize == at)
-            .map(|call| call.results.0 as usize);
-
-        for (offset, &arg) in staged.args()[range(data.results)].iter().enumerate() {
-            let ready = match arg {
-                term::Arg::Term(term) => schedule.ready(term.index() as u32),
-                term::Arg::Const(_) => 0,
-            };
-
-            let field = returned.and_then(|node| field_of(staged.nodes()[node + offset].ty));
-
-            results.push(plan::Leaf {
-                arg: lowering.arg(arg, field, None)?,
-                ready,
-            });
-        }
-
-        tables.push(plan::Table {
-            rows: sheet.grid.height.height,
-            block: sheet.grid.height.block,
-            blocks: sheet.grid.height.blocks,
-            nodes: data.nodes,
-            results: since(first, results.len()),
-            calls: data.calls,
-            places: sheet.places,
-            types: sheet.types,
-            pins: sheet.pins,
-            pair: data.protocol == Protocol::Pair,
-            host: schedule.host(at),
-            native,
-        });
-    }
-
-    let mut loops = Vec::with_capacity(loop_tables.len());
-    let mut origins = Vec::new();
-    let mut states = Vec::new();
-    let mut paths = Vec::new();
-
-    let (clocks, spans) = assembly.layout.clocks();
-
-    for (looped, &table) in loop_tables.iter().enumerate() {
-        let data = &staged.loops()[looped];
-        let starts = assembly.sheets[table].grid.starts(looped as u32);
-        let (origin, state, path) = (origins.len(), states.len(), paths.len());
-
-        origins.extend(starts.iter().step_by(data.trip as usize + 1).copied());
-
-        let carried = &staged.states()[range(data.states)];
-
-        let field = |at: usize| field_of(staged.nodes()[carried[at].node as usize].ty);
-
-        for (at, state) in carried.iter().enumerate() {
-            states.push(plan::State {
-                start: lowering.arg(state.start, field(at), None)?,
-            });
-        }
-
-        for (at, path) in staged.paths()[range(data.paths)].iter().enumerate() {
-            let gate = assembly.layout.selection().paths[data.paths.0 as usize + at];
-            paths.push(plan::Path {
-                next: lowering.args(&staged.args()[range(path.next)], field, None)?,
-                gate: lowering.gate(table, gate),
-            });
-        }
-
-        loops.push(plan::Loop {
-            trip: data.trip,
-            block: schedule.block(looped as u32),
-            origins: since(origin, origins.len()),
-            states: since(state, states.len()),
-            paths: since(path, paths.len()),
-            clock: spans[looped],
-        });
-    }
-
-    let inputs: Vec<Vec<Option<Tower>>> = staged
-        .tables()
-        .iter()
-        .map(|table| {
-            staged.nodes()[range(table.nodes)]
-                .iter()
-                .filter(|node| matches!(node.op, Op::Input(_)))
-                .map(|node| field_of(node.ty))
-                .collect()
-        })
-        .collect();
-
-    let mut calls = Vec::with_capacity(staged.calls().len());
-    for (at, data) in staged.calls().iter().enumerate() {
-        let row = schedule.call_row(at as u32);
-        let callee = &inputs[data.table as usize];
-
-        calls.push(plan::Call {
-            owner: data.owner,
-            selector: iterations(data.selector),
-            table: data.table,
-            args: lowering.args(
-                &staged.args()[range(data.args)],
-                |at| callee.get(at).copied().flatten(),
-                None,
-            )?,
-            results: data.results,
-            row,
-            first: schedule.first_block(at as u32),
-            per: staged.marked(data.owner, data.selector) as u32,
-            early: data.results.1 > 0 && schedule.row(data.results.0) == row,
-        });
-    }
-
-    let pins = assembly
-        .pins
-        .shapes
-        .iter()
-        .map(|pin| plan::Pin {
-            column: pin.column,
-            pack: pin.ty.pack(),
-            shape: pin.shape,
-        })
-        .collect();
-
-    let series = staged
-        .columns()
-        .iter()
-        .enumerate()
-        .map(|(at, column)| plan::Series {
-            owner: column.owner,
-            pack: column.ty.pack(),
-            shape: column.shape(),
-            rides: assembly.layout.rides(at as u32),
-        })
-        .collect();
-
-    let pinned = &assembly.pins.values;
-    let (store, runs, rows) = staged.stores();
-
-    Ok(Plan {
-        tables: Cow::Owned(tables),
-        nodes: Cow::Owned(nodes),
-        args: Cow::Owned(lowering.args),
-        consts: Cow::Owned(lowering.consts),
-        results: Cow::Owned(results),
-        loops: Cow::Owned(loops),
-        origins: Cow::Owned(origins),
-        states: Cow::Owned(states),
-        paths: Cow::Owned(paths),
-        calls: Cow::Owned(calls),
-        places: Cow::Borrowed(&assembly.placed.places),
-        types: Cow::Borrowed(&assembly.placed.types),
-        pins: Cow::Owned(pins),
-        pinned: Values {
-            store: pinned.store.view(),
-            runs: Cow::Borrowed(&pinned.runs),
-            rows: Cow::Borrowed(&pinned.rows),
-        },
-        series: Cow::Owned(series),
-        clocks: Cow::Borrowed(clocks),
-        strided: Cow::Owned(lowering.strided),
-        binds: Cow::Owned(lowering.bound.into_iter().map(|(_, gate)| gate).collect()),
-        staged: Values {
-            store: store.view(),
-            runs: Cow::Borrowed(runs),
-            rows: Cow::Borrowed(rows),
-        },
-        slots: Cow::Borrowed(&assembly.pins.slots[range(assembly.sheets[0].slots)]),
-    })
+    Ok(lowering.plan)
 }
 
-/// Writes one table's roots into a scratch builder and lowers the
-/// nodes they reach to the constraints `rt::ast::replay` builds.
-pub(super) fn constraints(assembly: &Assembly, table: usize) -> Result<ast::Constraints<'static>> {
-    let cs = ConstraintSystem::<Block256>::new();
+/// Gives the seat of `table`, the part of its plan that this instance settles.
+pub(super) fn seat(assembly: &Assembly, table: usize) -> plan::Seat {
+    let schedule = assembly.layout.schedule();
+    let staged = schedule.staged();
+    let sheet = &assembly.sheets[table];
+    let height = sheet.grid.height;
 
-    roots::write(assembly, table, &mut Build::new(&cs), &mut Vec::new())?;
+    let Values { store, runs, rows } = &assembly.pins.values;
 
-    let built = cs.build();
-    let count = built.arena.len();
+    let mut pinned = Values::default();
+    let mut pins = Vec::with_capacity(sheet.pins.1 as usize);
 
-    let mut live = vec![false; count];
-    for root in &built.roots {
-        live[root.0 as usize] = true;
-    }
+    for pin in &assembly.pins.shapes[range(sheet.pins)] {
+        let mut pin = pin.plain();
 
-    for at in (0..count).rev() {
-        if !live[at] {
-            continue;
+        if let Settled::Shaped(shape) = pin.shape {
+            let shape = copied(shape, pin.pack, (store, runs, rows), &mut pinned);
+            pin.shape = Settled::Shaped(shape);
         }
 
-        match built.arena.get(ExprId(at as u32)) {
-            ConstraintExpr::Add(x, y) | ConstraintExpr::Mul(x, y) => {
-                live[x.0 as usize] = true;
-                live[y.0 as usize] = true;
-            }
-            ConstraintExpr::Scale(_, x) => live[x.0 as usize] = true,
-            ConstraintExpr::Sum(parts) => {
-                for part in parts {
-                    live[part.0 as usize] = true;
-                }
-            }
-            ConstraintExpr::Cell(_) | ConstraintExpr::Const(_) => {}
-        }
+        pins.push(pin);
     }
 
-    let survivors = live.iter().filter(|live| **live).count();
-
-    let mut index = vec![u32::MAX; count];
-    let mut nodes = Vec::with_capacity(survivors);
-    let mut terms = Vec::new();
-    let mut values = Vec::new();
-
-    for at in (0..count).filter(|&at| live[at]) {
-        let node = match built.arena.get(ExprId(at as u32)) {
-            ConstraintExpr::Cell(cell) if cell.next_row => ast::Node::Next(cell.col_idx as u32),
-            ConstraintExpr::Cell(cell) => ast::Node::Col(cell.col_idx as u32),
-            ConstraintExpr::Const(value) => {
-                values.push(value.0);
-
-                ast::Node::Constant(values.len() as u32 - 1)
-            }
-            ConstraintExpr::Add(x, y) => ast::Node::Add(index[x.0 as usize], index[y.0 as usize]),
-            ConstraintExpr::Mul(x, y) => ast::Node::Mul(index[x.0 as usize], index[y.0 as usize]),
-            ConstraintExpr::Scale(scale, x) => {
-                values.push(scale.0);
-
-                ast::Node::Scale(values.len() as u32 - 1, index[x.0 as usize])
-            }
-            ConstraintExpr::Sum(parts) => {
-                let start = terms.len() as u32;
-
-                terms.extend(parts.iter().map(|part| index[part.0 as usize]));
-
-                ast::Node::Sum(start, parts.len() as u32)
-            }
-        };
-
-        index[at] = nodes.len() as u32;
-
-        nodes.push(node);
-    }
-
-    let roots = built
-        .roots
-        .iter()
-        .zip(&built.labels)
-        .map(|(root, &label)| (index[root.0 as usize], label))
+    let calls = range(staged.tables()[table].calls)
+        .map(|at| (staged.calls()[at].table, schedule.first_block(at as u32)))
         .collect();
 
-    Ok(ast::Constraints {
-        nodes: Cow::Owned(nodes),
-        terms: Cow::Owned(terms),
-        values: Cow::Owned(values),
-        roots: Cow::Owned(roots),
-    })
+    plan::Seat {
+        rows: height.height,
+        blocks: height.blocks,
+        host: schedule.host(table),
+        native: ordinal(staged, table),
+        calls,
+        pins,
+        pinned,
+    }
 }
 
 pub(super) fn coerced(
@@ -672,11 +619,62 @@ fn scalar(leaf: &Value, ty: Scalar) -> Result<Limbs> {
     }
 }
 
-fn iterations(rows: stage::Rows) -> plan::Rows {
-    match rows {
-        stage::Rows::Every => plan::Rows::Every,
-        stage::Rows::Marked(column) => plan::Rows::Marked(column),
-        stage::Rows::Never => plan::Rows::Never,
+fn copied(
+    shape: Shape,
+    pack: Pack,
+    (store, runs, rows): (&Store, &[(u32, u32)], &[u32]),
+    to: &mut Values,
+) -> Shape {
+    let (run, row) = (to.runs.len(), to.rows.len());
+
+    let mut values = |(first, count): (u32, u32)| {
+        let start = to.store.len(pack);
+        for at in first..first + count {
+            to.store.push(pack, store.get(pack, at));
+        }
+
+        (start, count)
+    };
+
+    match shape {
+        Shape::Cadence {
+            stride,
+            count,
+            origin,
+            values: held,
+        } => Shape::Cadence {
+            stride,
+            count,
+            origin,
+            values: values(held),
+        },
+        Shape::Segments {
+            runs: at,
+            values: held,
+        } => {
+            let values = values(held);
+
+            to.runs.extend_from_slice(&runs[range(at)]);
+
+            Shape::Segments {
+                runs: since(run, to.runs.len()),
+                values,
+            }
+        }
+        Shape::Sparse {
+            rows: at,
+            values: held,
+        } => {
+            let values = values(held);
+
+            to.rows.extend_from_slice(&rows[range(at)]);
+
+            Shape::Sparse {
+                rows: since(row, to.rows.len()),
+                values,
+            }
+        }
+        Shape::Dense(held) => Shape::Dense(values(held)),
     }
 }
 

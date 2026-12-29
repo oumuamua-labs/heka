@@ -79,8 +79,8 @@ enum Command {
         statics: Vec<String>,
     },
 
-    /// Writes the Rust of each listed instance
-    /// and `heka.lock` pinning their ids.
+    /// Writes the Rust and data files of each listed
+    /// instance and `heka.lock` pinning their ids.
     Build {
         /// Writes nothing into the package or its artifacts,
         /// reruns heka-check on every instance, records each
@@ -172,6 +172,9 @@ enum Pass {
     /// The roots, fixed columns, boundaries and
     /// public slots of every table, each root's degree.
     Assembly,
+
+    /// Assembly with its columns by name and the formula of each root.
+    Constraints,
 }
 
 fn main() -> ExitCode {
@@ -500,6 +503,9 @@ fn pass_text(
         Pass::Assembly => interp
             .assemble(&sources, circuit, &values)
             .map(|assembly| assembly.render().to_string()),
+        Pass::Constraints => interp
+            .assemble(&sources, circuit, &values)
+            .and_then(|assembly| assembly.formulas(&interp).map(|text| text.to_string())),
     };
 
     text.map_err(|diagnostic| noted(diagnostic, &sources))

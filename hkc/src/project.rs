@@ -663,7 +663,7 @@ impl Project {
 }
 
 /// Instance one package lists, the circuit it compiles for
-/// one tuple of statics and the module its Rust is emitted as.
+/// one tuple of statics and the module it is emitted as.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Instance {
@@ -688,7 +688,7 @@ pub struct Instance {
 }
 
 /// Package `hkc build` writes into, the directory its
-/// Rust goes to and the instances its manifest lists.
+/// circuits go to and the instances its manifest lists.
 #[derive(Debug)]
 pub struct Target {
     dir: PathBuf,
@@ -714,7 +714,7 @@ impl Target {
         &self.edition
     }
 
-    /// Returns the directory the emitted Rust goes to.
+    /// Returns the directory the compiled circuits go to.
     pub fn out(&self) -> &Path {
         &self.out
     }
