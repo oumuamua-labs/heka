@@ -5,28 +5,45 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Negative controls: each check must refuse the escape planted for it, with its own diagnostic.
+# They are planted in a small workspace of their own, whose root module holds one theorem, and
+# nothing they plant ever stands in heka's sources. The last three run the build's executables.
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+formal=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+tools=$formal/tools
+bin=$formal/heka/.lake/build/bin
+
+mkdir -p "$formal/.lake"
+work=$(mktemp -d "$formal/.lake/controls.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+cd "$work"
 
 control=heka/Heka/Control.lean
 dep=heka/Heka/ControlDep.lean
-record=heka/.lake/control-fingerprints.txt
-export_file=heka/.lake/control-export.ndjson
-tie=heka/.lake/control-versions
-pinned=heka/.lake/control-pins
-pin_record=heka/.lake/control-pins.txt
-lakefile_dir=heka/.lake/control-lakefile
-broken=heka/.lake/control-broken.certificate
+record=fingerprints.txt
+export_file=$work/export.ndjson
+tie=$work/versions
+pinned=pins
+pin_record=pins.txt
+lakefile_dir=lakefile
+broken=broken.certificate
 
-cleanup() {
-  rm -f "$control" "$dep" "$record" "$export_file" "$pin_record" "$broken"
-  rm -rf "$tie" "$pinned" "$lakefile_dir"
-  rm -f heka/.lake/build/lib/lean/Heka/Control.* \
-    heka/.lake/build/lib/lean/Heka/ControlDep.*
-  rm -f heka/.lake/build/ir/Heka/Control.* heka/.lake/build/ir/Heka/ControlDep.*
-}
+mkdir -p heka/Heka
+cp "$formal/lean-toolchain" lean-toolchain
+printf 'name = "controls"\n\n[[require]]\nname = "heka"\npath = "heka"\n' > lakefile.toml
+cat > heka/lakefile.toml <<'EOF'
+name = "heka"
 
-trap cleanup EXIT
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Heka"
+globs = ["Heka.*"]
+EOF
+printf 'module\n\n@[expose] public section\n\ntheorem plantedRoot : 1 = 1 := rfl\n' > heka/Heka.lean
+ln -s "$tools" tools
 
 plant() {
   printf 'module\n\n@[expose] public section\n\n%s\n' "$1" > "$control"
@@ -59,16 +76,23 @@ accepted() {
   fi
 }
 
-scan=(python3 -I tools/escape_scan.py heka)
+scan=(python3 -I "$tools/escape_scan.py" heka)
 build=(lake build Heka.Control)
-gate=(lake env bash tools/axioms.sh heka:Heka.Control)
-kernels=(bash tools/kernels.sh "$export_file")
+gate=(lake env bash "$tools/axioms.sh" heka:Heka.Control)
+kernels=(bash "$tools/kernels.sh" "$export_file")
 
 export_control() {
-  lake env bash tools/export.sh Heka.Control > "$export_file"
+  lake env bash "$tools/export.sh" Heka.Control > "$export_file"
 }
 
+accepted "build of the root alone" lake build Heka
+accepted "axiom gate on the root alone" lake env bash "$tools/axioms.sh" heka:Heka
+accepted "gate over the root alone" python3 -I tools/gate.py scan
+
+# The scan fails here, and the build and the axiom job, which read it, never run.
 plant $'axiom plantedAxiom : False\n\ntheorem usesPlantedAxiom : False := plantedAxiom'
+refused "gate over a declared axiom" "error: the gate fails on scan, build, axioms" \
+  python3 -I tools/gate.py axioms
 refused "escape scan of a declared axiom" "Control.lean:5: axiom" "${scan[@]}"
 accepted "build of a declared axiom" "${build[@]}"
 refused "axiom gate on a declared axiom" "depends on [plantedAxiom]" "${gate[@]}"
@@ -182,16 +206,16 @@ mkdir -p "$lakefile_dir"
 printf 'name = "planted"\nmoreLinkArgs = ["-lplanted"]\n' > "$lakefile_dir/lakefile.toml"
 printf 'def plantedDef : Nat := 0\n' > "$lakefile_dir/Planted.lean"
 refused "escape scan of a lakefile's link argument" "lakefile.toml: key moreLinkArgs" \
-  python3 -I tools/escape_scan.py "$lakefile_dir"
+  python3 -I "$tools/escape_scan.py" "$lakefile_dir"
 printf 'name = "planted"\n\n[[lean_lib]]\nname = "Planted"\n' > "$lakefile_dir/lakefile.toml"
 refused "escape scan of a lakefile that builds without the workspace's options" \
-  "leanOptions lacks autoImplicit = false" python3 -I tools/escape_scan.py "$lakefile_dir"
+  "leanOptions lacks autoImplicit = false" python3 -I "$tools/escape_scan.py" "$lakefile_dir"
 
 plant 'theorem plantedOrphan : 1 = 1 := rfl'
 accepted "build of a module its root does not import" "${build[@]}"
 refused "axiom gate on a module its root does not import" \
   "'Heka.Control' sits under 'Heka', which does not import it" \
-  lake env bash tools/axioms.sh heka:Heka
+  lake env bash "$tools/axioms.sh" heka:Heka
 
 # A protected module over an unprotected one of its package.
 plant_pair() {
@@ -200,7 +224,7 @@ plant_pair() {
     "$1" > "$control"
 }
 
-fingerprints=(lake env bash tools/fingerprints.sh)
+fingerprints=(lake env python3 -I "$tools/fingerprints.py")
 fingerprint_check=("${fingerprints[@]}" check "$record" Heka.Control -- Heka.Control)
 
 # In the unprotected module, reached from the protected plantedClaim only through its constructor:
@@ -318,6 +342,25 @@ def plantedClaim (n : Nat) : Prop := PlantedProp n' \
 accepted "build of swapped parameters" "${build[@]}"
 fingerprints_refused "fingerprint check of swapped parameters" "changed: plantedSum"
 
+plant 'def plantedLevels.{u, v} (α : Sort u) (_ : Sort v) : Sort u := α'
+accepted "build of a definition over two universes" "${build[@]}"
+accepted "fingerprint record of a definition over two universes" \
+  "${fingerprints[@]}" record "$record" Heka.Control -- Heka.Control
+plant 'def plantedLevels.{v, u} (α : Sort u) (_ : Sort v) : Sort u := α'
+accepted "build of swapped universes" "${build[@]}"
+fingerprints_refused "fingerprint check of swapped universes" "changed: plantedLevels"
+
+# Under Lean's 64-bit `mixHash` the second body meets the hash of the first,
+# by a number computed for it. No such number is known for SHA-256.
+plant 'def plantedBound (n : Nat) : Nat := n - 1'
+accepted "build of a definition to forge" "${build[@]}"
+accepted "fingerprint record of a definition to forge" \
+  "${fingerprints[@]}" record "$record" Heka.Control -- Heka.Control
+plant 'def plantedBound (n : Nat) : Nat := n + nat_lit 1255181715981619994'
+accepted "build of its forgery" "${build[@]}"
+fingerprints_refused "fingerprint check of a body forged against a 64-bit hash" \
+  "changed: plantedBound"
+
 refused "fingerprint gate on a name that is not declared" \
   "'Heka.Nowhere' names neither a declaration nor a loaded module" \
   "${fingerprints[@]}" check "$record" Heka.Control -- Heka.Nowhere
@@ -378,7 +421,7 @@ lock() {
 tie_layout() {
   rm -rf "$tie"
   mkdir -p "$tie/heka/formal/tools" "$tie/hekate/formal" "$tie/hekate/hekate-keccak/formal"
-  cp tools/versions.py "$tie/heka/formal/tools/"
+  cp "$tools/versions.py" "$tie/heka/formal/tools/"
   printf '%s\n' '{"version": "1.3.0", "packagesDir": ".lake/packages",' \
     '"packages": [{"type": "path", "name": "hekate", "dir": "../../hekate/formal"},' \
     '{"type": "path", "name": "«hekate-keccak»", "dir": "../../hekate/hekate-keccak/formal"}]}' \
@@ -433,7 +476,7 @@ pins_layout() {
 }
 
 pins_on() {
-  python3 -I tools/pins.py "$1" "$pin_record" "$pinned/pins.toml" "$pinned/lean"
+  python3 -I "$tools/pins.py" "$1" "$pin_record" "$pinned/pins.toml" "$pinned/lean"
 }
 
 planted_item=$'pub struct Planted;\n\nimpl Planted {\n'
@@ -457,11 +500,11 @@ pins_layout "$planted_item" 'nothing'
 refused "pin check of files that cite nothing" "no citation of a configured crate" pins_on check
 
 fib=$(cargo metadata --format-version 1 --no-deps --offline \
-  --manifest-path ../hkc/tests/programs/Cargo.toml | python3 -I -c 'import json, sys
+  --manifest-path "$formal/../hkc/tests/programs/Cargo.toml" | python3 -I -c 'import json, sys
 metadata = json.load(sys.stdin)
 print(metadata["target_directory"] + "/heka/" + metadata["packages"][0]["name"] + "/fib")')
 refused "mutation run past its budget" "the checks passed their budget of 0 s" \
-  lake exe heka-mutants --seconds 0 "$fib"
+  "$bin/heka-mutants" --seconds 0 "$fib"
 
 # hkc pins an id only where heka-check exits 0, and refusing must not exit 0.
 exits() {
@@ -483,6 +526,6 @@ if cmp -s "$fib.certificate" "$broken"; then
   exit 1
 fi
 exits 1 "heka-check on a certificate it refuses" "heka-check: refused:" \
-  heka/.lake/build/bin/heka-check "$fib.stage" "$fib.preimage" "$broken"
+  "$bin/heka-check" "$fib.stage" "$fib.preimage" "$broken"
 exits 2 "heka-check on a file it cannot read" "no such file" \
-  heka/.lake/build/bin/heka-check "$fib.stage" "$fib.preimage" "$fib.absent"
+  "$bin/heka-check" "$fib.stage" "$fib.preimage" "$fib.absent"
