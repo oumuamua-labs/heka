@@ -635,7 +635,7 @@ const PASSED: [(&str, &[&str]); 13] = [
                (if (< i 3)\n\
                  (recur (inc i) (bit-xor (+% done done) (folded (nth m i))))\n\
                  (publish done)))))",
-        &["[[1 2 3 4] [5 6 7 8] [9 10 11 12]]"],
+        &["[[1 2 4 8] [16 32 64 128] [256 512 1024 2048]]"],
     ),
     (
         "(defn ^:mount inlaid [^[u8 4] column] (reduce +% (as u8 0) column))\n\
