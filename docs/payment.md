@@ -1,11 +1,10 @@
 # Your first Heka program
 
 Alice holds a note worth 100 on a private ledger and pays Bob 30 of it.
-You will write the program that proves her payment follows the ledger's
-rules, while the amounts, both parties and the note stay on her device.
-
-Hekate's guide [Your First ZK Program][guide] builds
-the same proof in Rust and writes every constraint by hand.
+With [Heka installed](install.md), you will write the program that proves
+her payment follows the ledger's rules, while the amounts, both parties and
+the note stay on her device. Hekate's guide [Your First ZK Program][guide]
+builds the same proof in Rust and writes every constraint by hand.
 
 ## The rules of a payment
 
@@ -168,13 +167,94 @@ hkc test --instance pay
 - `hkc test` proves it with and without zero knowledge. Then it corrupts the trace,
   128 times per table, and checks that each corruption is caught.
 
-In production, give `heka::pay::PROGRAM_ID` to Hekate's verifier, which refuses any other program.
+## Call it from Rust
+
+Both files go into an application that [depends on Hekate's crates](rust.md#in-your-application).
+
+### Proving
+
+```rust
+// src/wallet.rs
+use std::error::Error;
+use std::fs::File;
+use std::io::Read;
+
+use hekate_core::config::Config;
+use hekate_prover_sys::prove;
+use hekate_sdk::serialize_proof_bytes;
+
+use crate::heka::pay;
+use crate::heka::pay::types::{Note, Path};
+
+/// Runs in Alice's wallet, which sends the proof with the four published hashes
+pub fn prove_payment(
+    secret: &[u64; 4],
+    note: &Note,
+    path: &Path,
+    payment: &Note,
+    change: &Note,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (instance, witness) = pay::witness(secret, note, path, payment, change)?;
+
+    // A fresh seed for every proof
+    let mut seed = [0; 32];
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+
+    let proof = prove(
+        b"my-payment",
+        &pay::program()?,
+        &instance,
+        &witness,
+        &Config::prod(),
+        seed,
+        None,
+    )?;
+
+    Ok(serialize_proof_bytes(&proof))
+}
+```
+
+### Verifying
+
+```rust
+// src/network.rs
+use std::error::Error;
+
+use hekate_core::config::Config;
+use hekate_crypto::DefaultHasher;
+use hekate_crypto::transcript::Transcript;
+use hekate_math::Block256;
+use hekate_sdk::deserialize_proof;
+use hekate_verifier::HekateVerifier;
+
+use crate::heka::pay;
+
+/// The network also checks that it knows the root and never saw the nullifier
+pub fn verify_payment(
+    root: &[u64; 4],
+    nullifier: &[u64; 4],
+    paid: &[u64; 4],
+    kept: &[u64; 4],
+    proof: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    HekateVerifier::<Block256, DefaultHasher>::verify(
+        &pay::PROGRAM_ID,
+        &pay::program()?,
+        &pay::instance(root, nullifier, paid, kept)?,
+        &deserialize_proof(proof)?,
+        &mut Transcript::new(b"my-payment"),
+        &Config::prod(),
+    )?;
+
+    Ok(())
+}
+```
 
 ## Try to cheat
 
-Alice now tries to pay Bob 130 out of her 100. With a change of 2^64 minus 30, the two
-add up to 100 once the sum wraps around. The Rust guide needs an extra comparison to
-catch her. In Heka `+` is checked, and the run is refused before anything is proved.
+Alice now tries to pay Bob 130 out of her 100. With a change of 2^64 minus 30, the two add up
+to 100 once the sum wraps around. Hekate's guide needs an extra comparison to catch her. In Heka
+`+` is checked. The evaluator refuses the run, and the network refuses a proof of it.
 
 ```clojure
 (def greedy {:owner bob :nonce [31 32 33 34] :value 130})

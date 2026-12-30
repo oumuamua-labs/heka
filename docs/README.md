@@ -1,11 +1,12 @@
 # Heka documentation
 
 These pages take you from installing Heka to proving
-a program you wrote. Read the first three in order.
+a program you wrote. Read the first four in order.
 
 1. [Install Heka](install.md)
 2. [Reading Heka](syntax.md), if Lisp is new to you
 3. [Your first Heka program](payment.md), a private payment
+4. [Use a circuit from Rust](rust.md), proving and verifying in your application
 
 The rest is reference. Heka's tests run every Heka example on these pages.
 

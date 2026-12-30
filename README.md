@@ -162,6 +162,72 @@ refused = [[
 Inside `preimage/`, `hkc build` compiles the circuit, and `hkc test` proves it on the accepted input
 and checks that the other one is refused. [Install Heka](docs/install.md) covers the rest of the setup.
 
+### Use a circuit from Rust
+
+`hkc build` turns each circuit into a Rust module. Your application uses it to make a proof on
+the device that holds the secret, and anyone who builds the same circuit can verify that proof.
+
+```rust
+// examples/prove.rs
+use std::error::Error;
+use std::fs::File;
+use std::io::Read;
+
+use hekate_core::config::Config;
+use hekate_crypto::blake3::Blake3Hasher;
+use hekate_crypto::transcript::Transcript;
+use hekate_crypto::{DefaultHasher, Hasher};
+use hekate_math::Block256;
+use hekate_prover_sys::prove;
+use hekate_sdk::{deserialize_proof, serialize_proof_bytes};
+use hekate_verifier::HekateVerifier;
+use preimage::heka::preimage;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let secret = b"my seed phrase stays on my phone";
+    let digest = Blake3Hasher::digest(secret);
+
+    // A fresh seed for every proof
+    let mut seed = [0; 32];
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+
+    // Prove on the device that holds the secret
+    let (instance, witness) = preimage::witness(secret, &digest)?;
+    let proof = prove(
+        b"preimage",
+        &preimage::program()?,
+        &instance,
+        &witness,
+        &Config::prod(),
+        seed,
+        None,
+    )?;
+
+    let bytes = serialize_proof_bytes(&proof);
+
+    // Verify anywhere, from the digest and the proof's bytes
+    HekateVerifier::<Block256, DefaultHasher>::verify(
+        &preimage::PROGRAM_ID,
+        &preimage::program()?,
+        &preimage::instance(&digest)?,
+        &deserialize_proof(&bytes)?,
+        &mut Transcript::new(b"preimage"),
+        &Config::prod(),
+    )?;
+
+    println!("Verified a proof of {} bytes", bytes.len());
+
+    Ok(())
+}
+```
+
+```sh
+cargo run --release --example prove
+```
+
+[Use a circuit from Rust](docs/rust.md) explains each step on a smaller circuit and says what
+changes for real secrets.
+
 ## License
 
 Licensed under either of Apache License, Version 2.0 [LICENSE-APACHE](LICENSE-APACHE) or MIT license

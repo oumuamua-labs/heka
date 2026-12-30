@@ -109,8 +109,8 @@ hekate-prover-sys = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e
 hekate-testkit = { git = "https://github.com/oumuamua-labs/hekate", rev = "1e1f918743141a19f6d2d3c0a99b2df954b95492" }
 ```
 
-The dev-dependencies are for `hkc test`. Their `public` feature selects Hekate's
-variable-time prover, which suits test values. To prove real secrets, use `ct`.
+The dev-dependencies are for `hkc test` and for examples in Rust. Their `public` feature selects
+Hekate's variable-time prover, which suits test values. To prove real secrets, use `ct`.
 
 Next, write [your first Heka program](payment.md). The [hkc page](hkc.md) describes every command.
 
