@@ -97,8 +97,8 @@ learns about it only what the circuit publishes.
 
 `^:public ^type name`
 
-A public parameter is a witness value the verifier knows. The proof binds the circuit to it, and a
-statement that fails for the value is refused before any proof exists.
+A public parameter is a witness value the verifier knows. The proof binds the circuit to it. The
+evaluator refuses a statement that fails for the value, and the verifier refuses a proof of it.
 
 ```clojure
 (defcircuit root [^:secret ^u64 x ^:public ^u64 y]
